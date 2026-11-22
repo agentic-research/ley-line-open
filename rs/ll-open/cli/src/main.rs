@@ -565,10 +565,14 @@ async fn main() -> Result<()> {
             let cas_root = storage.cas_root();
             let catalog_bytes = std::fs::read(&catalog)
                 .with_context(|| format!("read execution catalog {}", catalog.display()))?;
-            let resolver = Arc::new(
+            let resolver = if source.is_some()
+                && matches!(backend_kind, ExecutionBackendKind::MicroVm)
+            {
+                leyline_runtime::CatalogResolver::from_json_with_served_workspace(&catalog_bytes)
+            } else {
                 leyline_runtime::CatalogResolver::from_json(&catalog_bytes)
-                    .context("parse execution catalog")?,
-            );
+            };
+            let resolver = Arc::new(resolver.context("parse execution catalog")?);
             let mache_dir = dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".mache");

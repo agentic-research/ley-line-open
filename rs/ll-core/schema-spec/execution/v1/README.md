@@ -21,6 +21,19 @@ or backend implementation name appears in the portable contract. Workspaces
 are logical Graph roots with explicit operations. A `.db` can be an immutable
 artifact, but never live storage authority.
 
+## Issuing runs for a source-backed daemon
+
+A microVM execution daemon with `--source` can load a trusted catalog with
+`{"name":"repo","served":true}` in an artifact's `workspaceInputs`. This
+admits the named workspace served by that daemon. Once the daemon reports
+`ready`, its base `status` response carries the live store's directory
+Merkle address in `store_root`. The separate `current_root` field names
+the last published SQLite arena snapshot. Prefix the `store_root` address with `blake3-256:`
+for the RunSpec and signed RunGrant workspace `graphRoot`. The share
+provider verifies the grant against the store at open time. Catalogs
+can also specify `graphRoot` directly to pin the artifact to a particular
+store version.
+
 ## Workspace graph root
 
 A `WorkspaceGrant.graphRoot` served by an LLO store is

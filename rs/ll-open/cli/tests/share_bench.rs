@@ -210,9 +210,9 @@ fn the_shipped_share_path_against_apfs() {
     let apfs_result = fs::read_to_string(&apfs_out).expect("apfs result");
 
     // The guest leg.
-    let graph_root = host.graph_root("bench/latency.txt");
-    host.write_catalog(&rootfs, &agent_digest, &graph_root);
+    host.write_catalog(&rootfs, &agent_digest);
     let daemon = host.daemon("run");
+    let graph_root = host.graph_root(&daemon);
     let run_id = host.start_run(
         &daemon,
         "run",

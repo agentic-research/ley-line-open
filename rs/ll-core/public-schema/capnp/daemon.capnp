@@ -168,6 +168,9 @@ struct StatusResponse {
   # `rootPublished @12` was additive in 80f037; omitting `current_root`
   # instead of sending the zero sentinel is a breaking change of that bead.
   rootPublished     @12 :Bool  $Json.name("root_published");
+  # Directory Merkle address of the live store, as 64 lowercase hex digits.
+  # Unset until the live store has a derivation stamp.
+  storeRoot         @13 :Text  $Json.name("store_root");
 }
 
 struct ReparseRequest {

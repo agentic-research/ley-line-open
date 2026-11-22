@@ -14,7 +14,7 @@ Per README.md §"Receipt commitment":
       ts_ms_decimal
       nonce_hex
 
-The receipt signature commits to sha256(canonical_receipt_input). The
+The receipt commitment is sha256(canonical_receipt_input). The
 credential value is NOT part of canonical_receipt_input.
 
 The MUST-NOT-COMMIT list is enforced structurally — `build_receipt_input`

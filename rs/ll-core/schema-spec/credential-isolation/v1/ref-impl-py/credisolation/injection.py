@@ -130,11 +130,12 @@ def inject_query_param(
 
     Existing query string is preserved verbatim; the credential param is
     appended with a `&` separator if a query string already exists.
-    Per spec: operators MUST NOT use queryParam when the skill itself
-    already sets the same param (collision is implementation-defined).
+    A pre-existing pair with the same name remains in the query.
     """
-    encoded_secret = urllib.parse.quote(credential, safe="")
-    cred_pair = f"{param_name}={encoded_secret}"
+    component_safe = "-_.!~*'()"
+    encoded_name = urllib.parse.quote(param_name, safe=component_safe)
+    encoded_secret = urllib.parse.quote(credential, safe=component_safe)
+    cred_pair = f"{encoded_name}={encoded_secret}"
     if req.query:
         merged_query = f"{req.query}&{cred_pair}"
     else:
@@ -171,6 +172,15 @@ def _set_json_path(doc: dict, path: str, value: object) -> dict:
     return doc
 
 
+def _sort_json_keys(value: object) -> object:
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
+        return {key: _sort_json_keys(value[key]) for key in keys}
+    if isinstance(value, list):
+        return [_sort_json_keys(item) for item in value]
+    return value
+
+
 def inject_body_field(
     req: SkillRequest, credential: str, upstream_base: str,
     *, json_path: str,
@@ -188,7 +198,8 @@ def inject_body_field(
             f"bodyField requires a JSON object body; got {type(doc).__name__}"
         )
     _set_json_path(doc, json_path, credential)
-    merged = json.dumps(doc, separators=(",", ":"), sort_keys=True)
+    merged = json.dumps(_sort_json_keys(doc), separators=(",", ":"), ensure_ascii=False)
+    merged = merged.encode("utf-8", "backslashreplace").decode("utf-8")
     return UpstreamRequest(
         method=req.method,
         url=_join_upstream(upstream_base, req.upstream_path, req.query),

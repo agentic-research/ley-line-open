@@ -335,9 +335,14 @@ def run_error_responses() -> None:
     import hashlib
     REPORT.start("error-responses")
     data = _load("error-responses.json")
+    shape_r = '{"error":"unauthorized","reason":"credential not available or caller not authorized"}'
+    statuses = {"lease_invalid": 401, "allowed_subs_mismatch": 404, "service_undeclared": 404}
     for v in data["vectors"]:
         label = v["name"]
         body = v["expected_body"]
+        if body != shape_r or v["expected_status"] != statuses[v["inputs"]["scenario"]]:
+            REPORT.failed(label, "fixture disagrees with the specified Shape R body or status")
+            continue
         sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
         if sha != v["expected_body_sha256_hex"]:
             REPORT.failed(

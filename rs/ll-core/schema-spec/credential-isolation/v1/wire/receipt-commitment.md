@@ -8,8 +8,8 @@ handler's `ProxyCallReceipt` interface
 Receipts are the third load-bearing property of v1 (see README §"What
 this capability is"): a third party with the master pubkey can verify
 a peer's history offline without holding any credential bytes. This
-doc specifies the receipt shape; the **signing + chain** layer is
-inherited verbatim from `interlace-spec/0.1.0/RECEIPTS.md` §2.
+document specifies the credential-isolation commitment. Interlace 0.1.0
+§4 defines a separate receipt-chain protocol.
 
 ## Receipt shape
 
@@ -26,23 +26,19 @@ Each receipt is exactly these ten fields:
 | `responseSizeBytes` | integer | content-length of upstream response body | The proxied response size; 0 on error paths that returned no body |
 | `wallClockMs` | integer | route handler timing | Total proxy-call duration from inbound parse to outbound emit, in ms |
 | `tsMs` | integer (unix ms) | `Date.now()` at emit | Receipt emission timestamp |
-| `nonceHex` | string (32-hex) | random 16 bytes | Per-receipt nonce; pairs with the Interlace receipt-chain commitment per RECEIPTS.md §2.4 |
+| `nonceHex` | string (32-hex) | random 16 bytes | Per-receipt nonce; included in the commitment |
 
 ## Canonical encoding
 
-Receipts are serialized as **deterministic-JSON** per
-`interlace-spec/0.1.0/CDDL/canonical-json.md`:
+The credential-isolation commitment is SHA-256 of the ten fields in the
+order listed above, UTF-8 encoded with one LF (0x0A) between fields and
+no final LF. Integers use plain decimal. The fingerprint and nonce use
+lowercase hexadecimal. The service and percent-encoded path contain no
+literal line breaks. The capability tag is the first field and separates
+this commitment from other capabilities.
 
-1. UTF-8, no BOM
-2. Keys sorted lexicographically by Unicode code point
-3. Numbers as integers (no scientific notation, no trailing `.0`)
-4. Strings escape only the required JSON characters (`\"`, `\\`,
-   `\b`, `\f`, `\n`, `\r`, `\t`, plus `\uXXXX` for control bytes <
-   0x20). Non-ASCII passes through as raw UTF-8.
-5. No whitespace between tokens (`{"a":1,"b":2}`, not `{"a": 1, "b": 2}`)
-
-Implementations producing the same receipt fields MUST emit byte-equal
-output. The canonical bytes are what gets hashed into the chain.
+See `test-vectors/receipt-commitment.json` for the exact input bytes and expected
+digest.
 
 ## What receipts MUST NOT carry
 
@@ -66,10 +62,8 @@ receipts" test before shipping.
 
 ## What receipts MUST commit to
 
-The receipt is chained per-peer via `interlace-spec/0.1.0/RECEIPTS.md`
-§2.4: each new receipt's hash is computed over (canonical-receipt-bytes
-‖ prev-receipt-hash). Forks in the chain are detectable by the
-disclosure endpoint (`GET /interlace/peers/<peerFp>`) per ADR-0007.
+This commitment names the local credential-isolation receipt fields.
+Interlace's receipt chain has its own wire format and hash input.
 
 The `nonceHex` field is what makes two otherwise-identical receipts
 (same peer, same service, same status, same sizes, same ms) produce
@@ -101,5 +95,4 @@ Two implementations are conformant on receipts iff: given the same
 sequence of (request, upstream-response) pairs, they emit a
 byte-equal sequence of canonical receipt strings.
 
-Test vectors covering this property are filed at `cloister-954f21`
-(L7 — pending wire-spec completion + ref-impl decision).
+The conformance suite verifies this encoding against the checked-in vectors.

@@ -4,16 +4,9 @@ Per wire/proxy-envelope.md §"Request canonicalization":
 
     canonical = METHOD + "\n" + URL + "\n" + TS_MS + "\n" + NONCE_B64URL + "\n" + BODY
 
-Identical shape to interlace-spec/0.1.0/ §3.4. This module re-asserts the
-shape so credential-isolation conformance can be checked WITHOUT importing
-the interlace ref-impl — the duplication is intentional (specs are leaves;
-cross-leaf import would create a Python-package dep that masks a wire-spec
-dep).
-
-The URL is the FULL cloister-router path observed at the proxy boundary
-(`/vault/proxy/<service>/<upstream-path>[?query]`), NOT the upstream URL.
-This is the path the caller signed against — URL rewriting to upstream
-happens AFTER signature verification.
+Interlace 0.1.0 §3.2 defines this format. The URL is the full incoming
+request URL, including its scheme, authority, path and query. The proxy
+constructs the upstream URL after signature verification.
 
 Stdlib-only on purpose. Anyone auditing a digest can read every byte that
 contributes to it.

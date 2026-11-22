@@ -433,3 +433,111 @@ fn a_partial_or_invalid_verifier_configuration_refuses_startup() {
     ]));
     assert!(output.contains("--allow-unverified-evidence"), "{output}");
 }
+
+fn execution_author(command: &str, input: &Value) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .args(["execution-author", command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start author command");
+    serde_json::to_writer(child.stdin.take().unwrap(), input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn author_json(command: &str, input: &Value) -> Value {
+    let result = execution_author(command, input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn non_rust_issuer_prepares_signed_artifacts_the_daemon_accepts() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let issuer = leyline_envelope::Ed25519RootSigner::from_seed(&[88; 32]);
+    let original_spec = spec_bytes();
+    let prepared = author_json(
+        "spec",
+        &json!({"spec": spec_json(&original_spec), "grantId": GRANT_ID, "replayKey": REPLAY_KEY}),
+    );
+    assert_eq!(prepared["runSpecDigest"]["value"], spec_hex(&original_spec));
+    assert_eq!(
+        prepared["runId"],
+        derive_run_id(
+            &canonical_digest(&original_spec).unwrap(),
+            GRANT_ID,
+            REPLAY_KEY
+        )
+    );
+
+    let mut evidence = json!({
+        "runId": prepared["runId"],
+        "roles": ["issuerEvidence", "workloadIdentityEvidence", "actorProvenanceEvidence"],
+        "predicateType": "https://rosary.dev/Handoff/v1",
+        "predicate": {"dispatchId": "dispatch-cli"}
+    });
+    let sign = |payload: &Value| {
+        let bytes = URL_SAFE_NO_PAD.decode(payload.as_str().unwrap()).unwrap();
+        json!({
+            "signature_b64": URL_SAFE_NO_PAD.encode(issuer.sign_message(&bytes).to_bytes()),
+            "pubkey_b64": URL_SAFE_NO_PAD.encode(issuer.verifying_key().to_bytes())
+        })
+    };
+    let payload = author_json("evidence", &evidence);
+    evidence["signature"] = sign(&payload["payload_b64"]);
+    let signed = author_json("evidence", &evidence);
+    let envelope = signed["envelope"].as_str().unwrap().as_bytes();
+    assert_eq!(envelope, evidence_envelope(&issuer, &original_spec));
+
+    let digest = signed["evidence"]["digest"]["value"].as_str().unwrap();
+    let mut unsigned = grant_json(&grant_bytes(
+        &original_spec,
+        &format!("blake3-256:{digest}"),
+        None,
+    ));
+    unsigned["issuerEvidence"] = signed["evidence"].clone();
+    let mut grant = json!({"grant": unsigned});
+    let payload = author_json("grant", &grant);
+    grant["signature"] = sign(&payload["payload_b64"]);
+    let signed_grant = author_json("grant", &grant);
+    assert_eq!(
+        signed_grant["grant"],
+        grant_json(&grant_bytes(
+            &original_spec,
+            &format!("blake3-256:{digest}"),
+            Some(&issuer)
+        ))
+    );
+    grant["grant"]["replayKey"] = json!("changed-after-signing");
+    assert!(!execution_author("grant", &grant).status.success());
+
+    let host = Host::new();
+    let evidence_store = host.path("evidence");
+    CasEvidenceStore::open(&evidence_store)
+        .unwrap()
+        .insert(envelope)
+        .unwrap();
+    let trust_key = host.trust_key("issuer.key", &issuer);
+    let daemon = host.daemon(&[
+        "--trust-key".as_ref(),
+        trust_key.as_os_str(),
+        "--evidence-store".as_ref(),
+        evidence_store.as_os_str(),
+    ]);
+    let reply = call(
+        &daemon.sock,
+        json!({
+            "op": "llo_execution_start", "spec": prepared["spec"], "grant": signed_grant["grant"]
+        }),
+    );
+    assert!(
+        reply["error"].as_str().unwrap().contains("trusted catalog"),
+        "{reply}"
+    );
+}

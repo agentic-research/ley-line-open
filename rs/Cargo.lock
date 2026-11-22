@@ -5090,6 +5090,7 @@ name = "leyline-cli"
 version = "0.32.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "blake3",
  "capnp",
  "capnp-json",
@@ -5104,6 +5105,7 @@ dependencies = [
  "leyline-storefs",
  "libc",
  "rusqlite 0.41.1",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

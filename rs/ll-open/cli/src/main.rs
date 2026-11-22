@@ -4,6 +4,8 @@
 //! `leyline_cli_lib::Commands`. The `Daemon` variant is defined here so
 //! ley-line (private) can define its own extended Daemon without conflict.
 
+mod execution_author;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,6 +67,10 @@ fn host_mount() -> Option<leyline_cli_lib::cmd_daemon::HostMountRef> {
 enum Cmd {
     #[command(flatten)]
     Shared(leyline_cli_lib::Commands),
+
+    /// Prepare execution/v1 artifacts for an external signer using JSON on stdin.
+    #[command(subcommand)]
+    ExecutionAuthor(execution_author::Action),
 
     /// Run the first-party native-nono execution daemon over the control UDS.
     /// All runtime resources are explicit; this command never invokes
@@ -511,6 +517,7 @@ async fn main() -> Result<()> {
             }
             r
         }
+        Cmd::ExecutionAuthor(action) => execution_author::run(action),
         Cmd::ExecutionDaemon {
             arena,
             control,

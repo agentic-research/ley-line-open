@@ -6,7 +6,8 @@
 //! - `-1`:  error (null pointer, output buffer too small; for
 //!   `leyline_derive_key` also an empty or non-UTF-8 context)
 
-use leyline_core::substrate::{ContentAddressed, derive_key};
+use leyline_core::partition::{Domain, Entry, PartitionSpec};
+use leyline_core::substrate::{ContentAddressed, Hash, derive_key};
 use leyline_ffi_helpers::{c_input, c_output};
 
 /// Compute the substrate hash (BLAKE3-256) of `in_ptr..in_ptr+in_len`
@@ -103,6 +104,115 @@ pub unsafe extern "C" fn leyline_derive_key(
     // SAFETY: out_buf writable for out_len bytes per outer fn's # Safety
     // docstring; delegated to `c_output`.
     unsafe { c_output(key.as_bytes(), out_buf, out_len) }
+}
+
+/// Allocate a byte buffer. Release it with `leyline_cas_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn leyline_cas_alloc(size: usize) -> *mut u8 {
+    let mut buffer = Vec::<u8>::with_capacity(size);
+    let ptr = buffer.as_mut_ptr();
+    core::mem::forget(buffer);
+    ptr
+}
+
+/// Release a byte buffer allocated by `leyline_cas_alloc`.
+///
+/// # Safety
+/// A non-null `ptr` must come from `leyline_cas_alloc(size)` and may be
+/// freed only once. The size must equal the original allocation size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leyline_cas_free(ptr: *mut u8, size: usize) {
+    if !ptr.is_null() && size != 0 {
+        // SAFETY: the caller supplies the original pointer and capacity.
+        unsafe { drop(Vec::from_raw_parts(ptr, 0, size)) };
+    }
+}
+
+/// Compute the declared partition address via `PartitionSpec::address`.
+///
+/// Spec bytes are the domain tag (1 for ByteStream, 2 for ChunkSet, 3
+/// for RowSet), canonical version (u32 LE), and the UTF-8 scheme and raw
+/// parameters, each prefixed by a u64 LE byte length. Entry bytes are
+/// the count (u64 LE) followed by that many records of address (32 bytes),
+/// a (u64 LE), and b (u64 LE).
+///
+/// Returns 32 on success. Returns -1 on malformed input or an invalid
+/// output argument, leaving the output untouched.
+///
+/// # Safety
+/// Every non-null input pointer must be readable for its declared length.
+/// A non-null output pointer must be writable for its declared length and
+/// must not overlap either input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leyline_partition_address(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    entries_ptr: *const u8,
+    entries_len: usize,
+    out_buf: *mut u8,
+    out_len: usize,
+) -> i32 {
+    // SAFETY: the caller guarantees that non-null inputs are readable.
+    let (Some(spec), Some(entries)) = (unsafe {
+        (
+            c_input(spec_ptr, spec_len),
+            c_input(entries_ptr, entries_len),
+        )
+    }) else {
+        return -1;
+    };
+    let (Some(spec), Some(entries)) = (decode_partition_spec(spec), decode_entries(entries)) else {
+        return -1;
+    };
+    let address = spec.address(&entries);
+    // SAFETY: the caller guarantees writable, non-overlapping output.
+    unsafe { c_output(address.as_bytes(), out_buf, out_len) }
+}
+
+fn decode_partition_spec(bytes: &[u8]) -> Option<PartitionSpec> {
+    let (tag, bytes) = bytes.split_first()?;
+    let domain = match tag {
+        1 => Domain::ByteStream,
+        2 => Domain::ChunkSet,
+        3 => Domain::RowSet,
+        _ => return None,
+    };
+    let (canon_version, bytes) = bytes.split_first_chunk::<4>()?;
+    let (scheme_length, bytes) = bytes.split_first_chunk::<8>()?;
+    let scheme_length = usize::try_from(u64::from_le_bytes(*scheme_length)).ok()?;
+    let (scheme, bytes) = bytes.split_at_checked(scheme_length)?;
+    let (params_length, params) = bytes.split_first_chunk::<8>()?;
+    if u64::from_le_bytes(*params_length) != params.len() as u64 {
+        return None;
+    }
+    Some(PartitionSpec {
+        domain,
+        scheme: std::str::from_utf8(scheme).ok()?.to_owned(),
+        params: params.to_vec(),
+        canon_version: u32::from_le_bytes(*canon_version),
+    })
+}
+
+fn decode_entries(bytes: &[u8]) -> Option<Vec<Entry>> {
+    let (count, bytes) = bytes.split_first_chunk::<8>()?;
+    let (records, remainder) = bytes.as_chunks::<48>();
+    if !remainder.is_empty() || u64::from_le_bytes(*count) != records.len() as u64 {
+        return None;
+    }
+    Some(
+        records
+            .iter()
+            .map(|record| {
+                let (addr, frame) = record.split_first_chunk::<32>().unwrap();
+                let (a, b) = frame.split_first_chunk::<8>().unwrap();
+                Entry {
+                    addr: Hash::from_bytes(*addr),
+                    a: u64::from_le_bytes(*a),
+                    b: u64::from_le_bytes(b.try_into().unwrap()),
+                }
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

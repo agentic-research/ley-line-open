@@ -73,4 +73,43 @@ int32_t leyline_derive_key(const uint8_t *ctx_ptr,
                            uint8_t *out_buf,
                            uintptr_t out_len);
 
+/**
+ * Allocate a byte buffer. Release it with `leyline_cas_free`.
+ */
+ uint8_t *leyline_cas_alloc(uintptr_t size);
+
+/**
+ * Release a byte buffer allocated by `leyline_cas_alloc`.
+ *
+ * # Safety
+ * A non-null `ptr` must come from `leyline_cas_alloc(size)` and may be
+ * freed only once. The size must equal the original allocation size.
+ */
+ void leyline_cas_free(uint8_t *ptr, uintptr_t size);
+
+/**
+ * Compute the declared partition address via `PartitionSpec::address`.
+ *
+ * Spec bytes are the domain tag (1 for ByteStream, 2 for ChunkSet, 3
+ * for RowSet), canonical version (u32 LE), and the UTF-8 scheme and raw
+ * parameters, each prefixed by a u64 LE byte length. Entry bytes are
+ * the count (u64 LE) followed by that many records of address (32 bytes),
+ * a (u64 LE), and b (u64 LE).
+ *
+ * Returns 32 on success. Returns -1 on malformed input or an invalid
+ * output argument, leaving the output untouched.
+ *
+ * # Safety
+ * Every non-null input pointer must be readable for its declared length.
+ * A non-null output pointer must be writable for its declared length and
+ * must not overlap either input.
+ */
+
+int32_t leyline_partition_address(const uint8_t *spec_ptr,
+                                  uintptr_t spec_len,
+                                  const uint8_t *entries_ptr,
+                                  uintptr_t entries_len,
+                                  uint8_t *out_buf,
+                                  uintptr_t out_len);
+
 #endif  /* LEYLINE_CAS_FFI_H */

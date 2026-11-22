@@ -40,7 +40,13 @@ fn wasm_export_surface_is_exact() {
     // gate must move only when the exported surface deliberately changes.
     assert_eq!(
         funcs,
-        ["leyline_derive_key", "leyline_hash_bytes"],
+        [
+            "leyline_cas_alloc",
+            "leyline_cas_free",
+            "leyline_derive_key",
+            "leyline_hash_bytes",
+            "leyline_partition_address",
+        ],
         "exported function surface drifted in {path}"
     );
     // Linear memory must be exported — the caller-provided input/output

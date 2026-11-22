@@ -52,6 +52,8 @@ fn field(name: &str, ordinal: u16, ty: FieldType) -> StructField {
         doc: None,
         optional: false,
         default: None,
+        cli_position: None,
+        cli_value_name: None,
     }
 }
 

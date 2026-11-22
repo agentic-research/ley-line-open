@@ -310,3 +310,18 @@ explicitly avoids helm's failure modes:
 
 If a feature looks like it might pull this toward helm-shaped
 templating, reject the feature.
+
+
+## CLI metadata in tool definitions
+
+Annotate an input field with `$Traits.position(0)` to mark a zero-based
+positional argument or `$Traits.valueName("file")` to supply the name in a
+help placeholder. Tooldefs represents those annotations as
+`x-leyline-cli-position` and `x-leyline-cli-value-name` on the input property.
+`$Traits.op((name = "runtime_plan", tags = ["standalone"]))` carries opaque
+consumer tags under `_meta["leyline.dev/cliTags"]`.
+
+The generator accepts one union per struct. Cap'n Proto allows additional
+named union groups, which schema-bridge diagnoses explicitly. A
+`$Traits.doc` annotation on a union variant also gets a named diagnostic.
+An optional Zod validator has a matching optional TypeScript property.

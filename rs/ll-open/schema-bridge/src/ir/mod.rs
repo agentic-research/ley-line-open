@@ -92,6 +92,7 @@ pub struct OpInfo {
     pub input: String,
     pub output: String,
     pub errors: Vec<String>,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,6 +136,8 @@ pub struct StructField {
     // `"task"`). Lowered to the property's JSON Schema `default`.
     // `None` when unannotated.
     pub default: Option<String>,
+    pub cli_position: Option<u16>,
+    pub cli_value_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

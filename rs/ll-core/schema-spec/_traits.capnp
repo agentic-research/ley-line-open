@@ -134,8 +134,7 @@ annotation doc @0xd3b652fd6a4debee (field, struct, enum, enumerant) :Text;
 # annotation. Targets that emit a required-set honor it:
 #   - JSON Schema (schema-bridge): the field is DROPPED from the
 #     `required` array. Un-annotated fields stay required.
-#   - zod/Go: NOT lowered today (would be `.optional()` / a pointer
-#     field) — explicitly a no-op for those targets per §Naming 4.
+#   - Zod and TypeScript: optional validator and optional property.
 annotation optional @0xd3b652fd6a4debef (field) :Void;
 
 # `$Default(json)` — field's default value, encoded as a JSON literal in
@@ -175,6 +174,11 @@ annotation default @0xd3b652fd6a4debf0 (field) :Text;
 # every lookup into a scan.
 annotation map @0xd3b652fd6a4debf1 (field) :Void;
 
+# CLI metadata carried by tooldefs for a consumer-owned command surface.
+# Position is zero-based. valueName is the help placeholder without brackets.
+annotation position @0xd3b652fd6a4debf2 (field) :UInt16;
+annotation valueName @0xd3b652fd6a4debf3 (field) :Text;
+
 # ── §Struct-level annotations ─────────────────────────────────────────────
 
 # `$Op(input, output, errors)` — declares a struct represents an
@@ -198,6 +202,7 @@ struct OpInfo {
   # Append-only (ordinal 3, a pointer field like the others) per the
   # SCHEMA-EVOLUTION RULES above.
   name    @3 :Text;        # externally-visible operation/tool name
+  tags    @4 :List(Text);  # opaque tags interpreted by the consumer
 }
 
 annotation op @0xd3b652fd6a4debed (struct, interface) :OpInfo;

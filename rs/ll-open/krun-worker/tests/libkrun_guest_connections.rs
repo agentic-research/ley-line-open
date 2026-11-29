@@ -47,7 +47,7 @@ use leyline_runtime::backends::libkrun::backend::{KrunWorkerBackend, KrunWorkerC
 use leyline_runtime::backends::libkrun::confinement::{
     LoopbackDirection, VSOCK_UNIX_BASE_PORT, confinement_manifest, guest_loopback_channels,
 };
-use leyline_runtime::confinement::{ConfinementManifest, UnixSocketGrant};
+use leyline_runtime::confinement::{ConfinementManifest, GuestSocketEndpoint, UnixSocketGrant};
 use leyline_runtime::{
     BackendClass, DigestRef, ExecutionRequest, ExecutionService, ResourceLimits, RunState,
 };
@@ -391,6 +391,8 @@ struct Run<'a> {
     environment: BTreeMap<String, String>,
     manifest: Option<&'a ConfinementManifest>,
     hijack: bool,
+    /// The operator's `--persistent-state-root`, when the run is given one.
+    persistent_state_root: Option<&'a Path>,
     run_id: &'a str,
     /// Where the guest program sits in the rootfs, guest-relative.
     executable: &'a str,
@@ -406,6 +408,7 @@ impl<'a> Run<'a> {
             environment: BTreeMap::new(),
             manifest: None,
             hijack: false,
+            persistent_state_root: None,
             run_id,
             executable: "bin/guest",
         }
@@ -520,6 +523,9 @@ impl<'a> Run<'a> {
             .expect("list this process's descriptors");
         if self.hijack {
             command.arg("--tsi-hijack-inet");
+        }
+        if let Some(root) = self.persistent_state_root {
+            command.arg("--persistent-state-root").arg(root);
         }
         let (library_var, library_dir) = hypervisor::library_path_env(self.libkrunfw);
         let mut child = command
@@ -942,7 +948,10 @@ fn only_the_declared_ports_exist_and_they_match_the_pure_function() {
     let expected_tcp: Vec<String> = channels
         .iter()
         .filter(|channel| channel.direction == LoopbackDirection::Dial)
-        .map(|channel| channel.guest_port.to_string())
+        .map(|channel| match &channel.endpoint {
+            GuestSocketEndpoint::Tcp(port) => port.to_string(),
+            other => panic!("this document presents TCP only, got {other:?}"),
+        })
         .collect();
     let expected_vsock: Vec<String> = channels
         .iter()
@@ -2005,3 +2014,231 @@ fn main() {
     }
 }
 "#;
+
+// ---------------------------------------------------------------------------
+// §6 `guestPath`: a channel presented as a UNIX socket in the guest
+// (bead `ley-line-open-db2172`, GitHub #601), and §2 `guestState`: one
+// operator-provisioned directory a service keeps across runs (bead
+// `ley-line-open-e0e595`, GitHub #600).
+//
+// The documents are built from JSON through `ConfinementManifest::parse`, the
+// path an issuer's document takes, so these tests also name what a runtime
+// without either clause does with them.
+
+/// `base_manifest` with `extend` applied to its JSON, parsed back.
+fn parsed_manifest(
+    libkrunfw: &Path,
+    extend: impl FnOnce(&mut serde_json::Value),
+) -> ConfinementManifest {
+    let mut document: serde_json::Value =
+        serde_json::from_str(&base_manifest(libkrunfw).to_canonical_json().unwrap()).unwrap();
+    extend(&mut document);
+    ConfinementManifest::parse(&document.to_string()).expect("the run's confinement document")
+}
+
+/// §6 entries as JSON, in document order.
+fn with_socket_entries(libkrunfw: &Path, entries: Vec<serde_json::Value>) -> ConfinementManifest {
+    parsed_manifest(libkrunfw, |document| {
+        document["unixSocket"] = serde_json::json!({ "allow": entries });
+    })
+}
+
+/// An unmodified UNIX-socket workload: it listens on `$LISTEN_ADDR`, dials
+/// `$DB_ADDR`, and reports the reply, the dial socket's type and mode, and
+/// what an undeclared guest path gives. Then it answers each served
+/// connection's line as `guest#<n>:<line>`.
+const UNIX_WORKLOAD: &str = r#"use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+
+fn main() {
+    let listener = UnixListener::bind(std::env::var("LISTEN_ADDR").unwrap()).unwrap();
+    let dial = std::env::var("DB_ADDR").unwrap();
+    let mode = match std::fs::symlink_metadata(&dial) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            format!("{:o}", meta.permissions().mode() & 0o777)
+        }
+        Ok(_) => "not-a-socket".to_owned(),
+        Err(error) => format!("{:?}", error.kind()),
+    };
+    let undeclared = match UnixStream::connect("/tmp/undeclared.sock") {
+        Ok(_) => "connected".to_owned(),
+        Err(error) => format!("{:?}", error.kind()),
+    };
+    let reply = match UnixStream::connect(&dial) {
+        Ok(mut peer) => {
+            writeln!(peer, "hello-DB_ADDR").unwrap();
+            let mut reply = String::new();
+            BufReader::new(&peer).read_line(&mut reply).unwrap();
+            reply.trim_end().to_owned()
+        }
+        Err(error) => format!("{:?}", error.kind()),
+    };
+    println!("connections-probe: dialed DB_ADDR={reply} mode={mode} undeclared={undeclared}");
+    let mut served = 0u32;
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        served += 1;
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        let _ = write!(stream, "guest#{served}:{line}");
+    }
+}
+"#;
+
+/// #601 acceptance 1–3: a workload that only dials a UNIX socket reaches its
+/// declared peer, and one that only listens on a UNIX socket is reached from
+/// the host path, on a live guest, with no change to either. The dial socket
+/// is init's, mode 0600; an undeclared guest path has nothing behind it.
+/// Twelve more presentations at the longest guest path (107 bytes) ride
+/// along: their list does not fit on the guest kernel command line, so init
+/// must read it from the file the worker writes.
+#[test]
+fn guest_unix_sockets_present_both_directions_to_an_unmodified_workload() {
+    let _serial = common::serial();
+    let Some(libkrunfw) = hypervisor::libkrunfw_or_skip() else {
+        return;
+    };
+    if !presentation_is_live_here() {
+        return;
+    }
+    let (_fixture, root) = fixture();
+    let dial = root.join("db.sock");
+    let serve = root.join("api.sock");
+    let peers = answer_dials(UnixListener::bind(&dial).expect("the declared peer"));
+    let mut entries = vec![
+        serde_json::json!({"path": dial.display().to_string(), "mode": "connect",
+                           "guestPath": "/tmp/db.sock"}),
+        serde_json::json!({"path": serve.display().to_string(), "mode": "bind",
+                           "guestPath": "/tmp/api.sock"}),
+    ];
+    for index in 0..12 {
+        let guest = format!("/tmp/{index:x}{}", "a".repeat(101));
+        assert_eq!(guest.len(), 107);
+        entries.push(serde_json::json!({
+            "path": root.join(format!("c{index}.sock")).display().to_string(),
+            "mode": "bind",
+            "guestPath": guest,
+        }));
+    }
+    let manifest = with_socket_entries(&libkrunfw, entries);
+    let mut booted = Run::new(&root, &libkrunfw, UNIX_WORKLOAD, "unix-presentation")
+        .env("DB_ADDR", "/tmp/db.sock")
+        .env("LISTEN_ADDR", "/tmp/api.sock")
+        .manifest(&manifest)
+        .boot();
+    let from_host = connect_unix(&serve).map(|mut stream| exchange(&mut stream, "s"));
+    let worker_pid = booted.guest.pid() as i32;
+    let stderr = booted.guest.end();
+    assert_eq!(
+        booted.report, "dialed DB_ADDR=host:hello-DB_ADDR mode=600 undeclared=NotFound",
+        "{stderr}"
+    );
+    assert_eq!(from_host.as_deref().ok(), Some("guest#1:s"), "{stderr}");
+    // The dial reached the declared peer through the VMM, the worker process.
+    assert_eq!(peers.recv_timeout(REPORT_BOUND).unwrap(), worker_pid);
+    assert_eq!(booted.digest, manifest.confinement_digest().unwrap());
+}
+
+/// The serve relay connects only to a socket at the declared path itself: a
+/// workload that listens elsewhere and links the declared path to its
+/// listener is not reached through the link.
+#[test]
+fn a_guest_path_served_through_a_symbolic_link_is_not_reached() {
+    let _serial = common::serial();
+    let Some(libkrunfw) = hypervisor::libkrunfw_or_skip() else {
+        return;
+    };
+    if !presentation_is_live_here() {
+        return;
+    }
+    let (_fixture, root) = fixture();
+    let socket = root.join("link.sock");
+    let manifest = with_socket_entries(
+        &libkrunfw,
+        vec![serde_json::json!({"path": socket.display().to_string(), "mode": "bind",
+                                "guestPath": "/tmp/link.sock"})],
+    );
+    let source = r#"use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixListener;
+fn main() {
+    let listener = UnixListener::bind("/tmp/real.sock").unwrap();
+    symlink("/tmp/real.sock", "/tmp/link.sock").unwrap();
+    println!("connections-probe: listening");
+    for mut stream in listener.incoming().map(Result::unwrap) {
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        writeln!(stream, "reached:{line}").unwrap();
+    }
+}
+"#;
+    let mut booted = Run::new(&root, &libkrunfw, source, "symlinked-unix")
+        .manifest(&manifest)
+        .boot();
+    let reply = exchange(&mut connect_unix(&socket).expect("the host end"), "s");
+    let stderr = booted.guest.end();
+    assert_eq!(booted.report, "listening");
+    assert!(!reply.starts_with("reached"), "{reply}\n{stderr}");
+}
+
+/// The state guest: with argument `write` it writes and syncs
+/// `/data/service-state`; either way it reports the file's contents (or the
+/// error kind) and holds the VM.
+const STATE_GUEST: &str = r#"use std::io::Write;
+fn main() {
+    let path = "/data/service-state";
+    if std::env::args().nth(1).as_deref() == Some("write") {
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(b"saved-across-runs").unwrap();
+        file.sync_all().unwrap();
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => println!("connections-probe: {text}"),
+        Err(error) => println!("connections-probe: {:?}", error.kind()),
+    }
+    loop {
+        std::thread::park();
+    }
+}
+"#;
+
+/// #600 at the worker: a guest granted `guestState` writes a file under
+/// `/data`; while that VM runs, a second worker for the same namespace is
+/// refused; once it ends, a new run with a fresh root reads the file back.
+#[test]
+fn guest_state_outlives_the_run_and_admits_one_vm_at_a_time() {
+    let _serial = common::serial();
+    let Some(libkrunfw) = hypervisor::libkrunfw_or_skip() else {
+        return;
+    };
+    if !presentation_is_live_here() {
+        return;
+    }
+    let (_fixture, root) = fixture();
+    let state = root.join("state");
+    fs::create_dir_all(state.join("service")).expect("the operator provisions the namespace");
+    let manifest = parsed_manifest(&libkrunfw, |document| {
+        document["guestState"] = serde_json::json!("service");
+    });
+    let launch = |run_id: &'static str| {
+        let mut run = Run::new(&root, &libkrunfw, STATE_GUEST, run_id).manifest(&manifest);
+        run.persistent_state_root = Some(&state);
+        run
+    };
+
+    let mut first = launch("state-write").args(&["write"]).boot();
+    assert_eq!(first.report, "saved-across-runs");
+    let busy = launch("state-concurrent").refused();
+    assert!(busy.contains("already in use"), "{busy}");
+    first.guest.end();
+
+    let mut second = launch("state-read").boot();
+    let stderr = second.guest.end();
+    assert_eq!(second.report, "saved-across-runs", "{stderr}");
+    assert_eq!(second.digest, manifest.confinement_digest().unwrap());
+    assert_eq!(
+        fs::read_to_string(state.join("service/service-state")).unwrap(),
+        "saved-across-runs"
+    );
+}

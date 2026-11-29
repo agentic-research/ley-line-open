@@ -313,6 +313,18 @@ impl PreparedVm<'_> {
             .add_virtiofs_backend(self.context_id(), tag, dax_window, backend)
     }
 
+    /// Attach the explicitly authorized host state directory with DAX disabled.
+    pub(crate) fn add_guest_state(&self, path: &std::path::Path) -> Result<(), ExecutionError> {
+        let tag = CString::new(leyline_runtime::backends::libkrun::worker::GUEST_STATE_TAG)
+            .expect("static guest-state tag has no NUL");
+        let path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| ExecutionError::invalid("guestState host path contains a NUL"))?;
+        // SAFETY: both C strings live through the call.
+        check_ffi("krun_add_virtiofs guestState", unsafe {
+            krun::krun_add_virtiofs(self.context_id(), tag.as_ptr(), path.as_ptr())
+        })
+    }
+
     /// Enter the VMM. A successful libkrun invocation takes over and exits the
     /// worker process; this returns only for a pre-entry error.
     pub fn enter(mut self) -> Result<(), ExecutionError> {

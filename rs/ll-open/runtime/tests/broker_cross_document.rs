@@ -308,6 +308,11 @@ fn every_cross_document_mismatch_is_refused_naming_the_connection() {
             .with_guest_port(port)
             .expect("guestPort")
     };
+    let with_path = |path: &str, guest: &str| {
+        UnixSocketGrant::connect(path)
+            .with_guest_path(guest)
+            .expect("guestPath")
+    };
 
     let (native, native_probe) = brokered(&host, BackendClass::Native);
     let (microvm, microvm_probe) = brokered(&host, BackendClass::MicroVm);
@@ -364,7 +369,45 @@ fn every_cross_document_mismatch_is_refused_naming_the_connection() {
                 with_port(&api, 13306),
                 UnixSocketGrant::connect(&db),
             ])),
-            vec!["connection `api`", "guestPort 13306", "native tier"],
+            vec!["connection `api`", "Tcp(13306)", "native tier"],
+        ),
+        (
+            "a guestPath on the native tier",
+            &native,
+            &native_probe,
+            Some(manifest(vec![
+                with_path(&api, "/run/api.sock"),
+                UnixSocketGrant::connect(&db),
+            ])),
+            vec!["connection `api`", "/run/api.sock", "native tier"],
+        ),
+        (
+            "an endpoint presented at both guest addresses",
+            &microvm,
+            &microvm_probe,
+            Some(manifest(vec![
+                with_port(&api, 13306),
+                with_path(&api, "/run/api.sock"),
+                with_port(&db, 13307),
+            ])),
+            vec!["connection `api`", "2 times"],
+        ),
+        (
+            "a serve presentation on the endpoint beside its dial",
+            &microvm,
+            &microvm_probe,
+            Some(manifest(vec![
+                with_path(&api, "/run/api.sock"),
+                with_port(&db, 13307),
+                UnixSocketGrant::bind(&api)
+                    .with_guest_path("/run/api-serve.sock")
+                    .expect("a serve presentation"),
+            ])),
+            vec![
+                "connection `api`",
+                "§6 bind grant",
+                "bind the broker's socket",
+            ],
         ),
         (
             "the native spelling on the microVM tier",
@@ -374,7 +417,7 @@ fn every_cross_document_mismatch_is_refused_naming_the_connection() {
                 with_port(&api, 13306),
                 UnixSocketGrant::connect(&db),
             ])),
-            vec!["connection `db`", "no guestPort", "microVM tier"],
+            vec!["connection `db`", "no guestPort or guestPath", "microVM tier"],
         ),
         (
             "a bind grant on the endpoint",
@@ -461,6 +504,16 @@ fn every_cross_document_mismatch_is_refused_naming_the_connection() {
     let microvm_ok = manifest(vec![with_port(&api, 13306), with_port(&db, 13307)]);
     assert_eq!(
         cross_document(BackendClass::MicroVm, declared.document(), &microvm_ok),
+        Ok(())
+    );
+    // A connection presented as a guest UNIX socket is the same one connect
+    // grant on the endpoint, in the other guest spelling.
+    let microvm_unix = manifest(vec![
+        with_path(&api, "/run/api.sock"),
+        with_port(&db, 13307),
+    ]);
+    assert_eq!(
+        cross_document(BackendClass::MicroVm, declared.document(), &microvm_unix),
         Ok(())
     );
 }

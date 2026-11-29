@@ -11,6 +11,11 @@
       "description": "Contract identifier. A runner that does not recognise this value refuses the manifest rather than interpreting it under a different version's rules.",
       "const": "cloister/confinement/v1"
     },
+    "guestState": {
+      "description": "README §2 `guestState`: one namespace naming a directory the operator provisions under the daemon's state root, mounted at /data in a microVM guest and kept across runs, one VM at a time. A name, never a path; the operator's directory placement is not part of the document. Refused by tiers with no guest.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
     "fs": {
       "description": "Filesystem dimension (README §2). Compiled to landlock_ruleset_add_rule on Linux and sandbox_init path allow-lists on macOS.",
       "type": "object",
@@ -147,6 +152,17 @@
             "mode": { "enum": ["connect", "bind"] },
             "guestPort": { "$ref": "#/$defs/GuestPort" }
           }
+        },
+        {
+          "description": "A connect or bind grant presented to a guest workload as a UNIX socket at guestPath (README §6 `guestPath`, bead ley-line-open-db2172). Two grants presenting one guest path are refused by the runner, which the schema cannot relate.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "mode", "guestPath"],
+          "properties": {
+            "path": { "$ref": "#/$defs/AbsolutePath" },
+            "mode": { "enum": ["connect", "bind"] },
+            "guestPath": { "$ref": "#/$defs/GuestPath" }
+          }
         }
       ]
     },
@@ -155,6 +171,12 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 65535
+    },
+    "GuestPath": {
+      "description": "An absolute path inside a Linux guest where a UNIX socket is presented: at most 107 bytes (a Linux sun_path less its NUL), every component a non-empty run of POSIX portable filename characters other than `.` and `..`.",
+      "type": "string",
+      "maxLength": 107,
+      "pattern": "^(?:/(?!\\.\\.?(?:/|$))[A-Za-z0-9._-]+)+$"
     },
     "AbsolutePath": {
       "description": "An absolute, canonical path prefix. Canonicalization (symlinks resolved, `.` and `..` collapsed) happens at manifest-compile time; a manifest containing a non-canonical prefix is rejected. The `..` exclusion is expressible here and enforced; symlink resolution is not expressible in JSON Schema and remains the runner's obligation.",

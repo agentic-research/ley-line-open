@@ -113,16 +113,32 @@ impl FsGrant {
 /// listener on `127.0.0.1:<guestPort>`. The issuer chooses it and the digest
 /// commits to it; nothing downstream derives one. `ConnectBind` carries none:
 /// one guest port cannot be both the presentation's listener and the
-/// workload's.
+/// workload's. `guest_endpoint` is that address, or README §6 `guestPath`
+/// (bead `ley-line-open-db2172`): a UNIX socket at a guest path in its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestSocketEndpoint {
+    /// `guestPort`: TCP on the guest's loopback.
+    Tcp(u16),
+    /// `guestPath`: a UNIX socket at this absolute guest path.
+    Unix(String),
+}
+
+/// The longest README §6 `guestPath`: a Linux `sun_path` (108 bytes) less its
+/// terminating NUL. The guest is Linux whatever the host is.
+pub const GUEST_PATH_MAX: usize = 107;
+
+/// The longest README §2 `guestState` namespace.
+pub const GUEST_STATE_MAX: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnixSocketGrant {
     Connect {
         path: String,
-        guest_port: Option<u16>,
+        guest_endpoint: Option<GuestSocketEndpoint>,
     },
     Bind {
         path: String,
-        guest_port: Option<u16>,
+        guest_endpoint: Option<GuestSocketEndpoint>,
     },
     ConnectBind {
         path: String,
@@ -133,14 +149,14 @@ impl UnixSocketGrant {
     pub fn connect(path: impl Into<String>) -> Self {
         Self::Connect {
             path: path.into(),
-            guest_port: None,
+            guest_endpoint: None,
         }
     }
 
     pub fn bind(path: impl Into<String>) -> Self {
         Self::Bind {
             path: path.into(),
-            guest_port: None,
+            guest_endpoint: None,
         }
     }
 
@@ -163,29 +179,90 @@ impl UnixSocketGrant {
                 self.path()
             )));
         }
+        self.with_guest_endpoint(GuestSocketEndpoint::Tcp(port))
+    }
+
+    /// Present this channel as a Unix socket at an absolute guest path.
+    pub fn with_guest_path(self, path: impl Into<String>) -> Result<Self, ExecutionError> {
+        self.with_guest_endpoint(GuestSocketEndpoint::Unix(path.into()))
+    }
+
+    /// The README §6 `guestPath` rule, shared by the builder and the parser:
+    /// absolute, at most [`GUEST_PATH_MAX`] bytes, and every component a
+    /// non-empty run of the POSIX portable filename characters other than `.`
+    /// and `..`. The character set keeps the path one token on the guest
+    /// init's channel list (`,` and `:` separate entries and fields there)
+    /// and gives it exactly one spelling.
+    fn validate_guest_endpoint(endpoint: &GuestSocketEndpoint) -> Result<(), ExecutionError> {
+        match endpoint {
+            GuestSocketEndpoint::Tcp(0) => Err(ExecutionError::invalid(
+                "confinement/v1 §6 guestPort must be 1-65535",
+            )),
+            GuestSocketEndpoint::Unix(path)
+                if !path.starts_with('/')
+                    || path.len() > GUEST_PATH_MAX
+                    || path[1..].split('/').any(|part| {
+                        matches!(part, "" | "." | "..")
+                            || !part.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                            })
+                    }) =>
+            {
+                Err(ExecutionError::invalid(format!(
+                    "confinement/v1 §6 guestPath {path:?} must be an absolute path of at \
+                     most {GUEST_PATH_MAX} bytes whose components are POSIX portable \
+                     filenames (A-Z a-z 0-9 . _ -), none of them empty, `.` or `..`"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn with_guest_endpoint(self, endpoint: GuestSocketEndpoint) -> Result<Self, ExecutionError> {
+        Self::validate_guest_endpoint(&endpoint)?;
+        if let Some(held) = self.guest_endpoint()
+            && held != &endpoint
+        {
+            return Err(ExecutionError::invalid(format!(
+                "confinement/v1 §6 grant {:?} already presents at {held:?}; a grant \
+                 carries one guest address, guestPort or guestPath, never both",
+                self.path()
+            )));
+        }
         match self {
             Self::Connect { path, .. } => Ok(Self::Connect {
                 path,
-                guest_port: Some(port),
+                guest_endpoint: Some(endpoint),
             }),
             Self::Bind { path, .. } => Ok(Self::Bind {
                 path,
-                guest_port: Some(port),
+                guest_endpoint: Some(endpoint),
             }),
             Self::ConnectBind { path } => Err(ExecutionError::invalid(format!(
-                "confinement/v1 §6 guestPort {port} on the connect-bind grant {path:?} \
-                 is refused: a dial presentation listens on the guest port and a \
-                 served one needs the workload listening there, and one port \
+                "confinement/v1 §6 guest address {endpoint:?} on the connect-bind grant \
+                 {path:?} is refused: a dial presentation listens at the guest address \
+                 and a served one needs the workload listening there, and one address \
                  cannot be both. Declare the dial and the serve as two grants."
             ))),
         }
     }
 
+    /// Where the microVM tier presents this channel in the guest: README §6
+    /// `guestPort` or `guestPath`, at most one of them.
+    pub fn guest_endpoint(&self) -> Option<&GuestSocketEndpoint> {
+        match self {
+            Self::Connect { guest_endpoint, .. } | Self::Bind { guest_endpoint, .. } => {
+                guest_endpoint.as_ref()
+            }
+            Self::ConnectBind { .. } => None,
+        }
+    }
+
     /// The guest loopback port this channel is presented on, if any.
     pub fn guest_port(&self) -> Option<u16> {
-        match self {
-            Self::Connect { guest_port, .. } | Self::Bind { guest_port, .. } => *guest_port,
-            Self::ConnectBind { .. } => None,
+        match self.guest_endpoint() {
+            Some(GuestSocketEndpoint::Tcp(port)) => Some(*port),
+            _ => None,
         }
     }
 
@@ -228,14 +305,20 @@ impl UnixSocketGrant {
     fn canonical_value(&self) -> serde_json::Value {
         if let Self::Connect {
             path,
-            guest_port: None,
+            guest_endpoint: None,
         } = self
         {
             return serde_json::Value::String(path.clone());
         }
         let mut entry: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-        if let Some(port) = self.guest_port() {
-            entry.insert("guestPort".into(), serde_json::Value::from(port));
+        match self.guest_endpoint() {
+            Some(GuestSocketEndpoint::Tcp(port)) => {
+                entry.insert("guestPort".into(), serde_json::Value::from(*port));
+            }
+            Some(GuestSocketEndpoint::Unix(path)) => {
+                entry.insert("guestPath".into(), serde_json::Value::from(path.as_str()));
+            }
+            None => {}
         }
         entry.insert(
             "mode".into(),
@@ -339,12 +422,12 @@ fn one_or_many<'v>(
     }
 }
 
-/// Read one §6 object entry: `path`, `mode`, and optionally `guestPort`.
+/// Read one §6 object entry: `path`, `mode`, and optionally `guestPort` or `guestPath`.
 ///
-/// `"mode": "connect"` is accepted only beside a `guestPort`. Without one, a
+/// `"mode": "connect"` is accepted only beside a guest endpoint. Without one, a
 /// connect grant is the bare string, and accepting the object too would give
 /// one grant two spellings that digest differently. With one, the object is
-/// the only spelling the grant has. Keys other than these three are refused:
+/// the only spelling the grant has. Keys outside this vocabulary are refused:
 /// a reader that dropped one would digest a document whose clause had no
 /// effect.
 fn parse_unix_socket_object(
@@ -352,7 +435,7 @@ fn parse_unix_socket_object(
 ) -> Result<UnixSocketGrant, ExecutionError> {
     if let Some(key) = map
         .keys()
-        .find(|key| !matches!(key.as_str(), "path" | "mode" | "guestPort"))
+        .find(|key| !matches!(key.as_str(), "path" | "mode" | "guestPort" | "guestPath"))
     {
         return Err(ExecutionError::invalid(format!(
             "unknown confinement/v1 §6 unixSocket.allow key {key:?}; refusing rather \
@@ -378,24 +461,43 @@ fn parse_unix_socket_object(
             Some(port)
         }
     };
-    let grant = match (
-        map.get("mode").and_then(serde_json::Value::as_str),
-        guest_port,
-    ) {
-        (Some("connect"), Some(_)) => UnixSocketGrant::connect(path),
-        (Some("bind"), _) => UnixSocketGrant::bind(path),
-        (Some("connect-bind"), _) => UnixSocketGrant::connect_bind(path),
-        (other, _) => {
+    let guest_path = map
+        .get("guestPath")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| {
+                    ExecutionError::invalid(format!(
+                        "confinement/v1 §6 guestPath for {path:?} must be a string path, \
+                         got {value}"
+                    ))
+                })
+        })
+        .transpose()?;
+    if guest_port.is_some() && guest_path.is_some() {
+        return Err(ExecutionError::invalid(format!(
+            "confinement/v1 §6 grant {path:?} carries both guestPort and guestPath; a \
+             grant carries one guest address"
+        )));
+    }
+    let grant = match map.get("mode").and_then(serde_json::Value::as_str) {
+        Some("connect") if guest_port.is_some() || guest_path.is_some() => {
+            UnixSocketGrant::connect(path)
+        }
+        Some("bind") => UnixSocketGrant::bind(path),
+        Some("connect-bind") => UnixSocketGrant::connect_bind(path),
+        other => {
             return Err(ExecutionError::invalid(format!(
                 "unixSocket.allow mode must be \"bind\" or \"connect-bind\", or \
-                 \"connect\" beside a guestPort (connect-only is otherwise the \
-                 bare-string form), got {other:?}"
+                 \"connect\" beside a guestPort or guestPath (connect-only is otherwise \
+                 the bare-string form), got {other:?}"
             )));
         }
     };
-    match guest_port {
-        Some(port) => grant.with_guest_port(port),
-        None => Ok(grant),
+    match (guest_port, guest_path) {
+        (Some(port), _) => grant.with_guest_port(port),
+        (_, Some(path)) => grant.with_guest_path(path),
+        _ => Ok(grant),
     }
 }
 
@@ -413,6 +515,7 @@ pub struct ConfinementManifest {
     /// structural equality is document equality.
     ports: Vec<PortGrant>,
     unix_sockets: Vec<UnixSocketGrant>,
+    guest_state: Option<String>,
     /// Ascending and distinct, kept so by `with_connect_local`.
     connect_local: Vec<u16>,
 }
@@ -441,6 +544,9 @@ pub struct Dimensions<'a> {
     pub credential_source: Option<&'a str>,
     /// §6 — UNIX sockets this workload may reach. Empty means none.
     pub unix_sockets: &'a [UnixSocketGrant],
+    /// §2 `guestState` — the operator-provisioned state namespace the microVM
+    /// tier mounts at `/data`. `None` means the run keeps nothing.
+    pub guest_state: Option<&'a str>,
     /// §3 `network.connectLocal` — the loopback ports this workload may
     /// `connect(2)` to, ascending. Empty means none, which is the default.
     ///
@@ -474,8 +580,35 @@ impl ConfinementManifest {
             allow_hosts: Vec::new(),
             ports: Vec::new(),
             unix_sockets: Vec::new(),
+            guest_state: None,
             connect_local: Vec::new(),
         }
+    }
+
+    /// Grant README §2 `guestState`: the directory `namespace` names under the
+    /// operator's state root, mounted at `/data` in the guest and kept across
+    /// runs. The namespace is one lowercase name, never a path, so it cannot
+    /// leave the root and two namespaces cannot differ by case on a
+    /// case-insensitive host filesystem.
+    pub fn with_guest_state(
+        mut self,
+        namespace: impl Into<String>,
+    ) -> Result<Self, ExecutionError> {
+        let namespace = namespace.into();
+        let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        if namespace.len() > GUEST_STATE_MAX
+            || !namespace.bytes().next().is_some_and(alphanumeric)
+            || !namespace
+                .bytes()
+                .all(|byte| alphanumeric(byte) || matches!(byte, b'-' | b'_'))
+        {
+            return Err(ExecutionError::invalid(format!(
+                "confinement/v1 guestState {namespace:?} must be one name of 1-{GUEST_STATE_MAX} \
+                 characters matching [a-z0-9][a-z0-9_-]*"
+            )));
+        }
+        self.guest_state = Some(namespace);
+        Ok(self)
     }
 
     /// Declare §5's vault backend.
@@ -656,7 +789,10 @@ impl ConfinementManifest {
                 "confinement/v1 §6 unixSocket.allow path {path:?} must not traverse with `..`"
             )));
         }
-        // One guest port, one channel: two presentations on one port would
+        if let Some(endpoint) = grant.guest_endpoint() {
+            UnixSocketGrant::validate_guest_endpoint(endpoint)?;
+        }
+        // One guest address, one channel: two presentations on one would
         // leave the guest with an address that names neither of them.
         if let Some(port) = grant.guest_port()
             && let Some(held) = self
@@ -668,6 +804,17 @@ impl ConfinementManifest {
                 "confinement/v1 §6 guestPort {port} is declared for both {:?} and \
                  {path:?}; a document presents each guest port once",
                 held.path()
+            )));
+        }
+        if let Some(GuestSocketEndpoint::Unix(guest_path)) = grant.guest_endpoint()
+            && self
+                .unix_sockets
+                .iter()
+                .any(|held| held.guest_endpoint() == grant.guest_endpoint())
+        {
+            return Err(ExecutionError::invalid(format!(
+                "confinement/v1 §6 guestPath {guest_path:?} is declared twice; a \
+                 document presents each guest path once"
             )));
         }
         self.unix_sockets.push(grant);
@@ -713,6 +860,7 @@ impl ConfinementManifest {
             ports: self.port_binds(),
             credential_source: self.credential_source(),
             unix_sockets: &self.unix_sockets,
+            guest_state: self.guest_state.as_deref(),
             connect_local: self.connect_local(),
         }
     }
@@ -795,6 +943,7 @@ impl ConfinementManifest {
             ports: _,
             credential_source,
             unix_sockets,
+            guest_state,
             connect_local: _,
         } = self.dimensions();
         let theirs = other.dimensions();
@@ -810,6 +959,9 @@ impl ConfinementManifest {
         }
         if unix_sockets != theirs.unix_sockets {
             differing.push("§6 unixSocket.allow");
+        }
+        if guest_state != theirs.guest_state {
+            differing.push("§2 guestState");
         }
         if !differing.is_empty() {
             return Err(ExecutionError::invalid(format!(
@@ -850,6 +1002,12 @@ impl ConfinementManifest {
             root.insert(
                 "credentialSource".into(),
                 serde_json::Value::String(source.clone()),
+            );
+        }
+        if let Some(namespace) = &self.guest_state {
+            root.insert(
+                "guestState".into(),
+                serde_json::Value::String(namespace.clone()),
             );
         }
         if !self.fs_allow.is_empty() {
@@ -954,7 +1112,13 @@ impl ConfinementManifest {
         for key in object.keys() {
             if !matches!(
                 key.as_str(),
-                "version" | "credentialSource" | "fs" | "network" | "port" | "unixSocket"
+                "version"
+                    | "credentialSource"
+                    | "fs"
+                    | "network"
+                    | "port"
+                    | "unixSocket"
+                    | "guestState"
             ) {
                 return Err(ExecutionError::invalid(format!(
                     "unknown confinement/v1 dimension {key:?}; refusing rather \
@@ -989,6 +1153,17 @@ impl ConfinementManifest {
                 .as_str()
                 .ok_or_else(|| ExecutionError::invalid("credentialSource must be a string"))?;
             manifest = manifest.with_credential_source(source)?;
+        }
+
+        if let Some(namespace) = object.get("guestState") {
+            let namespace = namespace
+                .as_str()
+                .ok_or_else(|| {
+                    ExecutionError::invalid(format!(
+                        "confinement/v1 guestState must be a namespace string, got {namespace}"
+                    ))
+                })?;
+            manifest = manifest.with_guest_state(namespace)?;
         }
 
         if let Some(fs) = object.get("fs") {

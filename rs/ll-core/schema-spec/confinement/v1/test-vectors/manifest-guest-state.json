@@ -1,0 +1,107 @@
+{
+  "version": "cloister/confinement/v1",
+  "description": "confinement/v1 README §2 `guestState`: one operator-provisioned state directory a microVM workload keeps across runs, mounted at /data (ley-line-open-e0e595). `cases` pin canonicalization and confinementDigest; every `rejects` input is refused by the parser, and by the schema where `schemaRefuses` is true.",
+  "cases": [
+    {
+      "name": "guest-state-alone",
+      "description": "The namespace is the whole clause: the operator's directory placement is not part of the document.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": "service-01"
+      },
+      "canonical": "{\n  \"guestState\": \"service-01\",\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:87eaeb29a21b521fdf6545b660749b2f96355527dd007e600fe837b328bad0da"
+    },
+    {
+      "name": "guest-state-beside-other-dimensions",
+      "description": "guestState is a top-level key and sorts with the others.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": "notme_do",
+        "fs": {
+          "allow": [
+            "/etc/hosts"
+          ]
+        },
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/db.sock"
+            }
+          ]
+        }
+      },
+      "canonical": "{\n  \"fs\": {\n    \"allow\": [\n      \"/etc/hosts\"\n    ]\n  },\n  \"guestState\": \"notme_do\",\n  \"unixSocket\": {\n    \"allow\": [\n      {\n        \"guestPath\": \"/run/db.sock\",\n        \"mode\": \"connect\",\n        \"path\": \"/run/llo/conn/db.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:9b9cf77b924a12414a5841767e00691d187f5b263f63a88720a5feab7ec49db5"
+    }
+  ],
+  "rejects": [
+    {
+      "name": "guest-state-traversal",
+      "description": "A namespace is one name, never a path.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": "../service"
+      }
+    },
+    {
+      "name": "guest-state-slash",
+      "description": "A namespace is one name, never a path.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": "a/b"
+      }
+    },
+    {
+      "name": "guest-state-empty",
+      "description": "A namespace has at least one character.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": ""
+      }
+    },
+    {
+      "name": "guest-state-uppercase",
+      "description": "Lowercase only, so two namespaces cannot differ by case on a case-insensitive host filesystem.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": "Service"
+      }
+    },
+    {
+      "name": "guest-state-leading-dash",
+      "description": "A namespace starts with a letter or digit.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": "-service"
+      }
+    },
+    {
+      "name": "guest-state-too-long",
+      "description": "At most 64 characters.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "guest-state-not-a-string",
+      "description": "The namespace is text.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": {
+          "name": "service"
+        }
+      }
+    }
+  ]
+}

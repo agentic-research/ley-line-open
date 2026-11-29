@@ -8,7 +8,7 @@
 //! the canonical bytes and digests the spec pins, keep a grant without
 //! `guestPort` in its one pre-extension spelling, and refuse every reject.
 
-use leyline_runtime::confinement::{ConfinementManifest, UnixSocketGrant};
+use leyline_runtime::confinement::{ConfinementManifest, GuestSocketEndpoint, UnixSocketGrant};
 use serde_json::Value;
 
 fn vectors() -> Value {
@@ -59,8 +59,13 @@ fn every_reject_is_refused_by_the_parser() {
         let name = reject["name"].as_str().expect("named");
         let error = ConfinementManifest::parse(&reject["input"].to_string())
             .expect_err(&format!("reject {name} must be refused"));
+        let detail = error.to_string();
         assert!(
-            error.to_string().contains("§6") || error.to_string().contains("unixSocket"),
+            if reject["input"].get("guestState").is_some() {
+                detail.contains("guestState")
+            } else {
+                detail.contains("§6") || detail.contains("unixSocket")
+            },
             "reject {name}: the refusal must name the dimension: {error}"
         );
     }
@@ -71,6 +76,11 @@ fn every_reject_is_refused_by_the_parser() {
 #[test]
 fn the_builder_refuses_what_the_parser_refuses() {
     assert!(UnixSocketGrant::connect("/s").with_guest_port(0).is_err());
+    let forged = UnixSocketGrant::Connect {
+        path: "/s".into(),
+        guest_endpoint: Some(GuestSocketEndpoint::Unix("relative.sock".into())),
+    };
+    assert!(ConfinementManifest::new().with_unix_socket(forged).is_err());
     assert!(
         UnixSocketGrant::connect_bind("/s")
             .with_guest_port(13306)

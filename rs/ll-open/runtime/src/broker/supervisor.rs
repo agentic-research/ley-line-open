@@ -146,8 +146,8 @@ pub fn tier_delivers(class: BackendClass, os: &str) -> Result<(), String> {
     }
     Err(match class {
         BackendClass::MicroVm => format!(
-            "the {tier} tier on {os} does not deliver connections: a §6 guestPort is \
-             presented on macOS only"
+            "the {tier} tier on {os} does not deliver connections: a §6 guestPort or \
+             guestPath is presented on macOS only"
         ),
         BackendClass::Native => format!(
             "the {tier} tier on {os} does not deliver connections: it cannot mediate a \
@@ -160,8 +160,9 @@ pub fn tier_delivers(class: BackendClass, os: &str) -> Result<(), String> {
 /// confinement manifest. Each refusal names the connection and the grant.
 ///
 /// - every endpoint has exactly one §6 connect grant on that exact path, in
-///   the tier's spelling: the object form carrying `guestPort` on the microVM
-///   tier, the bare string on the native tier;
+///   the tier's spelling: the object form carrying a guest address
+///   (`guestPort`, or `guestPath` since bead `ley-line-open-db2172`) on the
+///   microVM tier, the bare string on the native tier;
 /// - no §6 grant that can bind (`bind`, `connect-bind`) names an endpoint or
 ///   is a directory grant containing one;
 /// - no §2 `fs.allow` grant with write access covers an endpoint: its path,
@@ -206,18 +207,18 @@ pub fn cross_document(
                     "the confinement manifest has no §6 connect grant on that path".into(),
                 ));
             }
-            [grant] => match (class, grant.guest_port()) {
+            [grant] => match (class, grant.guest_endpoint()) {
                 (BackendClass::MicroVm, None) => {
                     return Err(refuse(
-                        "its §6 connect grant carries no guestPort, and the microVM tier \
-                         presents a connection on the guest's loopback"
+                        "its §6 connect grant carries no guestPort or guestPath, and the \
+                         microVM tier presents a connection to the guest workload at one"
                             .into(),
                     ));
                 }
-                (BackendClass::Native, Some(port)) => {
+                (BackendClass::Native, Some(address)) => {
                     return Err(refuse(format!(
-                        "its §6 connect grant carries guestPort {port}, and the native tier \
-                         has no guest loopback; the grant is the bare path there"
+                        "its §6 connect grant carries the guest address {address:?}, and the \
+                         native tier has no guest; the grant is the bare path there"
                     )));
                 }
                 _ => {}

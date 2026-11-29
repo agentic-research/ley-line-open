@@ -59,21 +59,19 @@ dirs = "6"
 env_logger = "0.11"
 libc = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
-
+# `leyline execution-author` (bead ley-line-open-d820db): encodes the
+# execution/v1 RunSpec and RunGrant from JSON, derives their identities and
+# attaches detached signatures, so an issuer outside Rust uses LLO's own
+# encoders. tests/agent_in_guest.rs and tests/execution_evidence.rs use the
+# same crates.
 capnp = { workspace = true }
-
 capnp-json = { workspace = true }
-
 leyline-public-schema = { path = "../../ll-core/public-schema" }
-
 leyline-envelope = { path = "../envelope" }
-
 leyline-core = { path = "../../ll-core/core" }
-
-serde_json = { workspace = true }
-
-base64 = "0.22"
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+base64 = "0.22"
 
 [dev-dependencies]
 # tests/agent_in_guest.rs: builds the execution/v1 RunSpec and RunGrant a

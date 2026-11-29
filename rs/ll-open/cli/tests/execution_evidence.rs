@@ -541,3 +541,26 @@ fn non_rust_issuer_prepares_signed_artifacts_the_daemon_accepts() {
         "{reply}"
     );
 }
+
+#[test]
+fn the_catalog_command_admits_a_served_workspace_only_for_a_serving_daemon() {
+    let catalog = json!({"entries": [{
+        "artifactDigest": format!("blake3-256:{}", "a".repeat(64)),
+        "mediaType": "application/vnd.leyline.agent.v1",
+        "rootfs": {"algorithm": "blake3-256", "value": "b".repeat(64)},
+        "executable": "bin/agent",
+        "workspaceInputs": [{"name": "repo", "served": true}],
+    }]});
+    let refused = execution_author("catalog", &json!({"catalog": catalog}));
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("source-backed workspace provider"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let admitted = author_json(
+        "catalog",
+        &json!({"catalog": catalog, "servesWorkspace": true}),
+    );
+    assert_eq!(admitted, catalog);
+}

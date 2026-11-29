@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import urllib.parse
 
 
 def canonical_request_bytes(
@@ -35,6 +36,11 @@ def canonical_request_bytes(
     GET-style proxy calls pass body="" — the trailing LF before the empty
     body is REQUIRED (the empty string is a field, not a missing field).
     """
+    parsed = urllib.parse.urlsplit(url)
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError(
+            f"Interlace 0.1.0 §3.2 signs the full request URL; {url!r} has no scheme or authority"
+        )
     body_bytes = body.encode("utf-8") if isinstance(body, str) else body
     prefix = f"{method}\n{url}\n{ts_ms}\n{nonce_b64url_no_pad}\n".encode("utf-8")
     return prefix + body_bytes

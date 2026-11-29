@@ -1024,6 +1024,20 @@ fn parse_struct<'a>(
         });
     }
 
+    // A positional argument names one slot on the command line; two fields
+    // claiming the same slot leave a consumer no order to parse them in.
+    let mut positions = std::collections::BTreeMap::new();
+    for field in &fields {
+        if let Some(position) = field.cli_position
+            && let Some(earlier) = positions.insert(position, &field.name)
+        {
+            return Err(SchemaBridgeError::SchemaShape(format!(
+                "struct {name}: fields {earlier} and {} both claim $Traits.position({position})",
+                field.name
+            )));
+        }
+    }
+
     Ok(Struct {
         name,
         doc: sann.doc,

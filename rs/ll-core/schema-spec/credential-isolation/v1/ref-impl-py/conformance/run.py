@@ -146,13 +146,17 @@ def run_proxy_envelope_canonical() -> None:
     for v in data["vectors"]:
         label = v["name"]
         ins = v["inputs"]
-        canonical = envelope.canonical_request_bytes(
-            ins["method"],
-            ins["url"],
-            ins["ts_ms"],
-            ins["nonce_b64url_no_pad"],
-            ins["body"],
-        )
+        try:
+            canonical = envelope.canonical_request_bytes(
+                ins["method"],
+                ins["url"],
+                ins["ts_ms"],
+                ins["nonce_b64url_no_pad"],
+                ins["body"],
+            )
+        except ValueError as refused:
+            REPORT.failed(label, str(refused))
+            continue
         if canonical.hex() != v["expected_canonical_bytes_hex"]:
             REPORT.failed(
                 label,
@@ -268,10 +272,14 @@ def run_adversarial_tamper_canonical() -> None:
         label = v["name"]
         ins = v["inputs"]
         if v["kind"] == "envelope":
-            actual = envelope.canonical_request_sha256_hex(
-                ins["method"], ins["url"], ins["ts_ms"],
-                ins["nonce_b64url_no_pad"], ins["body"],
-            )
+            try:
+                actual = envelope.canonical_request_sha256_hex(
+                    ins["method"], ins["url"], ins["ts_ms"],
+                    ins["nonce_b64url_no_pad"], ins["body"],
+                )
+            except ValueError as refused:
+                REPORT.failed(label, str(refused))
+                continue
         elif v["kind"] == "receipt":
             actual = receipt.receipt_digest_hex(receipt.ReceiptFields(**ins["receipt_fields"]))
         else:

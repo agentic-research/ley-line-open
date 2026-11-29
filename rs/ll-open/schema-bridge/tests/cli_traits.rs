@@ -49,6 +49,17 @@ fn cli_annotations_reach_tooldefs_and_zod_optional_types() {
 }
 
 #[test]
+fn two_fields_claiming_one_position_are_refused() {
+    let error = compile_schema("duplicate-position.capnp")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("fields from and to both claim $Traits.position(0)"),
+        "{error}"
+    );
+}
+
+#[test]
 fn legal_capnp_union_shapes_get_named_generator_diagnostics() {
     let multi = compile_schema("multiple-unions.capnp")
         .unwrap_err()

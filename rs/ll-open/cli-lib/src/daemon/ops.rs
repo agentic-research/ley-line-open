@@ -6032,11 +6032,7 @@ mod tests {
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT)",
             )?;
-            leyline_ts::schema::set_meta(
-                conn,
-                crate::store_root::DERIVED_FROM_KEY,
-                "not a stamp",
-            )?;
+            leyline_ts::schema::set_meta(conn, crate::store_root::DERIVED_FROM_KEY, "not a stamp")?;
             Ok(())
         })
         .unwrap();

@@ -135,6 +135,8 @@ annotation doc @0xd3b652fd6a4debee (field, struct, enum, enumerant) :Text;
 #   - JSON Schema (schema-bridge): the field is DROPPED from the
 #     `required` array. Un-annotated fields stay required.
 #   - Zod and TypeScript: optional validator and optional property.
+#   - Go: ignored; the field is a plain value and an absent key decodes
+#     as its zero value.
 annotation optional @0xd3b652fd6a4debef (field) :Void;
 
 # `$Default(json)` — field's default value, encoded as a JSON literal in
@@ -175,7 +177,11 @@ annotation default @0xd3b652fd6a4debf0 (field) :Text;
 annotation map @0xd3b652fd6a4debf1 (field) :Void;
 
 # CLI metadata carried by tooldefs for a consumer-owned command surface.
-# Position is zero-based. valueName is the help placeholder without brackets.
+# Position is zero-based; two fields of one struct claiming one position
+# are refused. valueName is the help placeholder without brackets.
+# tooldefs emits them as `x-leyline-cli-position` and
+# `x-leyline-cli-value-name` on the input property; JSON Schema, zod and
+# Go drop them. See _traits.md §3.4.
 annotation position @0xd3b652fd6a4debf2 (field) :UInt16;
 annotation valueName @0xd3b652fd6a4debf3 (field) :Text;
 

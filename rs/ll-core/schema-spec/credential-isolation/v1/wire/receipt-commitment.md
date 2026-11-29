@@ -5,11 +5,12 @@ for every proxy call (success OR upstream error). Pinned by the route
 handler's `ProxyCallReceipt` interface
 (`src/routes/vault-proxy.ts:501`).
 
-Receipts are the third load-bearing property of v1 (see README §"What
-this capability is"): a third party with the master pubkey can verify
-a peer's history offline without holding any credential bytes. This
-document specifies the credential-isolation commitment. Interlace 0.1.0
-§4 defines a separate receipt-chain protocol.
+This document specifies the credential-isolation commitment: the ten
+fields and the SHA-256 over them. It does not specify a receipt
+signature, a chain over receipts, or the encoding of the
+`Interlace-Receipt` response header; v1 leaves all three unspecified,
+and no vector pins them. Interlace 0.1.0 §4 defines a separate
+receipt-chain protocol, which this commitment does not claim to follow.
 
 ## Receipt shape
 

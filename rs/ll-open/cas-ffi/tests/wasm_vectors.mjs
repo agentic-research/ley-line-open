@@ -51,11 +51,26 @@ for (const vector of vectors.partition) {
   prefix[0] = domains[vector.domain];
   prefix.writeUInt32LE(vector.canonVersion, 1);
   const spec = Buffer.concat([prefix, u64(scheme.length), scheme, u64(params.length), params]);
-  const entries = Buffer.concat([
-    u64(vector.entries.length),
-    ...vector.entries.flatMap(({ addr, a, b }) => [Buffer.from(addr, "hex"), u64(a), u64(b)]),
+  const encodeEntries = (list) => Buffer.concat([
+    u64(list.length),
+    ...list.flatMap(({ addr, a, b }) => [Buffer.from(addr, "hex"), u64(a), u64(b)]),
   ]);
+  const entries = encodeEntries(vector.entries);
   assert.equal(call(cas.leyline_partition_address, [spec, entries]), vector.address, vector.name);
+  // Set domains (ChunkSet, RowSet) commit to the multiset of entries, so any
+  // enumeration order folds to one address; ByteStream commits to its order.
+  if (vector.entries.length > 1) {
+    const reversed = call(cas.leyline_partition_address, [spec, encodeEntries([...vector.entries].reverse())]);
+    if (vector.domain === "ByteStream") {
+      assert.notEqual(reversed, vector.address, `${vector.name}: ByteStream order is committed`);
+    } else {
+      assert.equal(reversed, vector.address, `${vector.name}: set order is erased`);
+    }
+  }
+  // A declared scheme length of 2^32 + n must be refused, not truncated to n
+  // by a 32-bit usize: truncation would fold this spec to the vector's address.
+  const wide = Buffer.concat([prefix, u64(2n ** 32n + BigInt(scheme.length)), scheme, u64(params.length), params]);
+  assert.equal(call(cas.leyline_partition_address, [wide, entries], -1), "a5".repeat(32), `${vector.name}: wide scheme length`);
   assert.equal(call(cas.leyline_partition_address, [spec, entries.subarray(0, -1)], -1), "a5".repeat(32));
   assert.equal(call(cas.leyline_partition_address, [spec, u64(2n ** 32n)], -1), "a5".repeat(32));
   assert.equal(call(cas.leyline_partition_address, [Buffer.concat([spec, Buffer.of(0)]), entries], -1), "a5".repeat(32));

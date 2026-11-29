@@ -57,7 +57,7 @@ The proxy streams the upstream response back **unchanged**:
 ```
 <upstream-status-code> <upstream-status-message>
 <all upstream response headers, except those reserved below>
-Interlace-Receipt: <signed-receipt-base64url>
+Interlace-Receipt: <receipt>
 
 <upstream response body, streamed unchanged>
 ```
@@ -65,8 +65,10 @@ Interlace-Receipt: <signed-receipt-base64url>
 **Reserved response headers** (set/overwritten by the proxy, not
 copied from upstream):
 
-- `Interlace-Receipt` — required, the signed audit receipt for this
-  call (see `receipt-commitment.md`).
+- `Interlace-Receipt` — required, the audit receipt for this call. Its
+  ten committed fields and their SHA-256 commitment are defined in
+  `receipt-commitment.md`; the header's encoding and any signature over
+  it are unspecified in v1.
 - `Server` — set to `cloister/credential-isolation/v1`.
 
 **All other upstream response headers MUST pass through unchanged**,

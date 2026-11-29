@@ -2,9 +2,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use capnp::introspect::{Introspect, TypeVariant};
+use capnp::introspect::Introspect;
 use capnp::message::Builder;
-use capnp::schema::StructSchema;
 use clap::Subcommand;
 use leyline_core::ContentAddressed;
 use leyline_envelope::{PAYLOAD_TYPE, Statement, Subject, UnsignedStatement, VerifyingKey, pae};
@@ -82,6 +81,14 @@ impl From<EvidenceRole> for EvidenceField {
 struct DetachedSignature {
     signature_b64: String,
     pubkey_b64: String,
+    /// leyline-sign-helper's `/sign` response carries a `kid` beside the
+    /// signature, so its response is accepted as it comes. The helper's kid
+    /// is its own construction (base64url of SHA-256(pubkey)[..8]), not the
+    /// canonical kid an envelope or grant names, so it is not read: the
+    /// emitted keyid is always `canonical_kid(pubkey_b64)`, and the
+    /// signature check binds that key (bead ley-line-open-8cee68).
+    #[serde(rename = "kid")]
+    _helper_kid: Option<String>,
 }
 
 impl DetachedSignature {
@@ -128,70 +135,15 @@ fn read_input<T: DeserializeOwned>() -> Result<T> {
     serde_json::from_reader(std::io::stdin().lock()).context("read authoring request from stdin")
 }
 
-/// Refuse a JSON key the execution/v1 struct does not define, naming its path.
-///
-/// `capnp_json` skips unknown keys, so a misspelled field would encode as
-/// its default and the issuer would sign bytes other than the ones it wrote
-/// (bead ley-line-open-7c72ef). The daemon keeps its carrier tolerance; the
-/// authoring path is where a caller decides what to sign, so it is strict.
-/// execution.capnp carries no `$Json.name`, so a JSON key is its field name.
-fn refuse_unknown_keys(value: &Value, schema: StructSchema, path: &str) -> Result<()> {
-    let Some(object) = value.as_object() else {
-        return Ok(());
-    };
-    let fields = schema.get_fields()?;
-    for (key, child) in object {
-        let field = fields
-            .iter()
-            .find(|field| {
-                field
-                    .get_proto()
-                    .get_name()
-                    .ok()
-                    .and_then(|n| n.to_str().ok())
-                    == Some(key)
-            })
-            .ok_or_else(|| anyhow::anyhow!("{path}.{key} is not an execution/v1 field"))?;
-        refuse_unknown_keys_in(child, field.get_type(), &format!("{path}.{key}"))?;
-    }
+fn refuse_unknown_input<T: Introspect>(object: &str, value: &Value) -> Result<()> {
+    leyline_runtime::transport::refuse_unknown_execution_keys::<T>(object, value)?;
     Ok(())
-}
-
-fn refuse_unknown_keys_in(value: &Value, ty: capnp::introspect::Type, path: &str) -> Result<()> {
-    match ty.which() {
-        TypeVariant::Struct(raw) => refuse_unknown_keys(value, raw.into(), path),
-        TypeVariant::List(element) => {
-            for (index, item) in value.as_array().into_iter().flatten().enumerate() {
-                refuse_unknown_keys_in(item, element, &format!("{path}[{index}]"))?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn struct_schema<T: Introspect>() -> StructSchema {
-    match T::introspect().which() {
-        TypeVariant::Struct(raw) => raw.into(),
-        _ => unreachable!("generated execution/v1 roots are structs"),
-    }
-}
-
-/// Both guards the authoring path runs before encoding: the transport's own
-/// named refusal of retired limit keys, then every other unknown key.
-fn refuse_unknown_input(object: &str, value: &Value, schema: StructSchema) -> Result<()> {
-    leyline_runtime::transport::refuse_unknown_limit_keys(&json!({ object: value }).to_string())?;
-    refuse_unknown_keys(value, schema, object)
 }
 
 fn spec(input: SpecInput) -> Result<Value> {
     ensure!(!input.grant_id.is_empty(), "grantId is required");
     ensure!(!input.replay_key.is_empty(), "replayKey is required");
-    refuse_unknown_input(
-        "spec",
-        &input.spec,
-        struct_schema::<execution_capnp::run_spec::Owned>(),
-    )?;
+    refuse_unknown_input::<execution_capnp::run_spec::Owned>("spec", &input.spec)?;
     let mut message = Builder::new_default();
     let mut spec = message.init_root::<execution_capnp::run_spec::Builder<'_>>();
     capnp_json::from_json(&input.spec.to_string(), spec.reborrow()).context("encode RunSpec")?;
@@ -211,11 +163,7 @@ fn spec(input: SpecInput) -> Result<Value> {
 }
 
 fn grant(input: GrantInput) -> Result<Value> {
-    refuse_unknown_input(
-        "grant",
-        &input.grant,
-        struct_schema::<execution_capnp::run_grant::Owned>(),
-    )?;
+    refuse_unknown_input::<execution_capnp::run_grant::Owned>("grant", &input.grant)?;
     let mut message = Builder::new_default();
     let mut grant = message.init_root::<execution_capnp::run_grant::Builder<'_>>();
     capnp_json::from_json(&input.grant.to_string(), grant.reborrow()).context("encode RunGrant")?;

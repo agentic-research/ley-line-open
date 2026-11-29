@@ -6021,6 +6021,30 @@ mod tests {
         assert_eq!(status["current_root"], hex::encode(published), "{status}");
     }
 
+    /// `store_root` is absent whenever the live store's address cannot be
+    /// read, not only before the first stamp: an unparseable stamp leaves
+    /// `status` answering without it rather than failing (bead
+    /// ley-line-open-d13576). The share still refuses a grant at open time.
+    #[tokio::test]
+    async fn status_omits_store_root_when_the_stamp_is_unreadable() {
+        let (_dir, ctx) = setup();
+        ctx.with_write(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT)",
+            )?;
+            leyline_ts::schema::set_meta(
+                conn,
+                crate::store_root::DERIVED_FROM_KEY,
+                "not a stamp",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let status = call(&ctx, json!({"op": "status"}));
+        assert_eq!(status["ok"], true, "{status}");
+        assert!(status.get("store_root").is_none(), "{status}");
+    }
+
     #[test]
     fn read_root_hex_propagates_open_failure() {
         let bad_path = std::path::Path::new("/dev/null/definitely_not_a_directory/ctrl");

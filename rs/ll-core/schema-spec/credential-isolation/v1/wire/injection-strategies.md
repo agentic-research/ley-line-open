@@ -106,8 +106,15 @@ Path traversal:
 Serialize the resulting JSON compactly, with object keys sorted
 lexicographically by UTF-16 code unit at every depth. Preserve array
 order and unrelated JSON values. Emit strings as UTF-8, escaping as in
-JSON.stringify. The injection fixtures pin body bytes for the cases
-they cover.
+JSON.stringify. Emit every number as JSON.stringify emits an
+ECMAScript Number: the shortest decimal that round-trips the double the
+literal names, so `1.0` becomes `1`, `1e2` becomes `100`, `-0.0` becomes
+`0` and `1E-7` becomes `1e-7`. Refuse a body that holds an integer literal
+outside ±(2^53 − 1), which no double carries exactly, rather than send the
+upstream a different number than the caller wrote. A literal beyond the
+double range becomes `null`, as JSON.stringify writes an infinity. The
+injection fixtures and `test-vectors/body-field-numbers.json` pin body
+bytes for the cases they cover.
 
 ### `passthrough` (ADR-0040 amendment — audit, not custody)
 

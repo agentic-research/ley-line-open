@@ -173,7 +173,14 @@ This is v1. Breaking changes require a new directory
 (`cloister-spec/credential-isolation/v2/`) and a new capability name
 in the manifest (`cloister/credential-isolation/v2`). Within v1,
 errata-only changes that don't break test vectors are clarifications;
-they update the README/wire docs but leave the applicable vectors byte-stable. Corrected draft vectors are re-pinned in `VECTORS.sha256`.
+they update the README/wire docs and leave the vectors byte-stable.
+
+While the status is Draft, a vector that contradicts this
+specification is corrected in place under v1 and re-pinned in
+`VECTORS.sha256`, as the errata above record. The re-pin ships as a
+change to LLO's schema surface, so an implementation pins the vectors by
+digest and re-vendors them on that release. The v2 rule binds once v1
+leaves Draft.
 
 ## Tracking
 

@@ -128,9 +128,8 @@ pub fn start_json<B: crate::Backend, R: ExecutionResolver>(
 /// old-shape `{"memoryBytes": …, "cpuMillis": …}` (execution/v1 before
 /// ADR-0035's OCI amendment) would decode to "no ceiling" and run with none.
 /// The removed keys are named with their replacements so the refusal says how
-/// to fix the request. `leyline execution-author` runs the same check before
-/// an issuer signs, so the bytes it signs are the bytes the daemon decodes.
-pub fn refuse_unknown_limit_keys(input_json: &str) -> Result<(), ExecutionError> {
+/// to fix the request.
+fn refuse_unknown_limit_keys(input_json: &str) -> Result<(), ExecutionError> {
     const LIMIT_KEYS: [&str; 5] = ["wallTimeMs", "outputBytes", "memory", "cpu", "pids"];
     const NESTED_KEYS: [(&str, &[&str]); 3] = [
         ("memory", &["limit"]),
@@ -175,6 +174,79 @@ pub fn refuse_unknown_limit_keys(input_json: &str) -> Result<(), ExecutionError>
         }
     }
     Ok(())
+}
+
+/// Refuse any key of `value` that the execution/v1 struct `T` does not
+/// define, recursively, naming its path from `object`; the retired limit
+/// keys get [`refuse_unknown_limit_keys`]'s named replacements first.
+///
+/// `capnp_json` skips unknown keys, so a misspelled field encodes as its
+/// default. Where a caller is about to sign the encoding, that is a field
+/// silently removed from what it signs (bead ley-line-open-7c72ef), so
+/// `leyline execution-author` runs this before it encodes. The daemon's
+/// start path keeps its carrier tolerance and refuses only the limit keys,
+/// whose absence would fail open. execution.capnp carries no `$Json.name`
+/// and no unions, so a JSON key is its field name.
+pub fn refuse_unknown_execution_keys<T: capnp::introspect::Introspect>(
+    object: &str,
+    value: &serde_json::Value,
+) -> Result<(), ExecutionError> {
+    refuse_unknown_limit_keys(&serde_json::json!({ object: value }).to_string())?;
+    match T::introspect().which() {
+        capnp::introspect::TypeVariant::Struct(raw) => {
+            refuse_unknown_keys(value, raw.into(), object)
+        }
+        _ => Err(ExecutionError::invalid(format!(
+            "{object} is not an execution/v1 struct"
+        ))),
+    }
+}
+
+fn refuse_unknown_keys(
+    value: &serde_json::Value,
+    schema: capnp::schema::StructSchema,
+    path: &str,
+) -> Result<(), ExecutionError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    let fields = schema
+        .get_fields()
+        .map_err(|error| ExecutionError::invalid(format!("{path}: schema: {error}")))?;
+    for (key, child) in object {
+        let field = fields
+            .iter()
+            .find(|field| {
+                field
+                    .get_proto()
+                    .get_name()
+                    .ok()
+                    .and_then(|name| name.to_str().ok())
+                    == Some(key)
+            })
+            .ok_or_else(|| {
+                ExecutionError::invalid(format!("{path}.{key} is not an execution/v1 field"))
+            })?;
+        refuse_unknown_keys_in(child, field.get_type(), &format!("{path}.{key}"))?;
+    }
+    Ok(())
+}
+
+fn refuse_unknown_keys_in(
+    value: &serde_json::Value,
+    ty: capnp::introspect::Type,
+    path: &str,
+) -> Result<(), ExecutionError> {
+    match ty.which() {
+        capnp::introspect::TypeVariant::Struct(raw) => refuse_unknown_keys(value, raw.into(), path),
+        capnp::introspect::TypeVariant::List(element) => {
+            for (index, item) in value.as_array().into_iter().flatten().enumerate() {
+                refuse_unknown_keys_in(item, element, &format!("{path}[{index}]"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn start_json_with_verifier<B: crate::Backend, R: ExecutionResolver>(

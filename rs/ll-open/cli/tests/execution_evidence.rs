@@ -486,7 +486,10 @@ fn non_rust_issuer_prepares_signed_artifacts_the_daemon_accepts() {
         let bytes = URL_SAFE_NO_PAD.decode(payload.as_str().unwrap()).unwrap();
         json!({
             "signature_b64": URL_SAFE_NO_PAD.encode(issuer.sign_message(&bytes).to_bytes()),
-            "pubkey_b64": URL_SAFE_NO_PAD.encode(issuer.verifying_key().to_bytes())
+            "pubkey_b64": URL_SAFE_NO_PAD.encode(issuer.verifying_key().to_bytes()),
+            // leyline-sign-helper's /sign response as it comes, with its
+            // own kid; the emitted keyid is still the canonical kid.
+            "kid": "helper-kid"
         })
     };
     let payload = author_json("evidence", &evidence);

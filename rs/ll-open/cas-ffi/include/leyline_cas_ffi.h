@@ -96,6 +96,10 @@ int32_t leyline_derive_key(const uint8_t *ctx_ptr,
  * the count (u64 LE) followed by that many records of address (32 bytes),
  * a (u64 LE), and b (u64 LE).
  *
+ * ByteStream commits to the entries in the order given. ChunkSet and
+ * RowSet are sets: the fold sorts whole entries first, so any enumeration
+ * order gives one address, while each entry's a and b stay committed.
+ *
  * Returns 32 on success. Returns -1 on malformed input or an invalid
  * output argument, leaving the output untouched.
  *

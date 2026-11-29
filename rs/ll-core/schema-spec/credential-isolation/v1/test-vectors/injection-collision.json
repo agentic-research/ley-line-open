@@ -58,7 +58,7 @@
     },
     {
       "name": "body_overwrite_at_json_path",
-      "description": "Skill JSON body already contains the credential field. The bodyField strategy OVERWRITES — same rationale as the header case. The output is re-serialized canonically (sort_keys=True, separators=(',', ':')), so the field order is alphabetical regardless of input order.",
+      "description": "Skill JSON body already contains the credential field. The bodyField strategy OVERWRITES — same rationale as the header case. The output is re-serialized per wire/injection-strategies.md § bodyField, so keys are sorted by UTF-16 code unit regardless of input order.",
       "strategy": "bodyField",
       "inputs": {
         "credential": "real-vault-FAKE",

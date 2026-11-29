@@ -172,13 +172,78 @@ def _set_json_path(doc: dict, path: str, value: object) -> dict:
     return doc
 
 
-def _sort_json_keys(value: object) -> object:
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+class _Number(float):
+    """A JSON number as an ECMAScript Number: the double the literal names."""
+
+
+def _parse_int(literal: str) -> _Number:
+    # An integer literal a double cannot hold exactly would reach the upstream
+    # as a different number than the caller wrote, so it is refused.
+    if abs(int(literal)) > MAX_SAFE_INTEGER:
+        raise ValueError("bodyField: the body holds an integer too large to carry exactly")
+    return _Number(int(literal))
+
+
+def _parse_constant(literal: str) -> None:
+    raise ValueError(f"bodyField: {literal} is not JSON")
+
+
+def _es_number(value: float) -> str:
+    """ECMAScript Number::toString, which JSON.stringify emits.
+
+    Python's repr is the shortest round-tripping decimal, the same digits
+    ECMAScript chooses; only the layout differs. A literal past the double
+    range parses to an infinity, which JSON.stringify emits as null.
+    """
+    if value != value or value in (float("inf"), float("-inf")):
+        return "null"
+    if value == 0:
+        return "0"  # including -0
+    sign = "-" if value < 0 else ""
+    shortest = repr(abs(value))
+    mantissa, _, exp_text = shortest.partition("e")
+    whole, _, frac = mantissa.partition(".")
+    digits = (whole + frac).lstrip("0")
+    point = len(whole.lstrip("0")) if whole.strip("0") else -(len(frac) - len(frac.lstrip("0")))
+    n = point + (int(exp_text) if exp_text else 0)
+    digits = digits.rstrip("0")
+    k = len(digits)
+    if k <= n <= 21:
+        return sign + digits + "0" * (n - k)
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + "0" * (-n) + digits
+    e = n - 1
+    e_text = ("+" if e >= 0 else "-") + str(abs(e))
+    if k == 1:
+        return sign + digits + "e" + e_text
+    return sign + digits[0] + "." + digits[1:] + "e" + e_text
+
+
+def _es_json(value: object) -> str:
+    """JSON text as Cloister's sortedJson writes it: keys sorted by UTF-16
+    code unit at every depth, no whitespace, JSON.stringify scalars."""
     if isinstance(value, dict):
         keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
-        return {key: _sort_json_keys(value[key]) for key in keys}
+        return "{" + ",".join(f"{_es_string(k)}:{_es_json(value[k])}" for k in keys) + "}"
     if isinstance(value, list):
-        return [_sort_json_keys(item) for item in value]
-    return value
+        return "[" + ",".join(_es_json(item) for item in value) + "]"
+    if isinstance(value, bool) or value is None:
+        return json.dumps(value)
+    if isinstance(value, float):
+        return _es_number(value)
+    return _es_string(value)
+
+
+def _es_string(value: str) -> str:
+    # json.dumps escapes as JSON.stringify does once non-ASCII passes through;
+    # a lone surrogate becomes its \uXXXX escape, as well-formed stringify does.
+    text = json.dumps(value, ensure_ascii=False)
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def inject_body_field(
@@ -189,17 +254,26 @@ def inject_body_field(
 
     Body MUST be valid JSON (decode-able); proxy rejects non-JSON bodies
     when the strategy is bodyField (per spec). The merged JSON is
-    re-serialized with `separators=(",", ":")` for byte stability across
-    implementations — the same canonicalization the wire spec uses.
+    re-serialized per wire/injection-strategies.md § bodyField: sorted keys,
+    no whitespace, and every number in ECMAScript Number form. An integer
+    literal outside the safe-integer range is refused.
     """
-    doc = json.loads(req.body) if req.body else {}
+    doc = (
+        json.loads(
+            req.body,
+            parse_int=_parse_int,
+            parse_float=_Number,
+            parse_constant=_parse_constant,
+        )
+        if req.body
+        else {}
+    )
     if not isinstance(doc, dict):
         raise ValueError(
             f"bodyField requires a JSON object body; got {type(doc).__name__}"
         )
     _set_json_path(doc, json_path, credential)
-    merged = json.dumps(_sort_json_keys(doc), separators=(",", ":"), ensure_ascii=False)
-    merged = merged.encode("utf-8", "backslashreplace").decode("utf-8")
+    merged = _es_json(doc)
     return UpstreamRequest(
         method=req.method,
         url=_join_upstream(upstream_base, req.upstream_path, req.query),

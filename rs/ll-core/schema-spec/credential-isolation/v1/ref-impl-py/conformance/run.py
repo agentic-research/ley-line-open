@@ -98,10 +98,20 @@ def _run_injection_file(filename: str, suite_name: str) -> None:
         )
         fn = injection.STRATEGY_DISPATCH[v["strategy"]]
         kwargs = dict(ins.get("strategy_params", {}))
+        refusal = v.get("expected_refusal")
         try:
             out = fn(req, ins["credential"], ins["upstream_base"], **kwargs)
+        except ValueError as e:
+            if refusal is not None and refusal in str(e):
+                REPORT.passed(label)
+            else:
+                REPORT.failed(label, f"injection raised: {e}")
+            continue
         except Exception as e:  # noqa: BLE001
             REPORT.failed(label, f"injection raised: {type(e).__name__}: {e}")
+            continue
+        if refusal is not None:
+            REPORT.failed(label, f"injection succeeded; expected refusal {refusal!r}")
             continue
         exp = v["expected_upstream_request"]
         if out.method != exp["method"]:
@@ -135,6 +145,10 @@ def run_injection_fixtures() -> None:
 
 def run_injection_collision() -> None:
     _run_injection_file("injection-collision.json", "injection-collision")
+
+
+def run_body_field_numbers() -> None:
+    _run_injection_file("body-field-numbers.json", "body-field-numbers")
 
 
 # ── 2. proxy envelope canonical bytes ───────────────────────────────────
@@ -427,6 +441,7 @@ def main() -> None:
     try:
         run_injection_fixtures()
         run_injection_collision()
+        run_body_field_numbers()
         run_proxy_envelope_canonical()
         run_receipt_commitment()
         run_path_parsing()

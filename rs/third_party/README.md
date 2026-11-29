@@ -225,13 +225,20 @@ and apply unchanged to `v1.19.6`; `0007` to `0012` were written on top of
     each host connection to the workload's socket at the path, only when
     the path itself is a socket under real directories, never through a
     link. The variable may instead name a regular file of at most 16 KiB
-    holding the list, which the worker writes in the run's root, because
+    holding the list, which the worker writes in the run's root and init
+    removes once read, because
     sixty-four 107-byte paths do not fit on the 2048-byte arm64 kernel
     command line. A patch rather than a guest-side helper: the relay that
     presents a channel is init's (patch `0010`), the only guest process
     that runs before the workload and is not the workload's to replace,
     and a helper would be one more guest binary for LLO to build and ship
     beside it.
+18. `0018` — **init: mount the listed virtio-fs devices nosuid and nodev.**
+    Every `KRUN_VIRTIOFS_MOUNTS` device is a host directory (the workspace
+    share, a confinement/v1 `guestState` directory): a set-id bit or device
+    node on it is the host's file, and on a directory that persists one
+    guest could leave it for the next. Mounted `MS_NOSUID | MS_NODEV`, as
+    `0012` mounts `/tmp` (bead `ley-line-open-e0e595`).
 
 The spike that motivated them is on branch `spike/bb8cc1-virtiofs-backend`
 (bead `ley-line-open-bb8cc1`).

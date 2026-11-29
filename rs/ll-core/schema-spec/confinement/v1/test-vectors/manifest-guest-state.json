@@ -3,6 +3,16 @@
   "description": "confinement/v1 README §2 `guestState`: one operator-provisioned state directory a microVM workload keeps across runs, mounted at /data (ley-line-open-e0e595). `cases` pin canonicalization and confinementDigest; every `rejects` input is refused by the parser, and by the schema where `schemaRefuses` is true.",
   "cases": [
     {
+      "name": "guest-state-at-64",
+      "description": "The longest namespace: 64 characters. One more is the reject guest-state-too-long.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "canonical": "{\n  \"guestState\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:249618ae96be76cd5b26692f61d4c7aa38a6c868f87bdd66157d0e7603801ed8"
+    },
+    {
       "name": "guest-state-alone",
       "description": "The namespace is the whole clause: the operator's directory placement is not part of the document.",
       "input": {
@@ -35,6 +45,49 @@
       },
       "canonical": "{\n  \"fs\": {\n    \"allow\": [\n      \"/etc/hosts\"\n    ]\n  },\n  \"guestState\": \"notme_do\",\n  \"unixSocket\": {\n    \"allow\": [\n      {\n        \"guestPath\": \"/run/db.sock\",\n        \"mode\": \"connect\",\n        \"path\": \"/run/llo/conn/db.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
       "confinementDigest": "blake3-256:9b9cf77b924a12414a5841767e00691d187f5b263f63a88720a5feab7ec49db5"
+    }
+  ],
+  "meets": [
+    {
+      "name": "equal-guest-state",
+      "description": "Equal namespaces meet to the same document.",
+      "left": {
+        "version": "cloister/confinement/v1",
+        "guestState": "service"
+      },
+      "right": {
+        "version": "cloister/confinement/v1",
+        "guestState": "service"
+      },
+      "canonical": "{\n  \"guestState\": \"service\",\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:90ebfea27bbd793b611ade879c6b332ef480e7b47bf4d23b3b4749a3881b3a43"
+    }
+  ],
+  "meetRefusals": [
+    {
+      "name": "different-namespaces",
+      "description": "guestState has no meet of its own (README §7 \"Meet\"): unequal namespaces are refused, naming it.",
+      "left": {
+        "version": "cloister/confinement/v1",
+        "guestState": "service"
+      },
+      "right": {
+        "version": "cloister/confinement/v1",
+        "guestState": "other"
+      },
+      "refusedNaming": "guestState"
+    },
+    {
+      "name": "namespace-against-none",
+      "description": "A namespace and its absence are unequal too: the meet would otherwise grant state one side never did, or drop it.",
+      "left": {
+        "version": "cloister/confinement/v1",
+        "guestState": "service"
+      },
+      "right": {
+        "version": "cloister/confinement/v1"
+      },
+      "refusedNaming": "guestState"
     }
   ],
   "rejects": [
@@ -101,6 +154,15 @@
         "guestState": {
           "name": "service"
         }
+      }
+    },
+    {
+      "name": "guest-state-trailing-newline",
+      "description": "The pattern is anchored at both ends: a newline is not a namespace character, though some regex engines let `$` match before it.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "guestState": "service\n"
       }
     }
   ]

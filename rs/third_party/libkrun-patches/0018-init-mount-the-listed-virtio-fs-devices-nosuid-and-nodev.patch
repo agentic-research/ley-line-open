@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: James Gardner <jamestexasgardner@gmail.com>
+Date: Sun, 29 Nov 2026 13:00:00 -0600
+Subject: [PATCH 2/2] init: mount the listed virtio-fs devices nosuid and nodev
+
+Patch 0005 mounts each KRUN_VIRTIOFS_MOUNTS device with no flags. Every
+such device is a directory the embedder shares from the host: a
+workspace, or a directory that persists across guests. A set-id bit or
+a device node on it is the host's file, not something the guest should
+honor, and on a directory that persists, one guest could leave it for
+the next.
+
+Mount them MS_NOSUID | MS_NODEV, as patch 0012 mounts /tmp.
+
+Signed-off-by: James Gardner <jamestexasgardner@gmail.com>
+Signed-off-by: jamestexas <18285880+jamestexas@users.noreply.github.com>
+---
+ src/init_blob/init/init.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/init_blob/init/init.c b/src/init_blob/init/init.c
+--- a/src/init_blob/init/init.c
++++ b/src/init_blob/init/init.c
+@@ -1584,7 +1584,9 @@ static int mount_virtiofs_list()
+             free(list);
+             return -1;
+         }
+-        if (mount(pair, dir, "virtiofs", 0, NULL) < 0) {
++        /* A share is the host's files: no device node or set-id bit on it
++         * means anything in the guest. */
++        if (mount(pair, dir, "virtiofs", MS_NOSUID | MS_NODEV, NULL) < 0) {
+             perror("mount(KRUN_VIRTIOFS_MOUNTS)");
+             free(list);
+             return -1;
+-- 
+2.54.0 (Apple Git-157)
+

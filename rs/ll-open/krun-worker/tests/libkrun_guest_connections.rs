@@ -2074,7 +2074,10 @@ fn main() {
         }
         Err(error) => format!("{:?}", error.kind()),
     };
-    println!("connections-probe: dialed DB_ADDR={reply} mode={mode} undeclared={undeclared}");
+    let list = std::path::Path::new("/.leyline-channels").exists();
+    println!(
+        "connections-probe: dialed DB_ADDR={reply} mode={mode} undeclared={undeclared} list={list}"
+    );
     let mut served = 0u32;
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
@@ -2089,7 +2092,8 @@ fn main() {
 /// #601 acceptance 1–3: a workload that only dials a UNIX socket reaches its
 /// declared peer, and one that only listens on a UNIX socket is reached from
 /// the host path, on a live guest, with no change to either. The dial socket
-/// is init's, mode 0600; an undeclared guest path has nothing behind it.
+/// is init's, mode 0600; an undeclared guest path has nothing behind it; and
+/// the channel list init read is gone from the workload's root.
 /// Twelve more presentations at the longest guest path (107 bytes) ride
 /// along: their list does not fit on the guest kernel command line, so init
 /// must read it from the file the worker writes.
@@ -2131,7 +2135,7 @@ fn guest_unix_sockets_present_both_directions_to_an_unmodified_workload() {
     let worker_pid = booted.guest.pid() as i32;
     let stderr = booted.guest.end();
     assert_eq!(
-        booted.report, "dialed DB_ADDR=host:hello-DB_ADDR mode=600 undeclared=NotFound",
+        booted.report, "dialed DB_ADDR=host:hello-DB_ADDR mode=600 undeclared=NotFound list=false",
         "{stderr}"
     );
     assert_eq!(from_host.as_deref().ok(), Some("guest#1:s"), "{stderr}");
@@ -2156,8 +2160,10 @@ fn a_guest_path_served_through_a_symbolic_link_is_not_reached() {
     let socket = root.join("link.sock");
     let manifest = with_socket_entries(
         &libkrunfw,
-        vec![serde_json::json!({"path": socket.display().to_string(), "mode": "bind",
-                                "guestPath": "/tmp/link.sock"})],
+        vec![
+            serde_json::json!({"path": socket.display().to_string(), "mode": "bind",
+                                "guestPath": "/tmp/link.sock"}),
+        ],
     );
     let source = r#"use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::symlink;

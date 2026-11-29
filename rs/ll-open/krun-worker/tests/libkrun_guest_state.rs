@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use leyline_runtime::backends::libkrun::backend::{KrunWorkerBackend, KrunWorkerConfig};
-use leyline_runtime::backends::libkrun::confinement::confinement_manifest;
+use leyline_runtime::backends::libkrun::confinement::{GuestState, confinement_manifest};
+use leyline_runtime::confinement::UnixSocketGrant;
 use leyline_runtime::{
     Backend, BackendRunStatus, DigestRef, ErrorCode, ExecutionRequest, ResourceLimits,
 };
@@ -27,7 +28,6 @@ use tempfile::TempDir;
 #[path = "../../runtime/tests/common/mod.rs"]
 mod common;
 #[path = "../../runtime/tests/conformance/mod.rs"]
-#[allow(dead_code)]
 mod conformance;
 mod hypervisor;
 
@@ -49,7 +49,20 @@ fn main() {
             file.sync_all().unwrap();
         }
     }
-    println!("state-probe: data={} root={}", show("/data/service.db"), show("/root-scratch"));
+    let mount = show("/proc/self/mounts")
+        .lines()
+        .find(|line| line.split(' ').nth(1) == Some("/data"))
+        .map(|line| {
+            let options = line.split(' ').nth(3).unwrap_or_default();
+            let has = |flag: &str| options.split(',').any(|option| option == flag);
+            format!("nosuid={},nodev={}", has("nosuid"), has("nodev"))
+        })
+        .unwrap_or_else(|| "absent".to_owned());
+    println!(
+        "state-probe: data={} root={} mount={mount}",
+        show("/data/service.db"),
+        show("/root-scratch")
+    );
 }
 "#;
 
@@ -118,12 +131,32 @@ impl Fixture {
 
     /// A request carrying the tier's base document plus `guestState`.
     fn request(&self, run_id: &str, arguments: &[&str]) -> ExecutionRequest {
-        let manifest = confinement_manifest(std::slice::from_ref(&self.libkrunfw), &[], None)
-            .expect("the tier's base document")
-            .with_guest_state("service")
-            .expect("a namespace");
+        self.request_with(run_id, arguments, &[])
+    }
+
+    /// [`Self::request`] with §6 grants added.
+    fn request_with(
+        &self,
+        run_id: &str,
+        arguments: &[&str],
+        sockets: &[UnixSocketGrant],
+    ) -> ExecutionRequest {
+        let manifest = sockets
+            .iter()
+            .cloned()
+            .try_fold(
+                confinement_manifest(std::slice::from_ref(&self.libkrunfw), &[], None)
+                    .expect("the tier's base document")
+                    .with_guest_state("service")
+                    .expect("a namespace"),
+                |manifest, grant| manifest.with_unix_socket(grant),
+            )
+            .expect("the run's document");
         // The guest's argv[1..]; argv[0] is its path.
-        let argv = arguments.iter().map(|argument| (*argument).to_owned()).collect();
+        let argv = arguments
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect();
         ExecutionRequest {
             run_id: run_id.to_owned(),
             replay_key: format!("{run_id}-replay"),
@@ -175,7 +208,8 @@ impl Fixture {
 
 /// #600 acceptance: a guest writes a file under `/data`, the run is cleaned
 /// up (its per-run root is gone), and the next run of the same document
-/// reads it back. The root filesystem keeps nothing, as before.
+/// reads it back. The root filesystem keeps nothing, as before, and `/data`
+/// is mounted nosuid and nodev (LLO libkrun patch 0018).
 #[test]
 fn a_file_written_under_data_is_read_back_by_the_next_run() {
     let _serial = common::serial();
@@ -190,7 +224,7 @@ fn a_file_written_under_data_is_read_back_by_the_next_run() {
 
     assert_eq!(
         fixture.run(&backend, "state-write", &["write"]),
-        "data=kept root=kept"
+        "data=kept root=kept mount=nosuid=true,nodev=true"
     );
     assert_eq!(
         conformance::run_roots(&fixture.runs),
@@ -199,7 +233,7 @@ fn a_file_written_under_data_is_read_back_by_the_next_run() {
     );
     assert_eq!(
         fixture.run(&backend, "state-read", &[]),
-        "data=kept root=NotFound"
+        "data=kept root=NotFound mount=nosuid=true,nodev=true"
     );
     assert_eq!(
         fs::read_to_string(fixture.state.join("service/service.db")).unwrap(),
@@ -231,4 +265,57 @@ fn guest_state_without_a_state_root_is_refused_by_name() {
     assert_eq!(error.code, ErrorCode::NotProvisioned, "{error}");
     assert!(error.detail.contains("--persistent-state-root"), "{error}");
     assert_eq!(conformance::run_roots(&fixture.runs), 0);
+}
+
+/// The state root is decided before the run's rootfs is copied: a namespace
+/// another VM holds, and a §6 socket beneath the root, are refused by name
+/// and leave no run root behind.
+#[test]
+fn a_refused_guest_state_leaves_no_run_root() {
+    let _serial = common::serial();
+    let Some(libkrunfw) = hypervisor::libkrunfw_or_skip() else {
+        return;
+    };
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let fixture = Fixture::new(libkrunfw);
+    let backend = fixture.backend(Some(&fixture.state));
+    let none = || {
+        (
+            leyline_runtime::ServedWorkspaces::none(),
+            leyline_runtime::RunConnections::none(),
+        )
+    };
+
+    // Another VM's lease, held here as its worker would hold it.
+    let held = GuestState::open(Some(&fixture.state), "service").expect("the lease");
+    let (workspaces, connections) = none();
+    let error = backend
+        .start(&fixture.request("state-busy", &[]), workspaces, connections)
+        .expect_err("a held namespace");
+    assert_eq!(error.code, ErrorCode::ResourceConflict, "{error}");
+    assert!(error.detail.contains("already in use"), "{error}");
+    assert_eq!(conformance::run_roots(&fixture.runs), 0);
+    drop(held);
+
+    let beneath = fixture.state.join("service/db.sock");
+    let (workspaces, connections) = none();
+    let error = backend
+        .start(
+            &fixture.request_with(
+                "state-socket",
+                &[],
+                &[UnixSocketGrant::bind(beneath.display().to_string())],
+            ),
+            workspaces,
+            connections,
+        )
+        .expect_err("a socket beneath the state root");
+    assert!(error.detail.contains("guest state root"), "{error}");
+    assert_eq!(conformance::run_roots(&fixture.runs), 0);
+    assert!(
+        !beneath.exists(),
+        "nothing was bound beneath the state root"
+    );
 }

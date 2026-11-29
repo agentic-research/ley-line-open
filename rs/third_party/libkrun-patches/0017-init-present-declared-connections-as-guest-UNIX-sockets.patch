@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: James Gardner <jamestexasgardner@gmail.com>
 Date: Sun, 29 Nov 2026 12:00:00 -0600
-Subject: [PATCH] init: present declared connections as guest UNIX sockets
+Subject: [PATCH 1/2] init: present declared connections as guest UNIX sockets
 
 Patch 0010 presents each connection the embedder declares as TCP on the
 guest's loopback. A workload whose transport is a UNIX socket by design
@@ -27,13 +27,14 @@ A list of long paths does not fit on the kernel command line (2048 bytes
 on arm64), so KRUN_LOOPBACK_CHANNELS may instead name a regular file of
 at most 16 KiB holding the list: a value starting with '/' is read from
 that file, not followed through a link. A TCP-only list given inline
-behaves as before.
+behaves as before. Init removes the file once it has read it, as it
+removes the exec config.
 
 Signed-off-by: James Gardner <jamestexasgardner@gmail.com>
 Signed-off-by: jamestexas <18285880+jamestexas@users.noreply.github.com>
 ---
- src/init_blob/init/init.c | 165 +++++++++++++++++++++++++++++++++++---
- 1 file changed, 153 insertions(+), 12 deletions(-)
+ src/init_blob/init/init.c | 167 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 155 insertions(+), 12 deletions(-)
 
 diff --git a/src/init_blob/init/init.c b/src/init_blob/init/init.c
 --- a/src/init_blob/init/init.c
@@ -280,7 +281,7 @@ diff --git a/src/init_blob/init/init.c b/src/init_blob/init/init.c
  /*
   * Bind every channel KRUN_LOOPBACK_CHANNELS lists and start the relay that
   * serves them. Returns 0 with nothing to do, 0 once the relay runs, and -1
-@@ -2265,6 +2395,17 @@ static int start_loopback_channels(void)
+@@ -2265,6 +2395,19 @@ static int start_loopback_channels(void)
      if (list == NULL) {
          return 0;
      }
@@ -292,6 +293,8 @@ diff --git a/src/init_blob/init/init.c b/src/init_blob/init/init.c
 +            free(list);
 +            return -1;
 +        }
++        /* Read once, as the exec config is: the workload does not see it. */
++        unlink(list);
 +        free(list);
 +        list = contents;
 +    }

@@ -61,11 +61,7 @@ fn every_reject_is_refused_by_the_parser() {
             .expect_err(&format!("reject {name} must be refused"));
         let detail = error.to_string();
         assert!(
-            if reject["input"].get("guestState").is_some() {
-                detail.contains("guestState")
-            } else {
-                detail.contains("§6") || detail.contains("unixSocket")
-            },
+            detail.contains("§6") || detail.contains("unixSocket"),
             "reject {name}: the refusal must name the dimension: {error}"
         );
     }

@@ -4,5 +4,5 @@
 
 899f4f1449aa970c7c20f4bc2ddd7eb6905f1ad2c3c4985d8aa1dcc495f8169e  test-vectors/manifest-canonical.json
 ca4597e76f59b104d6f897bb7037fffddc1a04631f222098eb8aaa7377396f9e  test-vectors/manifest-port-list.json
-71ec97c5579d4d6da43a3acba3c2ef3b48c0ea4384f5351ab14a325313fac4e7  test-vectors/manifest-guest-port.json
-c4c1ab52ecfbc4f9def26239ce0f266d379e8083bf07747c6e18fffb251faa1a  test-vectors/manifest-guest-state.json
+21f6ac27a5a24eb752fe91130e55f60b283f3344cd11f160cb3eeacb72bc9ef7  test-vectors/manifest-guest-port.json
+c7b7469e7fbf7d4f587ab1e961b95068d2ebe382b7536170b9117d9a403716bb  test-vectors/manifest-guest-state.json

@@ -100,7 +100,7 @@ This v1 **DEFINES** (new content not in either upstream spec):
   (schema-spec crate) and `confinement_guest_port_vectors`
   (leyline-runtime).
 - `test-vectors/manifest-guest-state.json` — §2 `guestState`: canonical
-  forms with their `confinementDigest` and the refusals. Verified by
+  forms with their `confinementDigest`, the meet, and the refusals. Verified by
   `verify_confinement_guest_state` (schema-spec crate) and
   `confinement_guest_state_vectors` (leyline-runtime).
 - `VECTORS.sha256` — **SHA-256 CONTENT-INTEGRITY pins** for the test
@@ -260,6 +260,11 @@ that outlives its run. A manifest grants it with one top-level string:
   `/data`, and the next run granted the same namespace sees what the last
   one left there. Reusing a namespace is granting its prior state: the
   issuer decides which documents carry which namespace.
+- **Namespaces are per runner, not per issuer.** A runner's state root
+  holds one directory per name, whoever signed the document naming it. A
+  deployment where several issuers' documents reach one runner must
+  partition the names between them; that is the issuers' policy (in
+  Cloister's case, Cloister's), not something the runner can infer.
 - **One VM at a time.** A runner admits at most one running guest per
   namespace and refuses a second (LLO: `resourceConflict`, retryable)
   while the first runs.
@@ -268,11 +273,20 @@ that outlives its run. A manifest grants it with one top-level string:
   microVM runner also refuses it, by name, when the operator configured no
   state root (`notProvisioned`), when the namespace directory was not
   provisioned or is a symbolic link, when the root is writable by anyone
-  but the daemon's user, when a §6 grant's host socket lies inside the
-  namespace directory (the guest could replace it through `/data`), and off
-  macOS until the mount has run live there; the last is the state of one
-  implementation, not a rule of this specification.
-- **Meet.** `guestState` meets only an equal `guestState` (§7 "Meet").
+  but the daemon's user, when another running VM holds the namespace,
+  and off macOS until the mount has run live there; the last is the state
+  of one implementation, not a rule of this specification.
+- **No socket beneath the state root.** On a runner with a state root,
+  any guest granted a namespace writes its directory through `/data`, so
+  it could unlink a socket bound there and bind its own. LLO therefore
+  refuses every run, with or without `guestState`, whose §6 host socket
+  lies beneath the root, as written or as resolved, and its broker
+  refuses a connection endpoint there before binding it (ADR-0046's
+  cross-document rule refuses a §2 write grant over an endpoint for the
+  same reason).
+- **Meet.** `guestState` meets only an equal `guestState`, or its absence
+  on both sides (§7 "Meet"); `manifest-guest-state.json` pins the meet and
+  both refusals.
 
 A document that carries no `guestState` is unchanged by the extension and
 digests as it did. `test-vectors/manifest-guest-state.json` pins its
@@ -662,7 +676,9 @@ A second implementation is conformant when:
    meet in both operand orders, and refuses every `rejects` input and
    every `meetRefusals` pair. For `manifest-guest-port.json` and
    `manifest-guest-state.json`, it reaches every case's `canonical` and
-   `confinementDigest` from its `input` and refuses every `rejects` input.
+   `confinementDigest` from its `input` and refuses every `rejects` input;
+   for `manifest-guest-state.json` it also computes every pinned meet in
+   both operand orders and refuses every `meetRefusals` pair.
 3. Independently, its stored bytes match the SHA-256 content-integrity
    pin in `VECTORS.sha256` (a cross-cutting spec-tree convention;
    distinct concern from §8's identity digest).

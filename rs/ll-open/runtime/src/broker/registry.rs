@@ -60,6 +60,21 @@ pub fn resolved(path: &Path) -> String {
     }
 }
 
+/// Whether `path` is `root` or lies beneath it, as written or as the kernel
+/// resolves either (see [`resolved`]). The lexical comparison catches a path
+/// whose ancestors do not exist yet; the resolved one catches a path that
+/// reaches `root` through a link or a case-folded spelling. A §6 directory
+/// grant is compared by its directory.
+pub fn lies_under(path: &Path, root: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let path = Path::new(
+        text.strip_suffix('/')
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(&text),
+    );
+    path.starts_with(root) || Path::new(&resolved(path)).starts_with(Path::new(&resolved(root)))
+}
+
 impl SocketGrant {
     /// Whether this grant reaches `endpoint`: the same resolved path, or a
     /// directory grant containing it.

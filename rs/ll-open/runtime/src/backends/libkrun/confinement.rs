@@ -865,7 +865,7 @@ impl GuestState {
     /// directory another user could write is one where they could swap a
     /// namespace for a link to elsewhere), when the namespace was not
     /// provisioned or is a link, and when another VM holds it.
-    pub(crate) fn open(root: Option<&Path>, namespace: &str) -> Result<Self, ExecutionError> {
+    pub fn open(root: Option<&Path>, namespace: &str) -> Result<Self, ExecutionError> {
         if !cfg!(target_os = "macos") {
             return Err(ExecutionError::invalid(format!(
                 "confinement/v1 guestState {namespace:?} is not deliverable on {}: the \
@@ -937,34 +937,48 @@ impl GuestState {
             _lease: lease,
         })
     }
+}
 
-    /// Refuse a state directory that holds a §6 grant's host socket: the
-    /// guest could unlink it through `/data` and bind its own in its place,
-    /// which is what the ADR-0046 cross-document rule refuses for a §2 write
-    /// grant over a broker endpoint.
-    fn refuse_socket_grants_inside(
-        &self,
-        unix_sockets: &[UnixSocketGrant],
-    ) -> Result<(), ExecutionError> {
-        for grant in unix_sockets {
-            let host = Path::new(grant.path());
-            let resolved = host
-                .parent()
-                .and_then(|parent| parent.canonicalize().ok())
-                .and_then(|parent| host.file_name().map(|name| parent.join(name)))
-                .unwrap_or_else(|| host.to_path_buf());
-            if resolved.starts_with(&self.path) || host.starts_with(&self.path) {
-                return Err(ExecutionError::invalid(format!(
-                    "confinement/v1 guestState {:?} is {}, which holds the §6 socket {:?}: \
-                     the guest could replace the socket through /data",
-                    self.namespace,
-                    self.path.display(),
-                    grant.path()
-                )));
-            }
+/// Refuse every §6 grant whose host socket lies beneath `root`, the
+/// operator's `--persistent-state-root`, for every run on a daemon that has
+/// one, with or without `guestState` (bead `ley-line-open-e0e595`). A guest
+/// granted any namespace there writes its directory through `/data`, so it
+/// could unlink a socket another run, or this run's broker, binds there and
+/// bind its own in its place: what the ADR-0046 cross-document rule refuses
+/// for a §2 write grant over an endpoint.
+pub fn refuse_sockets_under_state_root(
+    root: &Path,
+    unix_sockets: &[UnixSocketGrant],
+) -> Result<(), ExecutionError> {
+    for grant in unix_sockets {
+        if crate::broker::registry::lies_under(Path::new(grant.path()), root) {
+            return Err(ExecutionError::invalid(format!(
+                "confinement/v1 §6 socket {:?} lies under the guest state root {}, where a \
+                 guest granted guestState could replace it through /data",
+                grant.path(),
+                root.display()
+            )));
         }
-        Ok(())
     }
+    Ok(())
+}
+
+/// What the operator's state root means for one run, decided before its
+/// rootfs is copied or any file is written into it: every §6 socket is
+/// refused beneath the root, and a `guestState` grant is opened and leased
+/// ([`GuestState::open`]). The caller holds the lease until the VMM exits.
+pub fn admit_guest_state(
+    manifest: &ConfinementManifest,
+    state_root: Option<&Path>,
+) -> Result<Option<GuestState>, ExecutionError> {
+    let dimensions = manifest.dimensions();
+    if let Some(root) = state_root {
+        refuse_sockets_under_state_root(root, dimensions.unix_sockets)?;
+    }
+    dimensions
+        .guest_state
+        .map(|namespace| GuestState::open(state_root, namespace))
+        .transpose()
 }
 
 /// Apply exactly the committed policy to the current worker process. This is
@@ -983,18 +997,17 @@ pub fn apply_manifest(
     committed: &CommittedConfinement,
     run_rootfs: &Path,
 ) -> Result<(), ExecutionError> {
-    apply_manifest_with_state(committed, run_rootfs, None).map(|_| ())
+    apply_manifest_with_state(committed, run_rootfs, None)
 }
 
 /// [`apply_manifest`] for a run that may hold a README §2 `guestState`
-/// grant: opens and leases the namespace under `state_root` first, grants the
-/// VMM exactly that directory, and returns the lease for the caller to hold
-/// until the VMM exits.
+/// grant: `state` is the lease [`admit_guest_state`] took, and the VMM is
+/// granted exactly that directory.
 pub(crate) fn apply_manifest_with_state(
     committed: &CommittedConfinement,
     run_rootfs: &Path,
-    state_root: Option<&Path>,
-) -> Result<Option<GuestState>, ExecutionError> {
+    state: Option<&GuestState>,
+) -> Result<(), ExecutionError> {
     let support = Sandbox::support_info();
     if !support.is_supported {
         return Err(ExecutionError::backend(format!(
@@ -1002,17 +1015,8 @@ pub(crate) fn apply_manifest_with_state(
             support.platform, support.details
         )));
     }
-    let dimensions = committed.manifest().dimensions();
-    let state = dimensions
-        .guest_state
-        .map(|namespace| GuestState::open(state_root, namespace))
-        .transpose()?;
-    if let Some(state) = &state {
-        state.refuse_socket_grants_inside(dimensions.unix_sockets)?;
-    }
-    let capabilities = compile_capabilities(committed, run_rootfs, Tier::MicroVm, state.as_ref())?;
-    Sandbox::apply_auto(&capabilities).map_err(nono_error)?;
-    Ok(state)
+    let capabilities = compile_capabilities(committed, run_rootfs, Tier::MicroVm, state)?;
+    Sandbox::apply_auto(&capabilities).map_err(nono_error)
 }
 
 /// The VMM-side [`UnixSocketMode`] for one §6 grant — the HOST half of the
@@ -1308,7 +1312,8 @@ pub struct LoopbackChannel {
 
 /// The guest directories the worker mounts from the host: the workspace share
 /// and the `guestState` directory. A `guestPath` beneath one is refused.
-pub const RESERVED_GUEST_DIRS: [&str; 2] = [super::worker::WORKSPACE_DIR, super::worker::GUEST_STATE_DIR];
+pub const RESERVED_GUEST_DIRS: [&str; 2] =
+    [super::worker::WORKSPACE_DIR, super::worker::GUEST_STATE_DIR];
 
 /// The most channels the guest init presents (`LOOPBACK_CHANNELS_MAX` in
 /// LLO libkrun patch 0010).
@@ -1381,7 +1386,10 @@ pub fn guest_loopback_channels(
     if let Some(path) = channels.iter().find_map(|channel| match &channel.endpoint {
         GuestSocketEndpoint::Unix(path) => RESERVED_GUEST_DIRS
             .iter()
-            .any(|dir| path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+            .any(|dir| {
+                path.strip_prefix(dir)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
             .then_some(path),
         GuestSocketEndpoint::Tcp(_) => None,
     }) {
@@ -2033,7 +2041,9 @@ mod tests {
     }
 
     fn unix_dial(path: &str, guest: &str) -> UnixSocketGrant {
-        UnixSocketGrant::connect(path).with_guest_path(guest).unwrap()
+        UnixSocketGrant::connect(path)
+            .with_guest_path(guest)
+            .unwrap()
     }
 
     fn unix_serve(path: &str, guest: &str) -> UnixSocketGrant {
@@ -2088,8 +2098,8 @@ mod tests {
                 .len(),
             1
         );
-        let error = guest_loopback_channels(&manifest, KRUN_TSI_HIJACK_INET | 1 << 1, "macos")
-            .unwrap_err();
+        let error =
+            guest_loopback_channels(&manifest, KRUN_TSI_HIJACK_INET | 1 << 1, "macos").unwrap_err();
         assert!(error.detail.contains("TSI features 0x3"), "{error}");
         let linux = guest_loopback_channels(&manifest, 0, "linux").unwrap_err();
         assert!(
@@ -2109,7 +2119,10 @@ mod tests {
         }
         for guest in ["/workspace.sock", "/database/db.sock", "/tmp/data/db.sock"] {
             let manifest = presented(vec![unix_dial("/run/c/db.sock", guest)]);
-            assert!(guest_loopback_channels(&manifest, 0, "macos").is_ok(), "{guest}");
+            assert!(
+                guest_loopback_channels(&manifest, 0, "macos").is_ok(),
+                "{guest}"
+            );
         }
     }
 
@@ -2136,52 +2149,10 @@ mod tests {
             .commit(None)
             .unwrap();
         for tier in [Tier::Native, Tier::MicroVm] {
-            let error = capabilities_from_manifest(&committed, &std::env::temp_dir(), tier)
-                .unwrap_err();
+            let error =
+                capabilities_from_manifest(&committed, &std::env::temp_dir(), tier).unwrap_err();
             assert!(error.detail.contains("guestState"), "{tier:?}: {error}");
         }
-    }
-
-    /// Each way the state directory can be wrong is refused by name before
-    /// anything is mounted, and a held namespace refuses a second lease.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_guest_state_directory_is_leased_once_and_refused_by_name_otherwise() {
-        use std::os::unix::fs::PermissionsExt;
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("state");
-        fs::create_dir(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::create_dir(root.join("service")).unwrap();
-        std::os::unix::fs::symlink(root.join("service"), root.join("linked")).unwrap();
-
-        let error = GuestState::open(None, "service").unwrap_err();
-        assert_eq!(error.code, crate::ErrorCode::NotProvisioned);
-        assert!(error.detail.contains("--persistent-state-root"), "{error}");
-        let error = GuestState::open(Some(&root), "absent").unwrap_err();
-        assert_eq!(error.code, crate::ErrorCode::NotProvisioned);
-        assert!(error.detail.contains("\"absent\""), "{error}");
-        let error = GuestState::open(Some(&root), "linked").unwrap_err();
-        assert!(error.detail.contains("not a provisioned directory"), "{error}");
-
-        let held = GuestState::open(Some(&root), "service").unwrap();
-        assert_eq!(held.path(), root.canonicalize().unwrap().join("service"));
-        let busy = GuestState::open(Some(&root), "service").unwrap_err();
-        assert_eq!(busy.code, crate::ErrorCode::ResourceConflict);
-        assert!(busy.retryable && busy.detail.contains("already in use"), "{busy}");
-        let inside = format!("{}/broker.sock", held.path().display());
-        let error = held
-            .refuse_socket_grants_inside(&[UnixSocketGrant::connect(&inside)])
-            .unwrap_err();
-        assert!(error.detail.contains(&inside), "{error}");
-        held.refuse_socket_grants_inside(&[UnixSocketGrant::connect("/run/c/db.sock")])
-            .unwrap();
-        drop(held);
-        GuestState::open(Some(&root), "service").expect("free once the holder is gone");
-
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
-        let error = GuestState::open(Some(&root), "service").unwrap_err();
-        assert!(error.detail.contains("writable by no one else"), "{error}");
     }
 
     /// Acceptance test 8: off macOS the presentation is refused by name.

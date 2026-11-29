@@ -69,6 +69,9 @@ pub struct BrokerConfig {
     unverified_delivery: bool,
     /// The host the tier check asks about: this one, outside a test.
     host_os: &'static str,
+    /// The microVM tier's confinement/v1 §2 `guestState` root, when the
+    /// operator configured one: no endpoint may lie beneath it.
+    persistent_state_root: Option<PathBuf>,
 }
 
 impl BrokerConfig {
@@ -79,7 +82,19 @@ impl BrokerConfig {
             drain_timeout: DRAIN_TIMEOUT,
             unverified_delivery: false,
             host_os: std::env::consts::OS,
+            persistent_state_root: None,
         }
+    }
+
+    /// Refuse every connection whose endpoint lies beneath `root`, the
+    /// operator's `--persistent-state-root`, before the broker binds it
+    /// (bead `ley-line-open-e0e595`): any run's guest granted a namespace
+    /// there writes its directory through `/data`, and could unlink the
+    /// broker's socket and bind its own, which the cross-document rule
+    /// refuses for a §2 write grant.
+    pub fn with_persistent_state_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.persistent_state_root = Some(root.into());
+        self
     }
 
     /// Run the tier check as on `os`, so the refusal a Linux host gives is
@@ -616,6 +631,20 @@ impl<B: Backend> Brokered<B> {
             }
         };
         cross_document(class, document, &manifest)?;
+        if let Some(root) = &config.persistent_state_root {
+            for connection in document.connections() {
+                if super::registry::lies_under(Path::new(&connection.endpoint_unix), root) {
+                    return Err(ExecutionError::invalid_grant(format!(
+                        "connection `{}`: endpoint {} lies under the guest state root {}, \
+                         where a guest granted guestState could replace the broker's socket",
+                        connection.name,
+                        connection.endpoint_unix,
+                        root.display()
+                    ))
+                    .into());
+                }
+            }
+        }
         // SAFETY: geteuid cannot fail.
         let euid = unsafe { libc::geteuid() };
         for connection in document.connections() {

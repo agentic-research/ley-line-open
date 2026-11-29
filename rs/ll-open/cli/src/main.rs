@@ -568,6 +568,12 @@ async fn main() -> Result<()> {
                     })
                 })
                 .transpose()?;
+            // The broker refuses an endpoint beneath the guest state root
+            // before it binds one there (bead ley-line-open-e0e595).
+            let connection_broker = connection_broker.map(|config| match &persistent_state_root {
+                Some(root) => config.with_persistent_state_root(root.clone()),
+                None => config,
+            });
             // Both tiers materialize each run's rootfs beneath `run_root`.
             let (storage, run_root) =
                 execution_cas_storage(cas_root, cas_volume, cas_volume_size_cap_gib, run_root)?;

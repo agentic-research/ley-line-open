@@ -176,12 +176,12 @@
       "description": "An absolute path inside a Linux guest where a UNIX socket is presented: at most 107 bytes (a Linux sun_path less its NUL), every component a non-empty run of POSIX portable filename characters other than `.` and `..`.",
       "type": "string",
       "maxLength": 107,
-      "pattern": "^(?:/(?!\\.\\.?(?:/|$))[A-Za-z0-9._-]+)+$"
+      "pattern": "^(?:/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*|\\.\\.[A-Za-z0-9._-]+))+$"
     },
     "AbsolutePath": {
       "description": "An absolute, canonical path prefix. Canonicalization (symlinks resolved, `.` and `..` collapsed) happens at manifest-compile time; a manifest containing a non-canonical prefix is rejected. The `..` exclusion is expressible here and enforced; symlink resolution is not expressible in JSON Schema and remains the runner's obligation.",
       "type": "string",
-      "pattern": "^/(?!.*(?:^|/)\\.\\.(?:/|$)).*$",
+      "pattern": "^(?:/(?:[^/.\\n][^/\\n]*|\\.[^/.\\n][^/\\n]*|\\.\\.[^/\\n]+|\\.)?)+$",
       "minLength": 1
     },
     "HostPattern": {

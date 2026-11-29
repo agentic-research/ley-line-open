@@ -464,14 +464,12 @@ fn parse_unix_socket_object(
     let guest_path = map
         .get("guestPath")
         .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| {
-                    ExecutionError::invalid(format!(
-                        "confinement/v1 §6 guestPath for {path:?} must be a string path, \
+            value.as_str().ok_or_else(|| {
+                ExecutionError::invalid(format!(
+                    "confinement/v1 §6 guestPath for {path:?} must be a string path, \
                          got {value}"
-                    ))
-                })
+                ))
+            })
         })
         .transpose()?;
     if guest_port.is_some() && guest_path.is_some() {
@@ -1156,13 +1154,11 @@ impl ConfinementManifest {
         }
 
         if let Some(namespace) = object.get("guestState") {
-            let namespace = namespace
-                .as_str()
-                .ok_or_else(|| {
-                    ExecutionError::invalid(format!(
-                        "confinement/v1 guestState must be a namespace string, got {namespace}"
-                    ))
-                })?;
+            let namespace = namespace.as_str().ok_or_else(|| {
+                ExecutionError::invalid(format!(
+                    "confinement/v1 guestState must be a namespace string, got {namespace}"
+                ))
+            })?;
             manifest = manifest.with_guest_state(namespace)?;
         }
 

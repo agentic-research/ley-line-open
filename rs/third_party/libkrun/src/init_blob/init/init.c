@@ -1584,7 +1584,9 @@ static int mount_virtiofs_list()
             free(list);
             return -1;
         }
-        if (mount(pair, dir, "virtiofs", 0, NULL) < 0) {
+        /* A share is the host's files: no device node or set-id bit on it
+         * means anything in the guest. */
+        if (mount(pair, dir, "virtiofs", MS_NOSUID | MS_NODEV, NULL) < 0) {
             perror("mount(KRUN_VIRTIOFS_MOUNTS)");
             free(list);
             return -1;
@@ -2403,6 +2405,8 @@ static int start_loopback_channels(void)
             free(list);
             return -1;
         }
+        /* Read once, as the exec config is: the workload does not see it. */
+        unlink(list);
         free(list);
         list = contents;
     }

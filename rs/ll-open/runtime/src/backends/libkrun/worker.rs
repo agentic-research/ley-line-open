@@ -12,9 +12,9 @@ use crate::{ExecutionError, ExecutionRequest, WorkerChannel};
 use serde::{Deserialize, Serialize};
 
 use super::confinement::{
-    GuestState, LOOPBACK_CHANNELS_ENV, apply_manifest_with_state, check_channel_host_ends,
-    committed_confinement, guest_loopback_channels, guest_port_map, loopback_channels_config,
-    vsock_unix_mappings,
+    GuestState, LOOPBACK_CHANNELS_ENV, admit_guest_state, apply_manifest_with_state,
+    check_channel_host_ends, committed_confinement, guest_loopback_channels, guest_port_map,
+    loopback_channels_config, vsock_unix_mappings,
 };
 use super::plan::{DirectoryRootfsResolver, KRUN_TSI_HIJACK_INET, KrunConfig, compile_plan};
 use super::volume::{materialize_ephemeral_rootfs, verify_ephemeral_rootfs};
@@ -709,6 +709,7 @@ pub struct PreparedRun {
     /// The VM to build: the compiled plan with the workspace mount, the
     /// operator's socket hijacking, the port map and the vsock mappings.
     pub config: KrunConfig,
+    /// The confinement/v1 §2 `guestState` lease, held until the VMM exits.
     pub guest_state: Option<GuestState>,
     /// The run's workspace share, when the run is granted a workspace: the
     /// socket the guest's `/work` device forwards its FUSE requests over.
@@ -755,6 +756,15 @@ pub fn prepare(
     // process holds is its standard streams and the declared share.
     let inherited = declared_descriptors(request, options.workspace_share_fd);
     refuse_undeclared_descriptors(&inherited, options.lifeline_fd)?;
+    // The operator's state root: decided after the inherited descriptors
+    // are audited, since the lease is this process's own descriptor, and
+    // before the rootfs is copied or a file is written into it, so a refusal
+    // (a socket beneath the root, a namespace another VM holds) leaves no
+    // run root behind. The lease is held from here until the VMM exits.
+    let guest_state = admit_guest_state(
+        committed.manifest(),
+        options.persistent_state_root.as_deref(),
+    )?;
     let resolver = DirectoryRootfsResolver::new(&options.cas_root);
     let mut config = compile_plan(&resolver, request)?;
     // The workload's argv and environment, bounded and refused by name here,
@@ -879,10 +889,10 @@ pub fn prepare(
     // (invariant I4; bead ley-line-open-bb2143).
     check_channel_host_ends(&config.vsock_unix_map)?;
 
-    let guest_state = apply_manifest_with_state(
+    apply_manifest_with_state(
         &committed,
         &config.rootfs.canonical_path,
-        options.persistent_state_root.as_deref(),
+        guest_state.as_ref(),
     )?;
 
     Ok(PreparedRun {

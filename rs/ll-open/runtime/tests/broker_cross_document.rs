@@ -417,7 +417,11 @@ fn every_cross_document_mismatch_is_refused_naming_the_connection() {
                 with_port(&api, 13306),
                 UnixSocketGrant::connect(&db),
             ])),
-            vec!["connection `db`", "no guestPort or guestPath", "microVM tier"],
+            vec![
+                "connection `db`",
+                "no guestPort or guestPath",
+                "microVM tier",
+            ],
         ),
         (
             "a bind grant on the endpoint",
@@ -516,6 +520,61 @@ fn every_cross_document_mismatch_is_refused_naming_the_connection() {
         cross_document(BackendClass::MicroVm, declared.document(), &microvm_unix),
         Ok(())
     );
+}
+
+/// A daemon with a guest state root refuses a connection whose endpoint lies
+/// beneath it, before any broker binds there, whether or not the run itself
+/// is granted `guestState`: any run's guest granted a namespace there could
+/// replace the broker's socket through `/data` (bead `ley-line-open-e0e595`).
+/// The same document is admitted when the root is elsewhere.
+#[test]
+fn an_endpoint_beneath_the_guest_state_root_is_refused_before_the_broker() {
+    let _serial = common::serial();
+    let host = Host::new();
+    let (_keep, dir) = channel_dir();
+    let declared = connections(&dir, &["api"], "127.0.0.1", 4000);
+    let granted = manifest(vec![native_grant(&dir, "api")]);
+    let with_state = manifest(vec![native_grant(&dir, "api")])
+        .with_guest_state("service")
+        .expect("a namespace");
+    for (root, what) in [
+        (dir.clone(), "the channel directory is the state root"),
+        (
+            dir.parent().unwrap().to_path_buf(),
+            "the state root is above it",
+        ),
+    ] {
+        for document in [&granted, &with_state] {
+            eprintln!("case: {what}");
+            let probe = Probe::new(BackendClass::Native);
+            let backend = Brokered::new(
+                probe.clone(),
+                host.broker(None).with_persistent_state_root(&root),
+            );
+            refused(
+                &host,
+                &probe,
+                start(&backend, "run-state-root", Some(document), &declared),
+                ErrorCode::InvalidGrant,
+                &["connection `api`", "guest state root"],
+            );
+        }
+    }
+    let elsewhere = tempfile::tempdir().expect("state root");
+    let probe = Probe::new(BackendClass::Native);
+    let backend = Brokered::new(
+        probe.clone(),
+        host.broker(None)
+            .with_persistent_state_root(elsewhere.path()),
+    );
+    assert_eq!(
+        cross_document(BackendClass::Native, declared.document(), &granted),
+        Ok(())
+    );
+    let run = start(&backend, "run-state-elsewhere", Some(&granted), &declared);
+    assert!(run.is_ok(), "{run:?}");
+    assert_eq!(probe.starts.load(Ordering::SeqCst), 1);
+    backend.cancel("run-state-elsewhere").expect("cancel");
 }
 
 #[test]

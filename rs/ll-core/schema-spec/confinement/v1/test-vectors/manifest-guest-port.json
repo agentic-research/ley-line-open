@@ -137,6 +137,42 @@
       },
       "canonical": "{\n  \"unixSocket\": {\n    \"allow\": [\n      {\n        \"guestPath\": \"/run/db.sock\",\n        \"mode\": \"connect\",\n        \"path\": \"/run/llo/conn/db.sock\"\n      },\n      {\n        \"guestPort\": 8080,\n        \"mode\": \"bind\",\n        \"path\": \"/run/llo/conn/api.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
       "confinementDigest": "blake3-256:6370e9f1069ce9492354ec57796c785c81ddebe91bd44c64e83313672d446586"
+    },
+    {
+      "name": "guest-path-at-107-bytes",
+      "description": "The longest guestPath: 107 bytes, a Linux sun_path less its NUL. One byte more is the reject guest-path-too-long.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      },
+      "canonical": "{\n  \"unixSocket\": {\n    \"allow\": [\n      {\n        \"guestPath\": \"/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n        \"mode\": \"connect\",\n        \"path\": \"/run/llo/conn/db.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:aca24d647e04f2be5145719b9ab6d0aaf9a35262490ea39448c48dfe9c6a1a4b"
+    },
+    {
+      "name": "guest-path-dot-prefixed-components",
+      "description": "Components that start with dots are names, not `.` or `..`.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/.x/...sock"
+            }
+          ]
+        }
+      },
+      "canonical": "{\n  \"unixSocket\": {\n    \"allow\": [\n      {\n        \"guestPath\": \"/run/.x/...sock\",\n        \"mode\": \"connect\",\n        \"path\": \"/run/llo/conn/db.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:3fb9c44989a2feb4f24160cb82529b4197cce0512a7226ccc88e41a685af68cd"
     }
   ],
   "rejects": [

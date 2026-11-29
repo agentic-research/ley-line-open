@@ -112,6 +112,11 @@ pub fn parse_trust_key(contents: &[u8]) -> Result<TrustKey, String> {
     };
     let key = VerifyingKey::from_bytes(&raw)
         .map_err(|error| format!("not a valid Ed25519 public key: {error}"))?;
+    if key.is_weak() {
+        // A small-order key accepts a forged signature over any bytes
+        // (bead ley-line-open-7bc811).
+        return Err("trust key is a small-order Ed25519 point and authenticates nothing".into());
+    }
     Ok(TrustKey::new(key))
 }
 

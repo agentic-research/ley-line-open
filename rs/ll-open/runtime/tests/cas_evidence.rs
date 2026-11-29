@@ -555,3 +555,15 @@ fn a_rejection_displays_as_its_stable_token() {
         "evidence-missing"
     );
 }
+
+/// The identity point is a valid encoding but a small-order key: under
+/// non-strict verification it accepts a forged signature over any bytes, so
+/// it is refused as a trust key (bead ley-line-open-7bc811).
+#[test]
+fn a_small_order_trust_key_is_refused() {
+    let identity = format!("01{}", "00".repeat(31));
+    let error = leyline_runtime::cas_evidence::parse_trust_key(identity.as_bytes())
+        .err()
+        .expect("the identity point is refused");
+    assert!(error.contains("small-order"), "{error}");
+}

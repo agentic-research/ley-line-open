@@ -564,3 +564,52 @@ fn the_catalog_command_admits_a_served_workspace_only_for_a_serving_daemon() {
     );
     assert_eq!(admitted, catalog);
 }
+
+/// A key capnp_json would skip is refused before anything is signed, so the
+/// signed bytes are the bytes the caller wrote (bead ley-line-open-7c72ef).
+#[test]
+fn execution_author_refuses_keys_the_wire_would_drop() {
+    let spec = spec_json(&spec_bytes());
+    let stderr = |output: std::process::Output| {
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let spec_input =
+        |spec: &Value| json!({"spec": spec, "grantId": GRANT_ID, "replayKey": REPLAY_KEY});
+
+    let mut retired = spec.clone();
+    retired["requestedLimits"] = json!({"memoryBytes": 1024});
+    let error = stderr(execution_author("spec", &spec_input(&retired)));
+    assert!(
+        error.contains("spec.requestedLimits.memoryBytes"),
+        "{error}"
+    );
+    assert!(error.contains("memory.limit"), "{error}");
+
+    let mut misspelled = spec.clone();
+    misspelled["workspaceInputz"] = json!([]);
+    let error = stderr(execution_author("spec", &spec_input(&misspelled)));
+    assert!(
+        error.contains("spec.workspaceInputz is not an execution/v1 field"),
+        "{error}"
+    );
+
+    let digest = format!("blake3-256:{}", "c".repeat(64));
+    let unsigned = grant_json(&grant_bytes(&spec_bytes(), &digest, None));
+    let mut retired = unsigned.clone();
+    retired["limits"] = json!({"cpuMillis": 5});
+    let error = stderr(execution_author("grant", &json!({"grant": retired})));
+    assert!(error.contains("grant.limits.cpuMillis"), "{error}");
+
+    let mut misspelled = unsigned.clone();
+    misspelled["expiresAtt"] = json!("0");
+    let error = stderr(execution_author("grant", &json!({"grant": misspelled})));
+    assert!(
+        error.contains("grant.expiresAtt is not an execution/v1 field"),
+        "{error}"
+    );
+
+    let prepared = author_json("grant", &json!({"grant": unsigned}));
+    assert_eq!(prepared["grant"], unsigned, "the grant the payload covers");
+    assert!(prepared["payload_b64"].is_string());
+}

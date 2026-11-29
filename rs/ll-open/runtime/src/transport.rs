@@ -128,8 +128,9 @@ pub fn start_json<B: crate::Backend, R: ExecutionResolver>(
 /// old-shape `{"memoryBytes": …, "cpuMillis": …}` (execution/v1 before
 /// ADR-0035's OCI amendment) would decode to "no ceiling" and run with none.
 /// The removed keys are named with their replacements so the refusal says how
-/// to fix the request.
-fn refuse_unknown_limit_keys(input_json: &str) -> Result<(), ExecutionError> {
+/// to fix the request. `leyline execution-author` runs the same check before
+/// an issuer signs, so the bytes it signs are the bytes the daemon decodes.
+pub fn refuse_unknown_limit_keys(input_json: &str) -> Result<(), ExecutionError> {
     const LIMIT_KEYS: [&str; 5] = ["wallTimeMs", "outputBytes", "memory", "cpu", "pids"];
     const NESTED_KEYS: [(&str, &[&str]); 3] = [
         ("memory", &["limit"]),

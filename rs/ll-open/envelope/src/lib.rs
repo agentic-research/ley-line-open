@@ -185,6 +185,12 @@ pub fn verify_payload(
     sig: &[u8; 64],
     key: &VerifyingKey,
 ) -> bool {
+    // A small-order key verifies a forged signature over any message under
+    // non-strict verification, so it authenticates nothing (bead
+    // ley-line-open-7bc811).
+    if key.is_weak() {
+        return false;
+    }
     let sig = ed25519_dalek::Signature::from_bytes(sig);
     key.verify(&pae(payload_type, payload), &sig).is_ok()
 }
@@ -986,6 +992,23 @@ mod tests {
             Envelope::sign(&statement, &signer).to_json_vec()
         );
         assert_eq!(envelope.verify(&key).unwrap(), statement);
+    }
+
+    /// A small-order key and the vacuous signature (R = identity, s = 0)
+    /// verify under non-strict Ed25519 for every message; the envelope
+    /// refuses them (bead ley-line-open-7bc811).
+    #[test]
+    fn external_signature_under_a_small_order_key_is_refused() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let key = VerifyingKey::from_bytes(&identity).expect("a valid encoding");
+        let mut vacuous = [0u8; 64];
+        vacuous[0] = 1;
+        let unsigned = UnsignedStatement::from(vector_statement());
+        assert!(matches!(
+            unsigned.with_signature(&vacuous, &key),
+            Err(VerifyError::SignatureInvalid)
+        ));
     }
 
     #[test]

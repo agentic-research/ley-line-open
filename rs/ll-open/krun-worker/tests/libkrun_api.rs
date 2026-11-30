@@ -75,6 +75,14 @@ impl KrunApi for RecordingApi {
         self.record(format!("virtiofs:{context}:{tag}:{dax_window}"))
     }
 
+    fn add_host_share(&self, context: u32, tag: &CStr, path: &CStr) -> Result<(), ExecutionError> {
+        self.record(format!(
+            "host-share:{context}:{}:{}",
+            tag.to_string_lossy(),
+            path.to_string_lossy()
+        ))
+    }
+
     fn disable_implicit_vsock(&self, context: u32) -> Result<(), ExecutionError> {
         self.record(format!("no-vsock:{context}"))
     }
@@ -229,6 +237,25 @@ fn frees_the_libkrun_context_when_configuration_fails() {
 
     assert_eq!(error.code, ErrorCode::BackendFailed);
     assert_eq!(api.calls().last().expect("final call"), "free:42");
+}
+
+/// A leased guestState directory reaches the VM as the writable host share
+/// the guest init mounts at /data, under exactly the worker's tag (bead
+/// `ley-line-open-e0e595`).
+#[test]
+fn guest_state_is_shared_under_its_tag() {
+    let api = RecordingApi::default();
+    let rootfs = TempDir::new().expect("rootfs");
+    let vm = prepare_vm(&api, &config(&rootfs)).expect("prepare");
+    vm.add_guest_state(std::path::Path::new("/srv/state/service"))
+        .expect("share");
+    assert_eq!(
+        api.calls().last().expect("the share call"),
+        &format!(
+            "host-share:42:{}:/srv/state/service",
+            leyline_runtime::backends::libkrun::worker::GUEST_STATE_TAG
+        )
+    );
 }
 
 fn memfs() -> Arc<dyn DynFileSystem> {

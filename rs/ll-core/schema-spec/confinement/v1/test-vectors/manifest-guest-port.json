@@ -489,6 +489,23 @@
       }
     },
     {
+      "name": "socket-path-leading-dot-dot",
+      "description": "A §6 path whose first component is `..`. The parser always refused it; the schema's AbsolutePath pattern refuses it too since its RE2 rewrite (the lookahead it replaced did not see a leading `..`).",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/../run/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/db.sock"
+            }
+          ]
+        }
+      }
+    },
+    {
       "name": "one-guest-path-twice",
       "description": "Two grants presenting one guest path. The schema cannot relate two array items.",
       "schemaRefuses": false,

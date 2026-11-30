@@ -1016,7 +1016,34 @@ pub(crate) fn apply_manifest_with_state(
         )));
     }
     let capabilities = compile_capabilities(committed, run_rootfs, Tier::MicroVm, state)?;
-    Sandbox::apply_auto(&capabilities).map_err(nono_error)
+    applied(Sandbox::apply_auto(&capabilities).map_err(nono_error)?)
+}
+
+/// What `apply_auto` left in force, accepted only when it is all the policy
+/// asked for. On Linux, nono reports how the network clause was enforced
+/// when Landlock could not: `None` (Landlock did it, or nothing to filter)
+/// and `BlockAll` (a seccomp filter installed inline) are complete; a
+/// `ProxyOnly` fallback needs a filter installed after a fork, which this
+/// worker never does, so the process would run with less network
+/// confinement than its digest commits to. That is refused, and the
+/// worker ends before any VM exists.
+#[cfg(target_os = "linux")]
+fn applied(fallback: nono::sandbox::SeccompNetFallback) -> Result<(), ExecutionError> {
+    use nono::sandbox::SeccompNetFallback;
+    match fallback {
+        SeccompNetFallback::None | SeccompNetFallback::BlockAll => Ok(()),
+        SeccompNetFallback::ProxyOnly { proxy_port, .. } => Err(ExecutionError::backend(format!(
+            "the VMM's network confinement fell back to a seccomp proxy filter (port \
+             {proxy_port}) that this worker does not install; refusing to run with less \
+             network confinement than the committed policy"
+        ))),
+    }
+}
+
+/// macOS applies the whole profile at once: nothing is left to install.
+#[cfg(not(target_os = "linux"))]
+fn applied(_: ()) -> Result<(), ExecutionError> {
+    Ok(())
 }
 
 /// The VMM-side [`UnixSocketMode`] for one §6 grant — the HOST half of the
@@ -2153,6 +2180,129 @@ mod tests {
                 capabilities_from_manifest(&committed, &std::env::temp_dir(), tier).unwrap_err();
             assert!(error.detail.contains("guestState"), "{tier:?}: {error}");
         }
+    }
+
+    /// An owner-only state root with the namespace `service`, a link
+    /// `linked` to it, and a regular file `file`.
+    #[cfg(target_os = "macos")]
+    fn state_root() -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(root.join("service")).unwrap();
+        std::os::unix::fs::symlink(root.join("service"), root.join("linked")).unwrap();
+        fs::write(root.join("file"), b"").unwrap();
+        (fixture, root)
+    }
+
+    /// Every refusal `GuestState::open` makes, and the lease a second open
+    /// meets while the first is held. Releasing a lease is asserted in
+    /// `tests/guest_state_admission.rs`, a binary nothing forks in: here a
+    /// sibling test's forked child can hold the descriptor until it execs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn guest_state_open_refuses_by_name_and_admits_one_holder() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_fixture, root) = state_root();
+        let error = GuestState::open(None, "service").unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::NotProvisioned);
+        assert!(error.detail.contains("--persistent-state-root"), "{error}");
+        for (namespace, what) in [
+            ("absent", "not a provisioned directory"),
+            ("linked", "not a provisioned directory"),
+            ("file", "not a provisioned directory"),
+        ] {
+            let error = GuestState::open(Some(&root), namespace).unwrap_err();
+            assert_eq!(error.code, crate::ErrorCode::NotProvisioned, "{namespace}");
+            assert!(error.detail.contains(what), "{namespace}: {error}");
+        }
+        let held = GuestState::open(Some(&root), "service").unwrap();
+        assert_eq!(held.path(), root.join("service"));
+        let busy = GuestState::open(Some(&root), "service").unwrap_err();
+        assert_eq!(busy.code, crate::ErrorCode::ResourceConflict);
+        assert!(
+            busy.retryable && busy.detail.contains("already in use"),
+            "{busy}"
+        );
+        drop(held);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
+        let error = GuestState::open(Some(&root), "service").unwrap_err();
+        assert!(error.detail.contains("writable by no one else"), "{error}");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// The VMM is granted the leased directory only on the microVM tier and
+    /// only for the namespace the document names.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn guest_state_compiles_with_its_own_lease_and_no_other() {
+        let (_fixture, root) = state_root();
+        fs::create_dir(root.join("other")).unwrap();
+        let committed = ConfinementManifest::new()
+            .with_guest_state("service")
+            .unwrap()
+            .commit(None)
+            .unwrap();
+        let service = GuestState::open(Some(&root), "service").unwrap();
+        let other = GuestState::open(Some(&root), "other").unwrap();
+        let run_rootfs = std::env::temp_dir();
+        compile_capabilities(&committed, &run_rootfs, Tier::MicroVm, Some(&service))
+            .expect("its own lease on the microVM tier");
+        for (tier, lease) in [(Tier::MicroVm, &other), (Tier::Native, &service)] {
+            let error =
+                compile_capabilities(&committed, &run_rootfs, tier, Some(lease)).unwrap_err();
+            assert!(error.detail.contains("guestState"), "{tier:?}: {error}");
+        }
+    }
+
+    /// The state root's rules for one run: a socket beneath it is refused
+    /// with or without `guestState`; a run granted a namespace leaves with
+    /// its lease; without a root nothing is checked or leased.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn admission_refuses_sockets_beneath_the_root_and_leases_the_namespace() {
+        let (_fixture, root) = state_root();
+        let beneath = format!("{}/service/db.sock", root.display());
+        let elsewhere = "/run/c/db.sock";
+        for guest_state in [false, true] {
+            let base = if guest_state {
+                ConfinementManifest::new()
+                    .with_guest_state("service")
+                    .unwrap()
+            } else {
+                ConfinementManifest::new()
+            };
+            let refused = base
+                .clone()
+                .with_unix_socket(UnixSocketGrant::connect(beneath.as_str()))
+                .unwrap();
+            let error = admit_guest_state(&refused, Some(&root)).unwrap_err();
+            assert!(error.detail.contains(&beneath), "{error}");
+            let fine = base
+                .with_unix_socket(UnixSocketGrant::connect(elsewhere))
+                .unwrap();
+            let lease = admit_guest_state(&fine, Some(&root)).unwrap();
+            assert_eq!(
+                lease.map(|lease| lease.path().to_path_buf()),
+                guest_state.then(|| root.join("service"))
+            );
+        }
+        let unrooted = ConfinementManifest::new()
+            .with_unix_socket(UnixSocketGrant::connect(beneath.as_str()))
+            .unwrap();
+        assert!(admit_guest_state(&unrooted, None).unwrap().is_none());
+        let error = refuse_sockets_under_state_root(
+            &root,
+            &[
+                UnixSocketGrant::connect(elsewhere),
+                UnixSocketGrant::bind(beneath.as_str()),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.detail.contains(&beneath), "{error}");
+        refuse_sockets_under_state_root(&root, &[UnixSocketGrant::connect(elsewhere)]).unwrap();
     }
 
     /// Acceptance test 8: off macOS the presentation is refused by name.

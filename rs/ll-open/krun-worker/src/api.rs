@@ -55,6 +55,10 @@ pub trait KrunApi: Send + Sync {
         dax_window: u64,
         backend: Arc<dyn DynFileSystem>,
     ) -> Result<(), ExecutionError>;
+    /// Share the host directory `path` with the guest as virtio-fs `tag`,
+    /// read-write and without a DAX window: a confinement/v1 §2
+    /// `guestState` directory (bead `ley-line-open-e0e595`).
+    fn add_host_share(&self, context: u32, tag: &CStr, path: &CStr) -> Result<(), ExecutionError>;
     fn disable_implicit_vsock(&self, context: u32) -> Result<(), ExecutionError>;
     /// Add the one vsock device, with an explicit TSI feature mask.
     ///
@@ -165,6 +169,14 @@ impl KrunApi for LinkedKrunApi {
             "krun_add_virtiofs_backend",
             krun::krun_add_virtiofs_backend(context, tag, dax_window, backend),
         )
+    }
+
+    fn add_host_share(&self, context: u32, tag: &CStr, path: &CStr) -> Result<(), ExecutionError> {
+        // SAFETY: both C strings live through the call; no DAX window, and
+        // the share is writable: the guest keeps its state there.
+        check_ffi("krun_add_virtiofs3", unsafe {
+            krun::krun_add_virtiofs3(context, tag.as_ptr(), path.as_ptr(), 0, false)
+        })
     }
 
     fn add_vsock(&self, context: u32, tsi_features: u32) -> Result<(), ExecutionError> {
@@ -313,16 +325,15 @@ impl PreparedVm<'_> {
             .add_virtiofs_backend(self.context_id(), tag, dax_window, backend)
     }
 
-    /// Attach the explicitly authorized host state directory with DAX disabled.
-    pub(crate) fn add_guest_state(&self, path: &std::path::Path) -> Result<(), ExecutionError> {
+    /// Share the leased confinement/v1 §2 `guestState` directory as the
+    /// virtio-fs tag the guest init mounts at `/data`
+    /// ([`leyline_runtime::backends::libkrun::worker::GUEST_STATE_TAG`]).
+    pub fn add_guest_state(&self, path: &std::path::Path) -> Result<(), ExecutionError> {
         let tag = CString::new(leyline_runtime::backends::libkrun::worker::GUEST_STATE_TAG)
             .expect("static guest-state tag has no NUL");
         let path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| ExecutionError::invalid("guestState host path contains a NUL"))?;
-        // SAFETY: both C strings live through the call.
-        check_ffi("krun_add_virtiofs guestState", unsafe {
-            krun::krun_add_virtiofs(self.context_id(), tag.as_ptr(), path.as_ptr())
-        })
+        self.api.add_host_share(self.context_id(), &tag, &path)
     }
 
     /// Enter the VMM. A successful libkrun invocation takes over and exits the

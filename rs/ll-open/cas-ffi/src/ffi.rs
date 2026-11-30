@@ -107,6 +107,8 @@ pub unsafe extern "C" fn leyline_derive_key(
 }
 
 /// Allocate a byte buffer. Release it with `leyline_cas_free`.
+// SAFETY: `no_mangle` exports this symbol under its own name; no other
+// item in the linked artifact defines `leyline_cas_alloc`.
 #[unsafe(no_mangle)]
 pub extern "C" fn leyline_cas_alloc(size: usize) -> *mut u8 {
     let mut buffer = Vec::<u8>::with_capacity(size);
@@ -207,12 +209,14 @@ fn decode_entries(bytes: &[u8]) -> Option<Vec<Entry>> {
         records
             .iter()
             .map(|record| {
-                let (addr, frame) = record.split_first_chunk::<32>().unwrap();
-                let (a, b) = frame.split_first_chunk::<8>().unwrap();
+                // A record is exactly 48 bytes, so every index below is in
+                // bounds: addr is 0..32, a is 32..40, b is 40..48.
+                let field =
+                    |offset: usize| u64::from_le_bytes(std::array::from_fn(|i| record[offset + i]));
                 Entry {
-                    addr: Hash::from_bytes(*addr),
-                    a: u64::from_le_bytes(*a),
-                    b: u64::from_le_bytes(b.try_into().unwrap()),
+                    addr: Hash::from_bytes(std::array::from_fn(|i| record[i])),
+                    a: field(32),
+                    b: field(40),
                 }
             })
             .collect(),
@@ -455,5 +459,249 @@ mod tests {
         let rc = unsafe { leyline_hash_bytes(dummy.as_ptr(), 0, out.as_mut_ptr(), out.len()) };
         assert_eq!(rc, 32);
         assert_eq!(&out[..], blake3::hash(&[]).as_bytes());
+    }
+
+    // ── leyline_partition_address and the allocator ─────────────────────
+
+    fn encode_spec(tag: u8, canon_version: u32, scheme: &[u8], params: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend_from_slice(&canon_version.to_le_bytes());
+        out.extend_from_slice(&(scheme.len() as u64).to_le_bytes());
+        out.extend_from_slice(scheme);
+        out.extend_from_slice(&(params.len() as u64).to_le_bytes());
+        out.extend_from_slice(params);
+        out
+    }
+
+    fn encode_entries(entries: &[Entry]) -> Vec<u8> {
+        let mut out = (entries.len() as u64).to_le_bytes().to_vec();
+        for entry in entries {
+            out.extend_from_slice(entry.addr.as_bytes());
+            out.extend_from_slice(&entry.a.to_le_bytes());
+            out.extend_from_slice(&entry.b.to_le_bytes());
+        }
+        out
+    }
+
+    /// The return code and the output, which starts as a 0xa5 sentinel so a
+    /// refusal can be seen to leave it untouched.
+    fn partition_via_ffi(spec: &[u8], entries: &[u8]) -> (i32, [u8; 32]) {
+        let mut out = [0xa5u8; 32];
+        let rc = unsafe {
+            leyline_partition_address(
+                spec.as_ptr(),
+                spec.len(),
+                entries.as_ptr(),
+                entries.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        (rc, out)
+    }
+
+    fn vector_entries(vector: &serde_json::Value) -> Vec<Entry> {
+        vector["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| {
+                let addr = (0..32)
+                    .map(|i| {
+                        u8::from_str_radix(
+                            &entry["addr"].as_str().expect("addr")[2 * i..2 * i + 2],
+                            16,
+                        )
+                        .expect("hex")
+                    })
+                    .collect::<Vec<u8>>();
+                Entry {
+                    addr: Hash::from_bytes(addr.try_into().expect("32 bytes")),
+                    a: entry["a"].as_u64().expect("a"),
+                    b: entry["b"].as_u64().expect("b"),
+                }
+            })
+            .collect()
+    }
+
+    fn vector_spec(vector: &serde_json::Value) -> Vec<u8> {
+        let tag = match vector["domain"].as_str().expect("domain") {
+            "ByteStream" => 1,
+            "ChunkSet" => 2,
+            "RowSet" => 3,
+            other => panic!("unknown domain {other}"),
+        };
+        let params_hex = vector["paramsHex"].as_str().expect("paramsHex");
+        let params = (0..params_hex.len() / 2)
+            .map(|i| u8::from_str_radix(&params_hex[2 * i..2 * i + 2], 16).expect("hex"))
+            .collect::<Vec<u8>>();
+        encode_spec(
+            tag,
+            u32::try_from(vector["canonVersion"].as_u64().expect("canonVersion")).expect("u32"),
+            vector["scheme"].as_str().expect("scheme").as_bytes(),
+            &params,
+        )
+    }
+
+    /// Every Σ partition vector, one per domain at least, through the C ABI:
+    /// each tag decodes to its own domain and the entries reach the fold.
+    #[test]
+    fn ffi_partition_address_matches_the_sigma_vectors() {
+        let vectors = sigma_vectors();
+        let partition = vectors["partition"].as_array().expect("partition vectors");
+        let mut domains = std::collections::BTreeSet::new();
+        for vector in partition {
+            domains.insert(vector["domain"].as_str().expect("domain").to_owned());
+            let (rc, out) = partition_via_ffi(
+                &vector_spec(vector),
+                &encode_entries(&vector_entries(vector)),
+            );
+            assert_eq!(rc, 32, "{}", vector["name"]);
+            assert_eq!(
+                hex(&out),
+                vector["address"].as_str().expect("address"),
+                "{}",
+                vector["name"]
+            );
+        }
+        assert_eq!(
+            domains.len(),
+            3,
+            "the vectors cover ByteStream, ChunkSet and RowSet"
+        );
+    }
+
+    /// The domain tag is committed: one spec under each of the three tags
+    /// folds to three addresses, each equal to the in-Rust fold.
+    #[test]
+    fn ffi_partition_address_decodes_each_domain_tag() {
+        let entries = vec![
+            Entry {
+                addr: Hash::from_bytes([1; 32]),
+                a: 0,
+                b: 7,
+            },
+            Entry {
+                addr: Hash::from_bytes([2; 32]),
+                a: 7,
+                b: 9,
+            },
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (tag, domain) in [
+            (1, Domain::ByteStream),
+            (2, Domain::ChunkSet),
+            (3, Domain::RowSet),
+        ] {
+            let (rc, out) = partition_via_ffi(
+                &encode_spec(tag, 4, b"s/v1", b"p"),
+                &encode_entries(&entries),
+            );
+            assert_eq!(rc, 32);
+            let direct = PartitionSpec {
+                domain,
+                scheme: "s/v1".into(),
+                params: b"p".to_vec(),
+                canon_version: 4,
+            }
+            .address(&entries);
+            assert_eq!(&out, direct.as_bytes(), "tag {tag}");
+            seen.insert(out);
+        }
+        assert_eq!(seen.len(), 3);
+    }
+
+    /// Every malformed input is refused with -1 and the output untouched.
+    #[test]
+    fn ffi_partition_address_refuses_malformed_input() {
+        let entry = Entry {
+            addr: Hash::from_bytes([3; 32]),
+            a: 1,
+            b: 2,
+        };
+        let spec = encode_spec(2, 1, b"s/v1", b"pp");
+        let entries = encode_entries(&[entry]);
+        assert_eq!(partition_via_ffi(&spec, &entries).0, 32);
+
+        let mut cases: Vec<(&str, Vec<u8>, Vec<u8>)> = Vec::new();
+        for tag in [0u8, 4, 255] {
+            cases.push((
+                "unknown domain tag",
+                encode_spec(tag, 1, b"s/v1", b"pp"),
+                entries.clone(),
+            ));
+        }
+        let mut short_params = spec.clone();
+        short_params.pop();
+        cases.push((
+            "params shorter than declared",
+            short_params,
+            entries.clone(),
+        ));
+        let mut long_params = spec.clone();
+        long_params.push(0);
+        cases.push(("params longer than declared", long_params, entries.clone()));
+        let mut wide = encode_spec(2, 1, b"s/v1", b"pp");
+        wide[5..13].copy_from_slice(&((1u64 << 32) + 4).to_le_bytes());
+        cases.push(("scheme length 2^32 + n", wide, entries.clone()));
+        cases.push((
+            "non-UTF-8 scheme",
+            encode_spec(2, 1, &[0xff], b""),
+            entries.clone(),
+        ));
+        let mut trailing = entries.clone();
+        trailing.push(0);
+        cases.push(("a partial record", spec.clone(), trailing));
+        let mut overcount = entries.clone();
+        overcount[..8].copy_from_slice(&2u64.to_le_bytes());
+        cases.push(("count above the records", spec.clone(), overcount));
+        let mut undercount = entries.clone();
+        undercount[..8].copy_from_slice(&0u64.to_le_bytes());
+        cases.push(("count below the records", spec.clone(), undercount));
+        cases.push(("no count", spec.clone(), Vec::new()));
+        for (name, spec, entries) in cases {
+            assert_eq!(
+                partition_via_ffi(&spec, &entries),
+                (-1, [0xa5; 32]),
+                "{name}"
+            );
+        }
+    }
+
+    /// The entries reach the fold: zero entries and one entry give different
+    /// addresses, and each entry's framing is committed.
+    #[test]
+    fn ffi_partition_address_commits_to_the_entries() {
+        let spec = encode_spec(3, 1, b"s/v1", b"");
+        let one = Entry {
+            addr: Hash::from_bytes([4; 32]),
+            a: 5,
+            b: 6,
+        };
+        let (_, none) = partition_via_ffi(&spec, &encode_entries(&[]));
+        let (_, some) = partition_via_ffi(&spec, &encode_entries(&[one.clone()]));
+        let (_, reframed) = partition_via_ffi(
+            &spec,
+            &encode_entries(&[Entry {
+                b: 7,
+                ..one.clone()
+            }]),
+        );
+        assert_ne!(none, some);
+        assert_ne!(some, reframed);
+    }
+
+    #[test]
+    fn ffi_alloc_returns_a_writable_buffer_that_free_releases() {
+        for size in [1usize, 48, 4096] {
+            let ptr = leyline_cas_alloc(size);
+            assert!(!ptr.is_null(), "size {size}");
+            unsafe {
+                std::ptr::write_bytes(ptr, 0x5a, size);
+                assert_eq!(*ptr.add(size - 1), 0x5a);
+                leyline_cas_free(ptr, size);
+            }
+        }
+        unsafe { leyline_cas_free(std::ptr::null_mut(), 8) };
     }
 }

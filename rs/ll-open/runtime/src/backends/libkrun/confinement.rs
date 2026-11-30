@@ -1016,34 +1016,10 @@ pub(crate) fn apply_manifest_with_state(
         )));
     }
     let capabilities = compile_capabilities(committed, run_rootfs, Tier::MicroVm, state)?;
-    applied(Sandbox::apply_auto(&capabilities).map_err(nono_error)?)
-}
-
-/// What `apply_auto` left in force, accepted only when it is all the policy
-/// asked for. On Linux, nono reports how the network clause was enforced
-/// when Landlock could not: `None` (Landlock did it, or nothing to filter)
-/// and `BlockAll` (a seccomp filter installed inline) are complete; a
-/// `ProxyOnly` fallback needs a filter installed after a fork, which this
-/// worker never does, so the process would run with less network
-/// confinement than its digest commits to. That is refused, and the
-/// worker ends before any VM exists.
-#[cfg(target_os = "linux")]
-fn applied(fallback: nono::sandbox::SeccompNetFallback) -> Result<(), ExecutionError> {
-    use nono::sandbox::SeccompNetFallback;
-    match fallback {
-        SeccompNetFallback::None | SeccompNetFallback::BlockAll => Ok(()),
-        SeccompNetFallback::ProxyOnly { proxy_port, .. } => Err(ExecutionError::backend(format!(
-            "the VMM's network confinement fell back to a seccomp proxy filter (port \
-             {proxy_port}) that this worker does not install; refusing to run with less \
-             network confinement than the committed policy"
-        ))),
-    }
-}
-
-/// macOS applies the whole profile at once: nothing is left to install.
-#[cfg(not(target_os = "linux"))]
-fn applied(_: ()) -> Result<(), ExecutionError> {
-    Ok(())
+    crate::backends::sandbox::apply(&capabilities).map_err(|failure| match failure {
+        crate::backends::sandbox::SandboxFailure::Nono(error) => nono_error(error),
+        incomplete => ExecutionError::backend(format!("apply nono VMM confinement: {incomplete}")),
+    })
 }
 
 /// The VMM-side [`UnixSocketMode`] for one §6 grant — the HOST half of the

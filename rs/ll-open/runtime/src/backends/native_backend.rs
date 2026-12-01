@@ -57,6 +57,10 @@ pub struct NativeWorkerBackend {
     cleanup_errors: Arc<Mutex<Vec<ExecutionError>>>,
     completed: Arc<Mutex<HashMap<String, BackendRunStatus>>>,
     completion_cv: Arc<Condvar>,
+    /// How many waits are blocked on `completion_cv` right now, so a unit
+    /// test can act once a wait is blocked rather than guess when it is.
+    #[cfg(test)]
+    blocked_waits: std::sync::atomic::AtomicUsize,
     /// Observes points in `start` and `cancel` a test must order events
     /// around (`test-support` only).
     #[cfg(feature = "test-support")]
@@ -163,6 +167,8 @@ impl NativeWorkerBackend {
             cleanup_errors: Arc::new(Mutex::new(Vec::new())),
             completed: Arc::new(Mutex::new(HashMap::new())),
             completion_cv: Arc::new(Condvar::new()),
+            #[cfg(test)]
+            blocked_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
             hook: None,
         }
@@ -202,7 +208,17 @@ impl NativeWorkerBackend {
     /// there is no such run and no worker for it.
     pub fn cancel(&self, run_id: &str) -> Result<bool, ExecutionError> {
         let starting = self.starting.lock();
-        let control = self.children.lock().remove(run_id);
+        // Under the completion lock a waiter holds while it reads `children`,
+        // and with the waiters woken here, not only by the supervisor: a
+        // wait for this run ends with the cancel even if the supervisor
+        // never publishes (bead ley-line-open-bd90b4).
+        let control = {
+            let _completed = self.completed.lock();
+            self.children.lock().remove(run_id)
+        };
+        if control.is_some() {
+            self.completion_cv.notify_all();
+        }
         let Some(control) = control else {
             // Spawned, and not yet ready: its `start` owns the worker. Ask it
             // to stop, and wait until it has. A start already ending for
@@ -661,7 +677,13 @@ impl Backend for NativeWorkerBackend {
                     "run_id is not active or pending completion: {run_id}"
                 )));
             }
+            #[cfg(test)]
+            self.blocked_waits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.completion_cv.wait(&mut completed);
+            #[cfg(test)]
+            self.blocked_waits
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -713,6 +735,58 @@ mod tests {
     use crate::{Backend, BackendRunStatus};
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// A wait blocked on a run ends when the run is cancelled, even if the
+    /// run's supervisor never publishes: the cancel wakes it (bead
+    /// `ley-line-open-bd90b4`). The cancel lands on a wait that is
+    /// already blocked.
+    #[test]
+    fn a_cancel_wakes_a_wait_whose_supervisor_never_publishes() {
+        for round in 0..20 {
+            let backend = std::sync::Arc::new(NativeWorkerBackend::new(NativeWorkerConfig {
+                worker: PathBuf::new(),
+                cas_root: PathBuf::new(),
+                ephemeral_root: PathBuf::new(),
+                runtime_files: Vec::new(),
+                ready_timeout: Duration::from_secs(1),
+            }));
+            let (cancel, _cancelled) = std::sync::mpsc::channel();
+            let (never, finished) = std::sync::mpsc::channel();
+            backend
+                .children
+                .lock()
+                .insert("run-1".into(), super::WorkerControl { cancel, finished });
+            drop(never);
+            let (waited_tx, waited) = std::sync::mpsc::channel();
+            // Detached, not scoped: a wait the cancel failed to wake must
+            // fail this test at the bound below, not hang it.
+            let waiter = std::sync::Arc::clone(&backend);
+            std::thread::spawn(move || {
+                let _ = waited_tx.send(Backend::wait_outcome(&*waiter, "run-1"));
+            });
+            // EVENT: the wait is blocked. It counts itself under the
+            // completion lock and releases that lock only by blocking, and
+            // the cancel takes that lock, so the cancel lands on a blocked
+            // wait.
+            while backend
+                .blocked_waits
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                std::thread::yield_now();
+            }
+            assert!(
+                Backend::cancel(&*backend, "run-1").is_err(),
+                "round {round}: the supervisor is gone"
+            );
+            let error = waited
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the wait ended with the cancel")
+                .expect_err("a cancelled run publishes no completion");
+            assert!(error.detail.contains("run-1"), "{error}");
+            assert!(matches!(Backend::poll(&*backend, "run-1"), Ok(None)));
+        }
+    }
 
     #[test]
     fn a_cgroup_teardown_failure_is_reported_alongside_a_run_failure() {

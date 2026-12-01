@@ -338,54 +338,70 @@ struct Shared {
     registry: EndpointRegistry,
     runs: Mutex<HashMap<String, Entry>>,
     changed: Condvar,
-    /// The runs a [`Backend::wait_outcome`] is blocked on: how many waiters,
-    /// and whether a cancel of the run arrived while they waited. Kept only
-    /// while someone waits, so it cannot grow with runs nobody waits for.
-    waits: Mutex<HashMap<String, Waits>>,
+    /// Every run started through this layer whose end nobody has collected
+    /// yet: whether a cancel reached it, and whether a
+    /// [`Backend::wait_outcome`] is blocked on it. Created at start, replaced
+    /// by the next start of the id, and removed once the run's end is
+    /// collected (`take_connections`, a wait's outcome), so it holds runs
+    /// that are live or uncollected, not runs that ever were.
+    instances: Mutex<HashMap<String, Instance>>,
 }
 
-/// The waiters of one run, and whether a cancel reached it while they waited.
+/// One start of a run id, as a waiter sees it.
 #[derive(Default)]
-struct Waits {
-    waiters: usize,
+struct Instance {
+    /// A cancel reached this run. Set before the cancel touches the
+    /// workload, so a wait woken by it, or begun after it, knows.
     cancelled: bool,
+    /// A wait is blocked on this run. One at a time: the completion is one
+    /// value, and a second waiter could only be refused after the first
+    /// took it.
+    awaited: bool,
 }
 
-/// One waiter's registration, removed when the wait ends however it ends.
+/// The one waiter of a run, registered for as long as it waits.
 struct Waiting<'a> {
     shared: &'a Shared,
     run_id: &'a str,
+    /// The run's end went to this waiter: its record goes with it.
+    collected: bool,
 }
 
 impl<'a> Waiting<'a> {
-    fn register(shared: &'a Shared, run_id: &'a str) -> Self {
-        shared
-            .waits
-            .lock()
-            .entry(run_id.to_owned())
-            .or_default()
-            .waiters += 1;
-        Self { shared, run_id }
+    /// Register the run's one waiter, or refuse a second by name.
+    fn register(shared: &'a Shared, run_id: &'a str) -> Result<Self, ExecutionError> {
+        let mut instances = shared.instances.lock();
+        let instance = instances.entry(run_id.to_owned()).or_default();
+        if instance.awaited {
+            return Err(ExecutionError::resource_conflict(format!(
+                "run {run_id} is already awaited; one wait collects a run's end"
+            )));
+        }
+        instance.awaited = true;
+        Ok(Self {
+            shared,
+            run_id,
+            collected: false,
+        })
     }
 
-    /// Whether a cancel of the run arrived while this waiter waited.
+    /// Whether a cancel reached the run, before this wait or during it.
     fn cancelled(&self) -> bool {
         self.shared
-            .waits
+            .instances
             .lock()
             .get(self.run_id)
-            .is_some_and(|waits| waits.cancelled)
+            .is_some_and(|instance| instance.cancelled)
     }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        let mut waits = self.shared.waits.lock();
-        if let Some(entry) = waits.get_mut(self.run_id) {
-            entry.waiters -= 1;
-            if entry.waiters == 0 {
-                waits.remove(self.run_id);
-            }
+        let mut instances = self.shared.instances.lock();
+        if self.collected {
+            instances.remove(self.run_id);
+        } else if let Some(instance) = instances.get_mut(self.run_id) {
+            instance.awaited = false;
         }
     }
 }
@@ -501,7 +517,7 @@ impl<B: Backend> Brokered<B> {
                 registry: EndpointRegistry::new(),
                 runs: Mutex::new(HashMap::new()),
                 changed: Condvar::new(),
-                waits: Mutex::new(HashMap::new()),
+                instances: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -525,6 +541,16 @@ impl<B: Backend> Brokered<B> {
     /// The outcome waits here until it is taken. A new run started under the
     /// same run id replaces an outcome nobody took.
     pub fn take_connections(&self, run_id: &str) -> Option<ConnectionsOutcome> {
+        // Collected: the run's record goes, unless a waiter still holds it.
+        {
+            let mut instances = self.shared.instances.lock();
+            if instances
+                .get(run_id)
+                .is_some_and(|instance| !instance.awaited)
+            {
+                instances.remove(run_id);
+            }
+        }
         let mut runs = self.shared.runs.lock();
         match runs.get_mut(run_id) {
             // Kept while it still holds the run's registration.
@@ -539,6 +565,18 @@ impl<B: Backend> Brokered<B> {
             },
             _ => None,
         }
+    }
+
+    /// Whether a [`Backend::wait_outcome`] is registered on `run_id`, so a
+    /// test can act once a wait has begun instead of guessing when it has.
+    /// `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn awaited(&self, run_id: &str) -> bool {
+        self.shared
+            .instances
+            .lock()
+            .get(run_id)
+            .is_some_and(|instance| instance.awaited)
     }
 
     /// Whether a cancel of `run_id` has been seen: by this layer, for a run
@@ -558,6 +596,46 @@ impl<B: Backend> Brokered<B> {
     /// layer has registered the run (`ExecutionService` marks a starting run
     /// this way), and with the failed-cancel path told apart.
     pub(crate) fn start_cancellable(
+        &self,
+        request: &ExecutionRequest,
+        workspaces: ServedWorkspaces,
+        connections: RunConnections,
+        cancel: &AtomicBool,
+    ) -> Result<BackendRun, StartRefusal> {
+        let run_id = request.run_id.as_str();
+        let previous = {
+            let mut instances = self.shared.instances.lock();
+            if instances
+                .get(run_id)
+                .is_some_and(|instance| instance.awaited)
+            {
+                return Err(ExecutionError::resource_conflict(format!(
+                    "run {run_id} is still awaited; it starts again once its wait has \
+                     collected its end"
+                ))
+                .into());
+            }
+            instances.insert(run_id.to_owned(), Instance::default())
+        };
+        let started = self.start_instance(request, workspaces, connections, cancel);
+        if started.is_err() {
+            // A start that did not happen leaves the record it replaced.
+            let mut instances = self.shared.instances.lock();
+            if instances
+                .get(run_id)
+                .is_some_and(|instance| !instance.awaited)
+            {
+                match previous {
+                    Some(previous) => instances.insert(run_id.to_owned(), previous),
+                    None => instances.remove(run_id),
+                };
+            }
+        }
+        started
+    }
+
+    /// [`Self::start_cancellable`] once the run has its record.
+    fn start_instance(
         &self,
         request: &ExecutionRequest,
         workspaces: ServedWorkspaces,
@@ -943,6 +1021,15 @@ impl<B: Backend> Brokered<B> {
     /// run's registration unless the workload may still be alive. Returns the
     /// run's failure when its broker had ended under it.
     fn finish(&self, run_id: &str, workload: Workload) -> Option<ExecutionError> {
+        self.finish_with(run_id, workload, true)
+    }
+
+    /// [`Self::finish`]. With `take` false a failure the broker left is
+    /// reported and kept in place, under the same lock, for the next poll or
+    /// wait to collect: a cancel of a run whose broker had already failed it
+    /// answers that, and must not leave a window in which the run looks
+    /// failure-free.
+    fn finish_with(&self, run_id: &str, workload: Workload, take: bool) -> Option<ExecutionError> {
         let live = {
             let mut runs = self.shared.runs.lock();
             loop {
@@ -960,7 +1047,11 @@ impl<B: Backend> Brokered<B> {
                         registered,
                         ..
                     }) => {
-                        let failure = failure.take();
+                        let failure = if take {
+                            failure.take()
+                        } else {
+                            failure.clone()
+                        };
                         if *registered && workload != Workload::MayLive {
                             *registered = false;
                             self.shared.registry.remove(run_id);
@@ -1211,51 +1302,67 @@ impl<B: Backend> Backend for Brokered<B> {
     ///
     /// The wait ends with the run failed when its broker ends under it: that
     /// teardown cancels the workload, which wakes the wrapped wait. It ends
-    /// with the run cancelled (`cancelled`) when a [`Backend::cancel`] from
-    /// another thread stops it, once that cancel's teardown has finished, so
-    /// the outcome still carries the connections. A wrapped backend with no
-    /// blocking wait refuses by name.
+    /// with the run cancelled (`cancelled`) when a [`Backend::cancel`]
+    /// stops it, from another thread during the wait or before the wait
+    /// began, once that cancel's teardown has finished, so the outcome still
+    /// carries the connections. A broker failure stays the run's result when
+    /// a cancel follows it.
+    ///
+    /// One wait per run: a second, while the first waits, is refused
+    /// (`resourceConflict`), and the run id does not start again until the
+    /// wait has collected its end. A wrapped backend with no blocking wait
+    /// refuses by name (`unsupportedBackend`), whatever has happened to the
+    /// run.
     fn wait_outcome(&self, run_id: &str) -> Result<RunOutcome, ExecutionError> {
-        let waiting = Waiting::register(&self.shared, run_id);
+        let mut waiting = Waiting::register(&self.shared, run_id)?;
         let waited = self.inner.wait_outcome(run_id);
-        if let Some(failure) = self.pending_failure(run_id) {
-            // The workload was cancelled because its broker ended; a
-            // completion it published first is not this run's result.
-            return Ok(RunOutcome {
-                status: BackendRunStatus::Failed(failure),
-                output: waited.ok().and_then(|outcome| outcome.output),
-                connections: self.take_connections(run_id),
-            });
+        if let Err(error) = &waited
+            && error.code == crate::ErrorCode::UnsupportedBackend
+        {
+            // The wrapped backend cannot wait at all: that refusal is the
+            // answer, whatever else has happened to the run.
+            return waited;
         }
-        match waited {
+        let mut outcome = match waited {
             Ok(mut outcome) => {
-                if let Some(failure) = self.finish(run_id, Workload::Gone) {
+                if let Some(failure) = self.pending_failure(run_id) {
+                    // The workload was cancelled because its broker ended; a
+                    // completion it published first is not this run's result.
+                    outcome.status = BackendRunStatus::Failed(failure);
+                } else if let Some(failure) = self.finish(run_id, Workload::Gone) {
                     outcome.status = BackendRunStatus::Failed(failure);
                 }
-                outcome.connections = self.take_connections(run_id);
-                Ok(outcome)
+                outcome
             }
-            Err(error) if waiting.cancelled() => {
+            Err(error) => {
+                // The wrapped backend has no completion and no such run. A
+                // teardown under way here (a broker failure, a cancel) is
+                // why: wait for it to publish what it ended with. Anything
+                // else is a run this wait does not know.
+                let ending = matches!(self.shared.runs.lock().get(run_id), Some(Entry::Ending));
+                if !(ending || waiting.cancelled()) {
+                    return Err(error);
+                }
                 self.settled(run_id);
-                let status =
-                    BackendRunStatus::Failed(self.pending_failure(run_id).unwrap_or_else(|| {
-                        ExecutionError {
-                            code: crate::ErrorCode::Cancelled,
-                            retryable: false,
-                            detail: format!(
-                                "run {run_id} was cancelled while it was awaited ({})",
-                                error.detail
-                            ),
-                        }
-                    }));
-                Ok(RunOutcome {
-                    status,
+                let status = match self.pending_failure(run_id) {
+                    Some(failure) => failure,
+                    None if waiting.cancelled() => ExecutionError {
+                        code: crate::ErrorCode::Cancelled,
+                        retryable: false,
+                        detail: format!("run {run_id} was cancelled"),
+                    },
+                    None => return Err(error),
+                };
+                RunOutcome {
+                    status: BackendRunStatus::Failed(status),
                     output: None,
-                    connections: self.take_connections(run_id),
-                })
+                    connections: None,
+                }
             }
-            Err(error) => Err(error),
-        }
+        };
+        outcome.connections = self.take_connections(run_id);
+        waiting.collected = true;
+        Ok(outcome)
     }
 
     /// Cancel the run, a starting one included: its broker is killed where it
@@ -1265,10 +1372,11 @@ impl<B: Backend> Backend for Brokered<B> {
     /// wrapped backend and nothing else; `ExecutionService` covers that
     /// window with its own mark.
     fn cancel(&self, run_id: &str) -> Result<bool, ExecutionError> {
-        // Before the workload is touched: a waiter woken by this cancel
-        // learns that it was a cancel, not a run it does not know.
-        if let Some(waits) = self.shared.waits.lock().get_mut(run_id) {
-            waits.cancelled = true;
+        // Before the workload is touched: a wait woken by this cancel, or
+        // begun after it, learns that it was a cancel, not a run it does not
+        // know.
+        if let Some(instance) = self.shared.instances.lock().get_mut(run_id) {
+            instance.cancelled = true;
         }
         let starting = match self.shared.runs.lock().get_mut(run_id) {
             Some(Entry::Starting { broker, cancelled }) => {
@@ -1299,24 +1407,21 @@ impl<B: Backend> Backend for Brokered<B> {
         // The workload first, then the drain, so a connection that was open
         // when the workload ended has its final record.
         let cancelled = self.inner.cancel(run_id);
-        let failed = self.finish(
+        let failed = self.finish_with(
             run_id,
             match &cancelled {
                 Ok(true) => Workload::Gone,
                 Ok(false) => Workload::Unknown,
                 Err(_) => Workload::MayLive,
             },
+            false,
         );
         // A run whose broker ended under it had already failed when this
         // cancel arrived (D7 rule 5): the workload was cancelled for that,
-        // not for this. The failure goes back for the next poll to report,
-        // and the answer here is that no active run was left to cancel.
-        if let Some(failure) = failed {
-            if let Some(Entry::Ended { failure: slot, .. }) =
-                self.shared.runs.lock().get_mut(run_id)
-            {
-                *slot = Some(failure);
-            }
+        // not for this. The failure stays, never taken, for the next poll or
+        // wait to report, and the answer here is that no active run was left
+        // to cancel.
+        if failed.is_some() {
             return cancelled.map(|_| false);
         }
         cancelled

@@ -738,8 +738,10 @@ fn an_issuer_signs_a_grant_with_connections_the_daemon_verifies() {
     tampered["connectionsDocument"] = json!(document.replace("30080", "30081"));
     let reply = start(&tampered);
     let error = reply["error"].as_str().unwrap();
-    assert!(!error.contains(PAST_AUTHORIZATION), "{reply}");
-    assert!(error.to_lowercase().contains("signature"), "{reply}");
+    assert!(
+        error.contains("RunGrant signature is not by a trusted issuer"),
+        "{reply}"
+    );
 }
 
 /// Each way a grant breaks ADR-0046 S3 is refused by name before
@@ -790,6 +792,25 @@ fn execution_author_refuses_a_grant_the_connections_rule_refuses() {
     let mut non_canonical = base.clone();
     with_connections(&mut non_canonical, &compact, &digest, true);
     refused(non_canonical, "is not in canonical form");
+
+    // The attach call runs the same check: an S3-invalid grant sent with a
+    // signature is refused by name before any signature is read or attached.
+    let mut marker_only = base.clone();
+    marker_only["credentialBrokerRefs"] = json!(["cloister/connections/v1"]);
+    let output = execution_author(
+        "grant",
+        &json!({"grant": marker_only, "signature": {
+            "signature_b64": "A".repeat(86),
+            "pubkey_b64": "A".repeat(43),
+        }}),
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("RunGrant connections are all-or-nothing"),
+        "{stderr}"
+    );
 
     // The control: the same grant with all three, well formed, is accepted.
     let mut whole = base.clone();

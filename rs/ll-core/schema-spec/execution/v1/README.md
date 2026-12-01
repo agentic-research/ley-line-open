@@ -50,12 +50,15 @@ the output `spec` and `grant` directly in an `llo_execution_start` request.
    whose value is 64 lowercase hex characters;
    and `credentialBrokerRefs: ["cloister/connections/v1"]` with no other
    entry. Before it returns `payload_b64`, `grant` refuses, each by name:
-   the marker without the fields; the fields without the marker; another
-   `credentialBrokerRefs` entry; an empty digest or document; a digest that
+   the marker without the fields; the fields without the marker; any
+   other or repeated `credentialBrokerRefs` entry, refused as a broker the
+   daemon does not implement; an empty digest or document; a digest that
    is not lowercase `blake3-256` hex; a document that is not a valid
    `cloister/connections/v1` document; a document that differs from its
    canonical form; and a digest that does not match the document
-   (ADR-0046 S3). These are the daemon's own checks.
+   (ADR-0046 S3). These are the daemon's own S3 checks; the daemon's other
+   checks (expiry, the spec digest binding, capabilities, evidence) still
+   run only when it authorizes the run.
 4. `catalog` takes `{catalog, servesWorkspace?}` and returns a
    validated catalog document for the daemon's `--catalog` file.
 

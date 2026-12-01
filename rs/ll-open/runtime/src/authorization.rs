@@ -795,8 +795,10 @@ pub const CONNECTIONS_BROKER_REF: &str = "cloister/connections/v1";
 ///
 /// For an issuer, on the unsigned grant: `leyline execution-author grant`
 /// runs it before it emits signing bytes, so an issuer is never handed bytes
-/// to sign for a grant the daemon will refuse (bead ley-line-open-bdb202).
-/// It is the same check authorization runs after the signature.
+/// to sign for a grant the daemon's S3 check will refuse (bead
+/// ley-line-open-bdb202). It is the same check authorization runs after the
+/// signature. It covers S3 only: expiry, the runSpecDigest binding,
+/// capabilities and evidence are still checked by authorization alone.
 pub fn check_grant_connections(grant_bytes: &[u8]) -> Result<(), ExecutionError> {
     let message = read_message(grant_bytes, "RunGrant")?;
     let grant = message

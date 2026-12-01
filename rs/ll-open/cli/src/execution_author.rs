@@ -175,8 +175,9 @@ fn grant(input: GrantInput) -> Result<Value> {
     // sign so the issuer can see exactly what the signature covers.
     let decoded = capnp_json::to_json(grant.into_reader())?;
     let bytes = capnp::serialize::write_message_to_words(&message);
-    // ADR-0046 S3, as the daemon checks it after the signature: a grant it
-    // would refuse is refused here, before any bytes are offered for signing.
+    // ADR-0046 S3, as the daemon checks it after the signature: a grant its
+    // S3 check would refuse is refused here, before any bytes are offered for
+    // signing. Authorization's other checks still run only at the daemon.
     check_grant_connections(&bytes)?;
     let signable = grant_signing_bytes(&bytes)?;
     let Some(external) = input.signature else {

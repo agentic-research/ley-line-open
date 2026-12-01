@@ -389,32 +389,6 @@ impl KrunWorkerBackend {
     pub fn take_cleanup_errors(&self) -> Vec<ExecutionError> {
         std::mem::take(&mut *self.cleanup_errors.lock())
     }
-
-    /// Wait for one known run's terminal backend result. This is an explicit
-    /// lifecycle synchronization point; callers must not infer completion by
-    /// watching the ephemeral filesystem or sleeping for a guessed duration.
-    pub fn wait_for_completion(&self, run_id: &str) -> Result<BackendRunStatus, ExecutionError> {
-        Ok(self.wait_for_outcome(run_id)?.status)
-    }
-
-    /// [`Self::wait_for_completion`] with the run's guest output alongside
-    /// its status: the typed [`crate::RunOutcome`], whose `output` holds the
-    /// bounded, sanitized, untrusted tails of a finished or failed run.
-    pub fn wait_for_outcome(&self, run_id: &str) -> Result<crate::RunOutcome, ExecutionError> {
-        let mut completed = self.completed.lock();
-        loop {
-            if let Some(outcome) = completed.remove(run_id) {
-                self.shares.lock().remove(run_id);
-                return Ok(outcome);
-            }
-            if !self.children.lock().contains_key(run_id) {
-                return Err(ExecutionError::invalid(format!(
-                    "run_id is not active or pending completion: {run_id}"
-                )));
-            }
-            self.completion_cv.wait(&mut completed);
-        }
-    }
 }
 
 impl Backend for KrunWorkerBackend {
@@ -844,7 +818,7 @@ impl Backend for KrunWorkerBackend {
         // `children`. Returning `Err` after the insert but before the
         // supervisor is spawned would strand a started, confined worker with
         // nothing to reap it and wedge the run id permanently, because
-        // `wait_for_completion` would block on a condvar nobody can notify.
+        // `Backend::wait_outcome` would block on a condvar nobody can notify.
         let deadline =
             match Instant::now().checked_add(Duration::from_millis(request.limits.wall_time_ms)) {
                 Some(deadline) => deadline,
@@ -926,7 +900,7 @@ impl Backend for KrunWorkerBackend {
             });
             outputs.lock().remove(&run_id);
             // Retire the run and publish its completion as one step, under
-            // the lock `wait_for_completion` holds while it reads `children`
+            // the lock `Backend::wait_outcome` holds while it reads `children`
             // (the native backend explains the race; bead
             // ley-line-open-f8ebcf).
             {
@@ -968,6 +942,28 @@ impl Backend for KrunWorkerBackend {
     fn output(&self, run_id: &str) -> Option<GuestOutput> {
         let capture = self.outputs.lock().get(run_id).cloned()?;
         Some(capture.snapshot())
+    }
+
+    /// The explicit synchronization point for a run's end: never infer it
+    /// from the ephemeral filesystem or a guessed duration. Returns the
+    /// completion the run's supervisor publishes after cleanup and
+    /// diagnostics, with the guest's output; a run cancelled while this
+    /// waits publishes none, and the wait is refused once the run is gone.
+    fn wait_outcome(&self, run_id: &str) -> Result<crate::RunOutcome, ExecutionError> {
+        let mut completed = self.completed.lock();
+        loop {
+            if let Some(outcome) = completed.remove(run_id) {
+                // Collected: the run is retired, and its share with it.
+                self.shares.lock().remove(run_id);
+                return Ok(outcome);
+            }
+            if !self.children.lock().contains_key(run_id) {
+                return Err(ExecutionError::invalid(format!(
+                    "run_id is not active or pending completion: {run_id}"
+                )));
+            }
+            self.completion_cv.wait(&mut completed);
+        }
     }
 
     fn cancel(&self, run_id: &str) -> Result<bool, ExecutionError> {
@@ -1221,9 +1217,7 @@ printf '%s\n' "{{\"type\":\"ready\",\"run_id\":\"run-1\",\"inherited\":[{{\"desc
         backend
             .start(&request, shares, crate::RunConnections::none())
             .expect("the worker was ready");
-        let outcome = backend
-            .wait_for_outcome("run-1")
-            .expect("the run completes");
+        let outcome = backend.wait_outcome("run-1").expect("the run completes");
         assert!(matches!(outcome.status, BackendRunStatus::Succeeded));
         assert!(
             !backend.shares.lock().contains_key("run-1"),

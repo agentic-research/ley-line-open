@@ -9,7 +9,7 @@
 //! copy keeps nothing between runs.
 //!
 //! Synchronization is by event: each run's completion is
-//! `wait_for_outcome`. Durations below only bound a failure.
+//! `Backend::wait_outcome`. Durations below only bound a failure.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -193,7 +193,7 @@ impl Fixture {
                 leyline_runtime::RunConnections::none(),
             )
             .expect("the guest starts");
-        let outcome = backend.wait_for_outcome(run_id).expect("the run completes");
+        let outcome = backend.wait_outcome(run_id).expect("the run completes");
         assert_eq!(outcome.status, BackendRunStatus::Succeeded, "{outcome:?}");
         let output = outcome.output.expect("the run's guest output");
         output

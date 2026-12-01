@@ -210,7 +210,7 @@ fn the_guest_receives_its_argv_and_environment_byte_for_byte() {
         )
         .expect("the guest starts");
     let outcome = backend
-        .wait_for_outcome("argv-probe")
+        .wait_outcome("argv-probe")
         .expect("the guest completes");
     let output = outcome.output.expect("the run's output");
     assert!(

@@ -338,6 +338,56 @@ struct Shared {
     registry: EndpointRegistry,
     runs: Mutex<HashMap<String, Entry>>,
     changed: Condvar,
+    /// The runs a [`Backend::wait_outcome`] is blocked on: how many waiters,
+    /// and whether a cancel of the run arrived while they waited. Kept only
+    /// while someone waits, so it cannot grow with runs nobody waits for.
+    waits: Mutex<HashMap<String, Waits>>,
+}
+
+/// The waiters of one run, and whether a cancel reached it while they waited.
+#[derive(Default)]
+struct Waits {
+    waiters: usize,
+    cancelled: bool,
+}
+
+/// One waiter's registration, removed when the wait ends however it ends.
+struct Waiting<'a> {
+    shared: &'a Shared,
+    run_id: &'a str,
+}
+
+impl<'a> Waiting<'a> {
+    fn register(shared: &'a Shared, run_id: &'a str) -> Self {
+        shared
+            .waits
+            .lock()
+            .entry(run_id.to_owned())
+            .or_default()
+            .waiters += 1;
+        Self { shared, run_id }
+    }
+
+    /// Whether a cancel of the run arrived while this waiter waited.
+    fn cancelled(&self) -> bool {
+        self.shared
+            .waits
+            .lock()
+            .get(self.run_id)
+            .is_some_and(|waits| waits.cancelled)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut waits = self.shared.waits.lock();
+        if let Some(entry) = waits.get_mut(self.run_id) {
+            entry.waiters -= 1;
+            if entry.waiters == 0 {
+                waits.remove(self.run_id);
+            }
+        }
+    }
 }
 
 /// A backend with its runs' connections served around it. See the module
@@ -451,6 +501,7 @@ impl<B: Backend> Brokered<B> {
                 registry: EndpointRegistry::new(),
                 runs: Mutex::new(HashMap::new()),
                 changed: Condvar::new(),
+                waits: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -461,8 +512,9 @@ impl<B: Backend> Brokered<B> {
     /// broker, and its §6 grants are not in the endpoint registry, so nothing
     /// keeps it from another run's endpoint. Start runs through `Brokered`.
     /// A run's end must also be observed through `Brokered` (`poll`,
-    /// `poll_outcome`, `cancel`): that is where its broker is drained and its
-    /// registration released.
+    /// `poll_outcome`, `wait_outcome`, `cancel`): that is where its broker is
+    /// drained and its registration released. Waiting through this reference
+    /// consumes the completion before this layer sees it.
     pub fn inner(&self) -> &B {
         &self.inner
     }
@@ -958,6 +1010,18 @@ impl<B: Backend> Brokered<B> {
         None
     }
 
+    /// Wait until no teardown of `run_id` is in progress here: a cancel or a
+    /// broker failure that has begun has published what it ends with.
+    fn settled(&self, run_id: &str) {
+        let mut runs = self.shared.runs.lock();
+        while matches!(
+            runs.get(run_id),
+            Some(Entry::Live(_) | Entry::Ending | Entry::Starting { .. })
+        ) {
+            self.shared.changed.wait(&mut runs);
+        }
+    }
+
     /// The failure a poll reports for a run whose broker ended under it.
     fn pending_failure(&self, run_id: &str) -> Option<ExecutionError> {
         let mut runs = self.shared.runs.lock();
@@ -1139,6 +1203,61 @@ impl<B: Backend> Backend for Brokered<B> {
         Ok(Some(outcome))
     }
 
+    /// Block until the run ends: [`Backend::wait_outcome`] on the wrapped
+    /// backend, then what [`Self::poll_outcome`] does with its completion.
+    /// The broker is drained and stopped, the run's registration released,
+    /// and its connections taken into the outcome before this returns, so
+    /// nothing consumes the completion ahead of this layer's teardown.
+    ///
+    /// The wait ends with the run failed when its broker ends under it: that
+    /// teardown cancels the workload, which wakes the wrapped wait. It ends
+    /// with the run cancelled (`cancelled`) when a [`Backend::cancel`] from
+    /// another thread stops it, once that cancel's teardown has finished, so
+    /// the outcome still carries the connections. A wrapped backend with no
+    /// blocking wait refuses by name.
+    fn wait_outcome(&self, run_id: &str) -> Result<RunOutcome, ExecutionError> {
+        let waiting = Waiting::register(&self.shared, run_id);
+        let waited = self.inner.wait_outcome(run_id);
+        if let Some(failure) = self.pending_failure(run_id) {
+            // The workload was cancelled because its broker ended; a
+            // completion it published first is not this run's result.
+            return Ok(RunOutcome {
+                status: BackendRunStatus::Failed(failure),
+                output: waited.ok().and_then(|outcome| outcome.output),
+                connections: self.take_connections(run_id),
+            });
+        }
+        match waited {
+            Ok(mut outcome) => {
+                if let Some(failure) = self.finish(run_id, Workload::Gone) {
+                    outcome.status = BackendRunStatus::Failed(failure);
+                }
+                outcome.connections = self.take_connections(run_id);
+                Ok(outcome)
+            }
+            Err(error) if waiting.cancelled() => {
+                self.settled(run_id);
+                let status =
+                    BackendRunStatus::Failed(self.pending_failure(run_id).unwrap_or_else(|| {
+                        ExecutionError {
+                            code: crate::ErrorCode::Cancelled,
+                            retryable: false,
+                            detail: format!(
+                                "run {run_id} was cancelled while it was awaited ({})",
+                                error.detail
+                            ),
+                        }
+                    }));
+                Ok(RunOutcome {
+                    status,
+                    output: None,
+                    connections: self.take_connections(run_id),
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Cancel the run, a starting one included: its broker is killed where it
     /// stands and the call returns once the start has torn down.
     ///
@@ -1146,6 +1265,11 @@ impl<B: Backend> Backend for Brokered<B> {
     /// wrapped backend and nothing else; `ExecutionService` covers that
     /// window with its own mark.
     fn cancel(&self, run_id: &str) -> Result<bool, ExecutionError> {
+        // Before the workload is touched: a waiter woken by this cancel
+        // learns that it was a cancel, not a run it does not know.
+        if let Some(waits) = self.shared.waits.lock().get_mut(run_id) {
+            waits.cancelled = true;
+        }
         let starting = match self.shared.runs.lock().get_mut(run_id) {
             Some(Entry::Starting { broker, cancelled }) => {
                 *cancelled = true;

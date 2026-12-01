@@ -184,7 +184,8 @@ fn backend_removes_the_run_root_when_a_worker_exits() {
         .path();
     fs::write(run_root.join("control"), b"exit\n").expect("release worker");
     let completion = backend
-        .wait_for_completion("run-backend-01")
+        .wait_outcome("run-backend-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion");
     assert!(matches!(completion, BackendRunStatus::Succeeded));
 
@@ -208,7 +209,8 @@ fn backend_reports_a_nonzero_worker_exit_as_failed() {
         )
         .expect("ready worker");
     let completion = backend
-        .wait_for_completion("run-backend-01")
+        .wait_outcome("run-backend-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion");
     match completion {
         BackendRunStatus::Failed(error) => {
@@ -249,7 +251,7 @@ fn a_failed_run_reports_its_terminal_event_and_what_the_guest_printed() {
         )
         .expect("ready worker");
     let outcome = backend
-        .wait_for_outcome("run-backend-01")
+        .wait_outcome("run-backend-01")
         .expect("worker completion");
     let output = outcome.output.clone().expect("typed guest output");
     assert!(output.untrusted);
@@ -350,7 +352,8 @@ fn a_reported_event_cannot_carry_control_bytes() {
     assert_eq!(reported.detail, "\u{FFFD}[31mx");
     fs::write(&root, b"go\n").expect("release the worker");
     let BackendRunStatus::Failed(error) = backend
-        .wait_for_completion("run-backend-01")
+        .wait_outcome("run-backend-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion")
     else {
         panic!("expected a failed run");
@@ -386,7 +389,8 @@ fn a_failed_run_keeps_only_the_tail_of_a_large_output() {
         )
         .expect("ready worker");
     let BackendRunStatus::Failed(error) = backend
-        .wait_for_completion("run-backend-01")
+        .wait_outcome("run-backend-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion")
     else {
         panic!("expected a failed run");
@@ -495,7 +499,8 @@ fn a_cancel_after_observed_failure_is_a_no_op() {
             .expect("ready worker");
         assert!(matches!(
             backend
-                .wait_for_completion("run-backend-01")
+                .wait_outcome("run-backend-01")
+                .map(|outcome| outcome.status)
                 .expect("worker completion"),
             BackendRunStatus::Failed(_)
         ));
@@ -668,7 +673,8 @@ fn backend_enforces_the_wall_clock_limit_and_cleans_up() {
         )
         .expect("ready worker");
     let completion = backend
-        .wait_for_completion("run-backend-01")
+        .wait_outcome("run-backend-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion");
 
     assert_eq!(run_root_count(&ephemeral_root), 0);

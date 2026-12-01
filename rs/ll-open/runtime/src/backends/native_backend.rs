@@ -195,24 +195,6 @@ impl NativeWorkerBackend {
         std::mem::take(&mut *self.cleanup_errors.lock())
     }
 
-    /// Wait for terminal completion published after cleanup and diagnostics.
-    /// This is the synchronization contract; callers must not infer lifecycle
-    /// completion from directory state or timing.
-    pub fn wait_for_completion(&self, run_id: &str) -> Result<BackendRunStatus, ExecutionError> {
-        let mut completed = self.completed.lock();
-        loop {
-            if let Some(status) = completed.remove(run_id) {
-                return Ok(status);
-            }
-            if !self.children.lock().contains_key(run_id) {
-                return Err(ExecutionError::invalid(format!(
-                    "run_id is not active or pending completion: {run_id}"
-                )));
-            }
-            self.completion_cv.wait(&mut completed);
-        }
-    }
-
     /// Stop one run and remove its run root.
     ///
     /// `Ok(true)` once the run's worker is reaped and its run root removed,
@@ -569,7 +551,7 @@ impl Backend for NativeWorkerBackend {
         // `children`. Returning `Err` after the insert but before the
         // supervisor is spawned would strand a started, confined worker with
         // nothing to reap it and wedge the run id permanently, because
-        // `wait_for_completion` would block on a condvar nobody can notify.
+        // `Backend::wait_outcome` would block on a condvar nobody can notify.
         let deadline =
             match Instant::now().checked_add(Duration::from_millis(request.limits.wall_time_ms)) {
                 Some(deadline) => deadline,
@@ -630,7 +612,7 @@ impl Backend for NativeWorkerBackend {
                 cleanup_errors.lock().push(error.clone());
             }
             // Retire the run and publish its completion as one step, under
-            // the lock `wait_for_completion` holds while it reads `children`.
+            // the lock `Backend::wait_outcome` holds while it reads `children`.
             // Retiring it last let a cleanup that followed an observed
             // completion find the run still active, collect this result, and
             // report the worker's own failure as the cleanup's (bead
@@ -657,6 +639,30 @@ impl Backend for NativeWorkerBackend {
 
     fn poll(&self, run_id: &str) -> Result<Option<BackendRunStatus>, ExecutionError> {
         Ok(self.completed.lock().remove(run_id))
+    }
+
+    /// The explicit synchronization point for a run's end: the completion its
+    /// supervisor publishes after cleanup and diagnostics, never inferred from
+    /// directory state or timing. A run cancelled while this waits publishes
+    /// none, and the wait is refused once the run is gone. The native worker
+    /// inherits its streams, so the outcome carries no output.
+    fn wait_outcome(&self, run_id: &str) -> Result<crate::RunOutcome, ExecutionError> {
+        let mut completed = self.completed.lock();
+        loop {
+            if let Some(status) = completed.remove(run_id) {
+                return Ok(crate::RunOutcome {
+                    status,
+                    output: None,
+                    connections: None,
+                });
+            }
+            if !self.children.lock().contains_key(run_id) {
+                return Err(ExecutionError::invalid(format!(
+                    "run_id is not active or pending completion: {run_id}"
+                )));
+            }
+            self.completion_cv.wait(&mut completed);
+        }
     }
 
     fn cancel(&self, run_id: &str) -> Result<bool, ExecutionError> {

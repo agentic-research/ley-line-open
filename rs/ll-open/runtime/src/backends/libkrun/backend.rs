@@ -225,6 +225,11 @@ impl KrunWorkerBackend {
         self
     }
 
+    /// The state root [`Self::with_persistent_state_root`] set, if any.
+    pub fn persistent_state_root(&self) -> Option<&std::path::Path> {
+        self.persistent_state_root.as_deref()
+    }
+
     /// Call `hook` at each [`StartPoint`], on the thread that reaches it,
     /// which waits for it to return: a test pauses `start` there, or learns
     /// that a cancel is waiting. `test-support` only.

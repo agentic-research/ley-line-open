@@ -971,6 +971,76 @@
       "field": "backend.microVm.persistentStateRoot",
       "reason": "path-not-absolute",
       "schemaRefuses": true
+    },
+    {
+      "name": "state-root-equals-cas-root",
+      "description": "backend.microVm.persistentStateRoot /srv/cas overlaps the CAS root: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/srv/cas\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-inside-cas-root",
+      "description": "backend.microVm.persistentStateRoot /srv/cas/guest overlaps the CAS root: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/srv/cas/guest\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-parent-of-cas-root",
+      "description": "backend.microVm.persistentStateRoot /srv overlaps the CAS root: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/srv\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-inside-run-root",
+      "description": "backend.microVm.persistentStateRoot /srv/runs/guest overlaps the run root: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/srv/runs/guest\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-equals-state-dir",
+      "description": "backend.microVm.persistentStateRoot /var/lib/leyline overlaps the state directory: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/var/lib/leyline\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-parent-of-state-dir",
+      "description": "backend.microVm.persistentStateRoot /var/lib overlaps the state directory: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/var/lib\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-inside-source",
+      "description": "backend.microVm.persistentStateRoot /home/fixture/src/project/state overlaps the source tree: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/home/fixture/src/project/state\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
     }
   ]
 }

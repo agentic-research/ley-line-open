@@ -118,13 +118,19 @@ Field rules:
   (`run-root-overlaps-cas-root`; under `cas.volume` the CAS root is
   `<stateDir>/cas-volume/mnt/cas` on macOS, `<stateDir>/cas` on Linux). Then
   `backend.native.cgroupRoot` on a host that is not Linux is
-  `cgroup-root-linux-only`. `backend.microVm.persistentStateRoot` is a path
-  like any other; the host check (`--check-config`, and start) refuses it
-  with `host-check-failed` unless it resolves to an existing directory owned
-  by the daemon user and writable by no one else, which is the rule every
-  run's guestState admission applies to `--persistent-state-root`. Like
-  every configuration flag, `--persistent-state-root` and `--config` are
-  never combined (ADR-0049 D3).
+  `cgroup-root-linux-only`. Then `backend.microVm.persistentStateRoot` is
+  neither inside, a parent of, nor equal to the CAS root, the run root or
+  `source.path`, and neither equal to nor a parent of `stateDir`
+  (`state-root-overlaps`): a guestState namespace beneath it is writable at
+  a guest's `/data`. The host check repeats the overlap rule on the paths as
+  the host names them (symlinks resolved; on macOS case and Unicode
+  normalization folded), and refuses the root with `host-check-failed`
+  unless it resolves to an existing directory owned by the daemon user and
+  writable by no one else, the rule every run's guestState admission
+  applies. The ownership check compares against the user running it, so run
+  `--check-config` as the daemon's user. `--persistent-state-root` is held to
+  the same rules at start. Like every configuration flag, it is never
+  combined with `--config` (ADR-0049 D3).
 - `SignHelperConfig`: `auth.required` with no `auth.callerTokens` is
   `caller-tokens-required` (a named file that holds no caller is refused the
   same way when it is read); `signAllow.required` with no caller holding a
@@ -243,7 +249,7 @@ Every refusal is `{"field": <dotted, empty for the document>, "reason":
 
 | Exit | Codes |
 |---|---|
-| 65 (document refused) | `malformed`, `duplicate-key`, `bad-string`, `wrong-type`, `missing-key`, `unknown-key`, `bad-api-version`, `unknown-kind`, `wrong-kind`, `out-of-range`, `not-an-integer`, `non-canonical-address`, `bad-address`, `null-not-allowed`, `union-empty`, `union-ambiguous`, `not-in-enum`, `path-not-absolute`, `bad-path`, `duplicate-entry`, `secret-inlined`, `secret-ref-not-delivered`, `bad-label`, `bad-query-hash`, `bad-url-prefix`, `public-bind-without-opt-in`, `unknown-mcp-group`, `run-root-overlaps-cas-root`, `caller-tokens-required`, `sign-allow-required`, `bind-not-loopback`, `resolve-allow-signing-key`, `toml-type-not-mapped`, `unknown-config-syntax` |
+| 65 (document refused) | `malformed`, `duplicate-key`, `bad-string`, `wrong-type`, `missing-key`, `unknown-key`, `bad-api-version`, `unknown-kind`, `wrong-kind`, `out-of-range`, `not-an-integer`, `non-canonical-address`, `bad-address`, `null-not-allowed`, `union-empty`, `union-ambiguous`, `not-in-enum`, `path-not-absolute`, `bad-path`, `duplicate-entry`, `secret-inlined`, `secret-ref-not-delivered`, `bad-label`, `bad-query-hash`, `bad-url-prefix`, `public-bind-without-opt-in`, `unknown-mcp-group`, `run-root-overlaps-cas-root`, `state-root-overlaps`, `caller-tokens-required`, `sign-allow-required`, `bind-not-loopback`, `resolve-allow-signing-key`, `toml-type-not-mapped`, `unknown-config-syntax` |
 | 66 (file unreadable) | `unreadable` |
 | 78 (valid, but this host or binary cannot run it) | `cgroup-root-linux-only`, `bad-host-default`, `unsupported-os`, `secret-file-permissions`, `secret-file-invalid`, `config-file-permissions`, `config-digest-mismatch`, `mount-feature-not-built`, `fuse-feature-not-built`, `host-check-failed` |
 

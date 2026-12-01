@@ -874,7 +874,8 @@ impl GuestState {
         let root = root.ok_or_else(|| {
             not_provisioned(format!(
                 "confinement/v1 guestState {namespace:?} needs a state directory, and the \
-                 daemon was started without --persistent-state-root"
+                 daemon has none (--persistent-state-root, or deployment-config \
+                 backend.microVm.persistentStateRoot)"
             ))
         })?;
         let failure = |what: &str, error: std::io::Error| {
@@ -945,7 +946,7 @@ impl std::fmt::Display for StateRootRefusal {
             Self::Io(what, error) => write!(f, "{what}: {error}"),
             Self::NotPrivate { root, uid } => write!(
                 f,
-                "--persistent-state-root {} must be a directory owned by the daemon user \
+                "the persistent state root {} must be a directory owned by the daemon user \
                  (uid {uid}) and writable by no one else",
                 root.display()
             ),

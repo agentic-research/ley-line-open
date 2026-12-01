@@ -684,6 +684,11 @@ fn a_wait_begun_after_a_broker_failure_gets_the_failure() {
     gone(worker, "the workload of a run whose broker was killed");
     gone(broker, "the killed broker");
     assert!(!Path::new(&socket).exists(), "the endpoint is unlinked");
+    // EVENT: the failure is published (the teardown is over, not under
+    // way), so this wait meets the published failure, never `Ending`.
+    while !brokered.failure_published("run-late-wait") {
+        std::thread::yield_now();
+    }
 
     let outcome = brokered
         .wait_outcome("run-late-wait")

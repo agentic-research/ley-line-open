@@ -627,6 +627,21 @@ impl<B: Backend> Brokered<B> {
         *self.shared.cancel_hook.lock() = Some(Arc::new(hook));
     }
 
+    /// Whether `run_id`'s broker failure is published and not yet collected:
+    /// its teardown is over and a poll or wait would report it. Lets a test
+    /// act once that has happened instead of guessing when it has.
+    /// `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn failure_published(&self, run_id: &str) -> bool {
+        matches!(
+            self.shared.runs.lock().get(run_id),
+            Some(Entry::Ended {
+                failure: Some(_),
+                ..
+            })
+        )
+    }
+
     /// Whether a [`Backend::wait_outcome`] is registered on `run_id`, so a
     /// test can act once a wait has begun instead of guessing when it has.
     /// `test-support` only.
@@ -1365,7 +1380,14 @@ impl<B: Backend> Backend for Brokered<B> {
     ///
     /// One wait per run: a second, while the first waits, is refused
     /// (`resourceConflict`), and the run id does not start again until the
-    /// wait has collected its end. A wrapped backend with no blocking wait
+    /// wait has collected its end.
+    ///
+    /// A cancel is recorded against the run id's current start. One that
+    /// lands after the previous run under the id ended, while a new start of
+    /// the id is being accepted, can be recorded against the new run. It
+    /// shows only on this wait's error path, where the wrapped backend
+    /// reports no completion and no run, which means someone else collected
+    /// the new run's end through [`Self::inner`]. A wrapped backend with no blocking wait
     /// refuses by name (`unsupportedBackend`), whatever has happened to the
     /// run.
     fn wait_outcome(&self, run_id: &str) -> Result<RunOutcome, ExecutionError> {

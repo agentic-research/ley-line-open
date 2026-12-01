@@ -261,6 +261,14 @@ impl NativeWorkerBackend {
             };
         };
         drop(starting);
+        // Ends the teardown however this returns or unwinds: the completion
+        // marker goes, the run leaves `cancelling`, and its waits are woken.
+        let _teardown = EndTeardown {
+            completed: &self.completed,
+            cancelling: &self.cancelling,
+            completion_cv: &self.completion_cv,
+            run_id,
+        };
         #[cfg(feature = "test-support")]
         if let Some(hook) = &self.hook {
             hook(StartPoint::CancelClaimed);
@@ -273,18 +281,32 @@ impl NativeWorkerBackend {
                 ExecutionError::backend("native worker supervisor stopped before cleanup completed")
             })
             .and_then(|finished| finished);
-        // Cancellation is represented by the shared lifecycle, not as a
-        // successful backend completion. Drop the supervisor's completion
-        // marker so a later poll cannot retain a stale terminal result, and
-        // end the teardown: a wait for this run ends now, the worker reaped
-        // (or its supervisor gone), never before.
+        // `_teardown` ends the teardown here, the worker reaped (or its
+        // supervisor gone): a wait for this run ends now, never before.
+        finished.map(|()| true)
+    }
+}
+
+/// The end of a `cancel`'s teardown of one running run, on its return or
+/// its unwind alike. Cancellation is represented by the shared lifecycle,
+/// not as a successful backend completion, so the supervisor's completion
+/// marker goes and a later poll cannot retain a stale terminal result; the
+/// run leaves `cancelling`, and the waits for it are woken.
+struct EndTeardown<'a> {
+    completed: &'a Mutex<HashMap<String, BackendRunStatus>>,
+    cancelling: &'a Mutex<std::collections::HashSet<String>>,
+    completion_cv: &'a Condvar,
+    run_id: &'a str,
+}
+
+impl Drop for EndTeardown<'_> {
+    fn drop(&mut self) {
         {
             let mut completed = self.completed.lock();
-            completed.remove(run_id);
-            self.cancelling.lock().remove(run_id);
+            completed.remove(self.run_id);
+            self.cancelling.lock().remove(self.run_id);
         }
         self.completion_cv.notify_all();
-        finished.map(|()| true)
     }
 }
 

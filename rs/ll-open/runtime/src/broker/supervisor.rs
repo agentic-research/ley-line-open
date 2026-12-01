@@ -345,7 +345,15 @@ struct Shared {
     /// collected (`take_connections`, a wait's outcome), so it holds runs
     /// that are live or uncollected, not runs that ever were.
     instances: Mutex<HashMap<String, Instance>>,
+    /// Called inside [`Backend::cancel`] right after its teardown has
+    /// settled the run's entry, before it returns. `test-support` only.
+    #[cfg(feature = "test-support")]
+    cancel_hook: Mutex<Option<CancelHook>>,
 }
+
+/// A `test-support` hook called inside [`Backend::cancel`].
+#[cfg(feature = "test-support")]
+type CancelHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// One start of a run id, as a waiter sees it.
 #[derive(Default)]
@@ -359,6 +367,41 @@ struct Instance {
     awaited: bool,
 }
 
+/// Puts back the record a start replaced when the start does not happen,
+/// on an error or an unwind out of it alike. A cancel that reached the
+/// replacement meant the run still live under the id, so it carries over.
+struct RestoreInstance<'a> {
+    shared: &'a Shared,
+    run_id: &'a str,
+    /// `Some` until the start is accepted: what to put back.
+    previous: Option<Option<Instance>>,
+}
+
+impl Drop for RestoreInstance<'_> {
+    fn drop(&mut self) {
+        let Some(previous) = self.previous.take() else {
+            return;
+        };
+        let mut instances = self.shared.instances.lock();
+        let Some(replacement) = instances.get(self.run_id) else {
+            return;
+        };
+        if replacement.awaited {
+            return;
+        }
+        let cancelled = replacement.cancelled;
+        match previous {
+            Some(mut previous) => {
+                previous.cancelled |= cancelled;
+                instances.insert(self.run_id.to_owned(), previous);
+            }
+            None => {
+                instances.remove(self.run_id);
+            }
+        }
+    }
+}
+
 /// The one waiter of a run, registered for as long as it waits.
 struct Waiting<'a> {
     shared: &'a Shared,
@@ -368,10 +411,17 @@ struct Waiting<'a> {
 }
 
 impl<'a> Waiting<'a> {
-    /// Register the run's one waiter, or refuse a second by name.
+    /// Register the run's one waiter. Refused by name for a run this layer
+    /// did not start or whose end was already collected, and for a second
+    /// waiter.
     fn register(shared: &'a Shared, run_id: &'a str) -> Result<Self, ExecutionError> {
         let mut instances = shared.instances.lock();
-        let instance = instances.entry(run_id.to_owned()).or_default();
+        let Some(instance) = instances.get_mut(run_id) else {
+            return Err(ExecutionError::invalid(format!(
+                "run {run_id} is not awaitable here: it was not started through this \
+                 layer, or its end was already collected"
+            )));
+        };
         if instance.awaited {
             return Err(ExecutionError::resource_conflict(format!(
                 "run {run_id} is already awaited; one wait collects a run's end"
@@ -518,6 +568,8 @@ impl<B: Backend> Brokered<B> {
                 runs: Mutex::new(HashMap::new()),
                 changed: Condvar::new(),
                 instances: Mutex::new(HashMap::new()),
+                #[cfg(feature = "test-support")]
+                cancel_hook: Mutex::new(None),
             }),
         }
     }
@@ -565,6 +617,14 @@ impl<B: Backend> Brokered<B> {
             },
             _ => None,
         }
+    }
+
+    /// Call `hook` inside every [`Backend::cancel`], right after the cancel's
+    /// teardown has settled the run's entry and before it returns, so a test
+    /// can act in that window. `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn on_cancel_settled(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        *self.shared.cancel_hook.lock() = Some(Arc::new(hook));
     }
 
     /// Whether a [`Backend::wait_outcome`] is registered on `run_id`, so a
@@ -617,19 +677,14 @@ impl<B: Backend> Brokered<B> {
             }
             instances.insert(run_id.to_owned(), Instance::default())
         };
+        let mut restore = RestoreInstance {
+            shared: &self.shared,
+            run_id,
+            previous: Some(previous),
+        };
         let started = self.start_instance(request, workspaces, connections, cancel);
-        if started.is_err() {
-            // A start that did not happen leaves the record it replaced.
-            let mut instances = self.shared.instances.lock();
-            if instances
-                .get(run_id)
-                .is_some_and(|instance| !instance.awaited)
-            {
-                match previous {
-                    Some(previous) => instances.insert(run_id.to_owned(), previous),
-                    None => instances.remove(run_id),
-                };
-            }
+        if started.is_ok() {
+            restore.previous = None;
         }
         started
     }
@@ -1336,10 +1391,19 @@ impl<B: Backend> Backend for Brokered<B> {
             }
             Err(error) => {
                 // The wrapped backend has no completion and no such run. A
-                // teardown under way here (a broker failure, a cancel) is
-                // why: wait for it to publish what it ended with. Anything
-                // else is a run this wait does not know.
-                let ending = matches!(self.shared.runs.lock().get(run_id), Some(Entry::Ending));
+                // teardown here (a broker failure, under way or published; a
+                // cancel) is why: wait for it to publish what it ended with.
+                // Anything else is a run this wait does not know.
+                let ending = matches!(
+                    self.shared.runs.lock().get(run_id),
+                    Some(
+                        Entry::Ending
+                            | Entry::Ended {
+                                failure: Some(_),
+                                ..
+                            }
+                    )
+                );
                 if !(ending || waiting.cancelled()) {
                     return Err(error);
                 }
@@ -1416,6 +1480,10 @@ impl<B: Backend> Backend for Brokered<B> {
             },
             false,
         );
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = self.shared.cancel_hook.lock().clone() {
+            hook(run_id);
+        }
         // A run whose broker ended under it had already failed when this
         // cancel arrived (D7 rule 5): the workload was cancelled for that,
         // not for this. The failure stays, never taken, for the next poll or

@@ -76,9 +76,14 @@ pub struct KrunWorkerBackend {
     cleanup_errors: Arc<Mutex<Vec<ExecutionError>>>,
     completed: Arc<Mutex<HashMap<String, crate::RunOutcome>>>,
     completion_cv: Arc<Condvar>,
+    /// Runs a `cancel` has taken from `children` and is still tearing down:
+    /// read and written under `completed`, so a wait for one keeps waiting
+    /// until the worker is signalled and reaped (bead
+    /// `ley-line-open-bd90b4`).
+    cancelling: Arc<Mutex<std::collections::HashSet<String>>>,
     /// How many waits are blocked on `completion_cv` right now, so a unit
     /// test can act once a wait is blocked rather than guess when it is.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     blocked_waits: std::sync::atomic::AtomicUsize,
     /// What each active run has printed (bead `ley-line-open-a26ad0`):
     /// published with the run in `children`, retired with it.
@@ -110,6 +115,9 @@ pub enum StartPoint {
     Ending,
     /// `cancel` has asked a starting run to stop, and waits for it.
     CancelSignalled,
+    /// `cancel` has taken a running run from the active set, and has not yet
+    /// signalled its worker.
+    CancelClaimed,
 }
 
 struct WorkerControl {
@@ -213,7 +221,8 @@ impl KrunWorkerBackend {
             cleanup_errors: Arc::new(Mutex::new(Vec::new())),
             completed: Arc::new(Mutex::new(HashMap::new())),
             completion_cv: Arc::new(Condvar::new()),
-            #[cfg(test)]
+            cancelling: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            #[cfg(any(test, feature = "test-support"))]
             blocked_waits: std::sync::atomic::AtomicUsize::new(0),
             outputs: Arc::new(Mutex::new(HashMap::new())),
             shares: Mutex::new(HashMap::new()),
@@ -342,6 +351,14 @@ impl KrunWorkerBackend {
         }
     }
 
+    /// How many [`Backend::wait_outcome`] calls are blocked waiting right
+    /// now, so a test can act once a wait is blocked rather than guess
+    /// when it is. `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn blocked_waits(&self) -> usize {
+        self.blocked_waits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Stop one backend run and release its parent-owned ephemeral rootfs.
     ///
     /// `Ok(true)` once the run's worker is reaped and its run root removed,
@@ -352,17 +369,19 @@ impl KrunWorkerBackend {
         // let go.
         self.shares.lock().remove(run_id);
         let starting = self.starting.lock();
-        // Under the completion lock a waiter holds while it reads `children`,
-        // and with the waiters woken here, not only by the supervisor: a
-        // wait for this run ends with the cancel even if the supervisor
-        // never publishes (bead ley-line-open-bd90b4).
+        // Taken from `children` and marked as tearing down in one step,
+        // under the completion lock a wait holds while it reads both: a wait
+        // for this run keeps waiting until the teardown below is over, and
+        // then this cancel wakes it, whether or not the supervisor ever
+        // publishes (bead ley-line-open-bd90b4).
         let control = {
             let _completed = self.completed.lock();
-            self.children.lock().remove(run_id)
+            let control = self.children.lock().remove(run_id);
+            if control.is_some() {
+                self.cancelling.lock().insert(run_id.to_owned());
+            }
+            control
         };
-        if control.is_some() {
-            self.completion_cv.notify_all();
-        }
         let Some(control) = control else {
             // Spawned, and not yet ready: its `start` owns the worker. Ask it
             // to stop, and wait until it has. A start that is already ending
@@ -390,15 +409,32 @@ impl KrunWorkerBackend {
             };
         };
         drop(starting);
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = &self.hook {
+            hook(StartPoint::CancelClaimed);
+        }
         let _ = control.cancel.send(());
-        control.finished.recv().map_err(|_| {
-            ExecutionError::backend("libkrun worker supervisor stopped before cleanup completed")
-        })??;
+        let finished = control
+            .finished
+            .recv()
+            .map_err(|_| {
+                ExecutionError::backend(
+                    "libkrun worker supervisor stopped before cleanup completed",
+                )
+            })
+            .and_then(|finished| finished);
         // Cancellation is represented by the shared lifecycle, not as a
         // successful backend completion. Drop the supervisor's completion
-        // marker so a later poll cannot retain a stale terminal result.
-        self.completed.lock().remove(run_id);
-        Ok(true)
+        // marker so a later poll cannot retain a stale terminal result, and
+        // end the teardown: a wait for this run ends now, the worker reaped
+        // (or its supervisor gone), never before.
+        {
+            let mut completed = self.completed.lock();
+            completed.remove(run_id);
+            self.cancelling.lock().remove(run_id);
+        }
+        self.completion_cv.notify_all();
+        finished.map(|()| true)
     }
 
     /// Drain cleanup failures observed by autonomous worker supervisors.
@@ -964,7 +1000,8 @@ impl Backend for KrunWorkerBackend {
     /// from the ephemeral filesystem or a guessed duration. Returns the
     /// completion the run's supervisor publishes after cleanup and
     /// diagnostics, with the guest's output; a run cancelled while this
-    /// waits publishes none, and the wait is refused once the run is gone.
+    /// waits publishes none, and the wait is refused once the cancel has signalled
+    /// and reaped its worker, never before.
     fn wait_outcome(&self, run_id: &str) -> Result<crate::RunOutcome, ExecutionError> {
         let mut completed = self.completed.lock();
         loop {
@@ -973,16 +1010,18 @@ impl Backend for KrunWorkerBackend {
                 self.shares.lock().remove(run_id);
                 return Ok(outcome);
             }
-            if !self.children.lock().contains_key(run_id) {
+            if !self.children.lock().contains_key(run_id)
+                && !self.cancelling.lock().contains(run_id)
+            {
                 return Err(ExecutionError::invalid(format!(
                     "run_id is not active or pending completion: {run_id}"
                 )));
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.blocked_waits
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.completion_cv.wait(&mut completed);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.blocked_waits
                 .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }

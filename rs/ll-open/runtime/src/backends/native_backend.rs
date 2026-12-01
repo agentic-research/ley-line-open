@@ -57,9 +57,14 @@ pub struct NativeWorkerBackend {
     cleanup_errors: Arc<Mutex<Vec<ExecutionError>>>,
     completed: Arc<Mutex<HashMap<String, BackendRunStatus>>>,
     completion_cv: Arc<Condvar>,
+    /// Runs a `cancel` has taken from `children` and is still tearing down:
+    /// read and written under `completed`, so a wait for one keeps waiting
+    /// until the worker is signalled and reaped (bead
+    /// `ley-line-open-bd90b4`).
+    cancelling: Arc<Mutex<std::collections::HashSet<String>>>,
     /// How many waits are blocked on `completion_cv` right now, so a unit
     /// test can act once a wait is blocked rather than guess when it is.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     blocked_waits: std::sync::atomic::AtomicUsize,
     /// Observes points in `start` and `cancel` a test must order events
     /// around (`test-support` only).
@@ -167,7 +172,8 @@ impl NativeWorkerBackend {
             cleanup_errors: Arc::new(Mutex::new(Vec::new())),
             completed: Arc::new(Mutex::new(HashMap::new())),
             completion_cv: Arc::new(Condvar::new()),
-            #[cfg(test)]
+            cancelling: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            #[cfg(any(test, feature = "test-support"))]
             blocked_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
             hook: None,
@@ -201,6 +207,14 @@ impl NativeWorkerBackend {
         std::mem::take(&mut *self.cleanup_errors.lock())
     }
 
+    /// How many [`Backend::wait_outcome`] calls are blocked waiting right
+    /// now, so a test can act once a wait is blocked rather than guess
+    /// when it is. `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn blocked_waits(&self) -> usize {
+        self.blocked_waits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Stop one run and remove its run root.
     ///
     /// `Ok(true)` once the run's worker is reaped and its run root removed,
@@ -208,17 +222,19 @@ impl NativeWorkerBackend {
     /// there is no such run and no worker for it.
     pub fn cancel(&self, run_id: &str) -> Result<bool, ExecutionError> {
         let starting = self.starting.lock();
-        // Under the completion lock a waiter holds while it reads `children`,
-        // and with the waiters woken here, not only by the supervisor: a
-        // wait for this run ends with the cancel even if the supervisor
-        // never publishes (bead ley-line-open-bd90b4).
+        // Taken from `children` and marked as tearing down in one step,
+        // under the completion lock a wait holds while it reads both: a wait
+        // for this run keeps waiting until the teardown below is over, and
+        // then this cancel wakes it, whether or not the supervisor ever
+        // publishes (bead ley-line-open-bd90b4).
         let control = {
             let _completed = self.completed.lock();
-            self.children.lock().remove(run_id)
+            let control = self.children.lock().remove(run_id);
+            if control.is_some() {
+                self.cancelling.lock().insert(run_id.to_owned());
+            }
+            control
         };
-        if control.is_some() {
-            self.completion_cv.notify_all();
-        }
         let Some(control) = control else {
             // Spawned, and not yet ready: its `start` owns the worker. Ask it
             // to stop, and wait until it has. A start already ending for
@@ -245,15 +261,30 @@ impl NativeWorkerBackend {
             };
         };
         drop(starting);
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = &self.hook {
+            hook(StartPoint::CancelClaimed);
+        }
         let _ = control.cancel.send(());
-        control.finished.recv().map_err(|_| {
-            ExecutionError::backend("native worker supervisor stopped before cleanup completed")
-        })??;
+        let finished = control
+            .finished
+            .recv()
+            .map_err(|_| {
+                ExecutionError::backend("native worker supervisor stopped before cleanup completed")
+            })
+            .and_then(|finished| finished);
         // Cancellation is represented by the shared lifecycle, not as a
         // successful backend completion. Drop the supervisor's completion
-        // marker so a later poll cannot retain a stale terminal result.
-        self.completed.lock().remove(run_id);
-        Ok(true)
+        // marker so a later poll cannot retain a stale terminal result, and
+        // end the teardown: a wait for this run ends now, the worker reaped
+        // (or its supervisor gone), never before.
+        {
+            let mut completed = self.completed.lock();
+            completed.remove(run_id);
+            self.cancelling.lock().remove(run_id);
+        }
+        self.completion_cv.notify_all();
+        finished.map(|()| true)
     }
 }
 
@@ -660,7 +691,8 @@ impl Backend for NativeWorkerBackend {
     /// The explicit synchronization point for a run's end: the completion its
     /// supervisor publishes after cleanup and diagnostics, never inferred from
     /// directory state or timing. A run cancelled while this waits publishes
-    /// none, and the wait is refused once the run is gone. The native worker
+    /// none, and the wait is refused once the cancel has signalled
+    /// and reaped its worker, never before. The native worker
     /// inherits its streams, so the outcome carries no output.
     fn wait_outcome(&self, run_id: &str) -> Result<crate::RunOutcome, ExecutionError> {
         let mut completed = self.completed.lock();
@@ -672,16 +704,18 @@ impl Backend for NativeWorkerBackend {
                     connections: None,
                 });
             }
-            if !self.children.lock().contains_key(run_id) {
+            if !self.children.lock().contains_key(run_id)
+                && !self.cancelling.lock().contains(run_id)
+            {
                 return Err(ExecutionError::invalid(format!(
                     "run_id is not active or pending completion: {run_id}"
                 )));
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.blocked_waits
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.completion_cv.wait(&mut completed);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.blocked_waits
                 .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }

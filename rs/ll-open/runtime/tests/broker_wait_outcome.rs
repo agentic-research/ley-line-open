@@ -269,11 +269,17 @@ impl Backend for NoWait {
 
 #[test]
 fn a_backend_without_a_blocking_wait_refuses_by_name() {
+    let brokered = Brokered::without_broker(NoWait);
+    brokered
+        .start(
+            &request("run-none", None),
+            ServedWorkspaces::none(),
+            RunConnections::none(),
+        )
+        .expect("start");
     for error in [
         NoWait.wait_outcome("run-none").unwrap_err(),
-        Brokered::without_broker(NoWait)
-            .wait_outcome("run-none")
-            .unwrap_err(),
+        brokered.wait_outcome("run-none").unwrap_err(),
     ] {
         assert_eq!(error.code, ErrorCode::UnsupportedBackend, "{error}");
         assert!(
@@ -281,13 +287,18 @@ fn a_backend_without_a_blocking_wait_refuses_by_name() {
             "{error}"
         );
     }
-    // A run the wrapped backend does not know is refused, not waited on.
+    // A run this layer did not start is refused by name, not waited on,
+    // and leaves nothing behind for the next wait or start.
     let host = Host::new();
-    let error = Brokered::without_broker(host.backend(UNTIL_CANCELLED))
-        .wait_outcome("never-started")
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidSpec, "{error}");
-    assert!(error.detail.contains("never-started"), "{error}");
+    let unknown = Brokered::without_broker(host.backend(UNTIL_CANCELLED));
+    for _ in 0..2 {
+        let error = unknown.wait_outcome("never-started").unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSpec, "{error}");
+        assert!(
+            error.detail.contains("never-started") && error.detail.contains("not awaitable"),
+            "{error}"
+        );
+    }
 }
 
 /// A run cancelled before anyone waits on it is still a cancelled run to the
@@ -340,6 +351,9 @@ struct GatedState {
     woken: Mutex<Option<mpsc::Sender<()>>>,
     /// Reports each time a wait blocks on a running run.
     blocked: Mutex<Option<mpsc::Sender<()>>>,
+    /// The next start reports on the sender, holds until the receiver
+    /// fires, then fails.
+    failing_start: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 impl Gated {
@@ -359,6 +373,14 @@ impl Gated {
         let (tx, rx) = mpsc::channel();
         *self.0.blocked.lock().unwrap() = Some(tx);
         rx
+    }
+
+    /// Hold the next start, then fail it: returns (entered, release).
+    fn fail_next_start(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        *self.0.failing_start.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered, release)
     }
 
     fn end(&self, run_id: &str, status: BackendRunStatus) {
@@ -388,6 +410,12 @@ impl Backend for Gated {
         _workspaces: ServedWorkspaces,
         connections: RunConnections,
     ) -> Result<BackendRun, ExecutionError> {
+        let failing = self.0.failing_start.lock().unwrap().take();
+        if let Some((entered, release)) = failing {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(BOUND);
+            return Err(ExecutionError::invalid("this start was refused"));
+        }
         if let Some(served) = connections.served_for(request, "gated/1")? {
             // This test process connects in the worker's place.
             served.name_worker(std::process::id())?;
@@ -537,7 +565,17 @@ fn a_second_wait_on_a_run_is_refused_by_name() {
         let _ = tx.send(waiter.wait_outcome("run-two-waits"));
     });
     blocked.recv_timeout(BOUND).expect("the first wait blocks");
-    let error = brokered.wait_outcome("run-two-waits").unwrap_err();
+    // Bounded: a second wait that blocked instead of being refused fails
+    // this test rather than hanging it.
+    let (tx, second) = mpsc::channel();
+    let again = Arc::clone(&brokered);
+    std::thread::spawn(move || {
+        let _ = tx.send(again.wait_outcome("run-two-waits"));
+    });
+    let error = second
+        .recv_timeout(BOUND)
+        .expect("a second wait is answered at once")
+        .unwrap_err();
     assert_eq!(error.code, ErrorCode::ResourceConflict, "{error}");
     assert!(error.detail.contains("already awaited"), "{error}");
     gated.end("run-two-waits", BackendRunStatus::Succeeded);
@@ -547,10 +585,12 @@ fn a_second_wait_on_a_run_is_refused_by_name() {
     );
 }
 
-/// A broker failure is the run's result even when a cancel arrives after
-/// it and the wait wakes only after that cancel (review F3, D7 rule 5): the
-/// failure is never taken out and put back, so the wait cannot see the run
-/// failure-free and call it cancelled. No later poll reports a second end.
+/// A broker failure is the run's result even when a cancel arrives after it
+/// (review F3, D7 rule 5). The wait is released from inside that cancel,
+/// right after its teardown has settled the entry and before the cancel
+/// returns: the window in which a failure taken out to be put back would
+/// leave the run looking failure-free, and cancelled. No later poll reports
+/// a second end.
 #[test]
 fn a_broker_failure_outlives_a_later_cancel_for_a_held_wait() {
     let _serial = common::serial();
@@ -570,11 +610,21 @@ fn a_broker_failure_outlives_a_later_cancel_for_a_held_wait() {
     let blocked = gated.on_block();
     let waiter = Arc::clone(&brokered);
     let (tx, waited) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(waiter.wait_outcome("run-failed-then-cancelled"));
+        let _ = done_tx.send(());
     });
     blocked.recv_timeout(BOUND).expect("the wait blocks");
     let woken = gated.hold();
+    // Inside the cancel, once its teardown has settled the entry: release
+    // the wait and let it finish before the cancel returns.
+    let release = gated.clone();
+    let done = Mutex::new(done);
+    brokered.on_cancel_settled(move |_| {
+        release.release();
+        let _ = done.lock().unwrap().recv_timeout(BOUND);
+    });
     let broker = host.broker_pid().expect("broker pid");
     // SAFETY: a signal to the broker this test's layer spawned.
     assert_eq!(unsafe { libc::kill(broker, libc::SIGKILL) }, 0);
@@ -591,7 +641,6 @@ fn a_broker_failure_outlives_a_later_cancel_for_a_held_wait() {
             .expect("cancel")
     );
 
-    gated.release();
     let outcome = waited.recv_timeout(BOUND).unwrap().expect("an outcome");
     let BackendRunStatus::Failed(error) = &outcome.status else {
         panic!("{outcome:?}");
@@ -605,6 +654,127 @@ fn a_broker_failure_outlives_a_later_cancel_for_a_held_wait() {
         brokered.poll("run-failed-then-cancelled").expect("poll"),
         None
     );
+}
+
+/// A wait that begins after a broker failure has been published, the
+/// workload already cancelled for it, gets that failure with the
+/// connections, not "not active" (re-review 1).
+#[test]
+fn a_wait_begun_after_a_broker_failure_gets_the_failure() {
+    let _serial = common::serial();
+    let host = Host::new();
+    let (_keep, dir) = channel_dir();
+    let brokered = Brokered::new(host.backend(UNTIL_CANCELLED), host.broker(None));
+    let declared = connections(&dir, &["api"], "127.0.0.1", echo());
+    let granted = manifest(vec![native_grant(&dir, "api")]);
+    brokered
+        .start(
+            &request("run-late-wait", Some(&granted)),
+            ServedWorkspaces::none(),
+            RunConnections::verified(declared),
+        )
+        .expect("start");
+    let socket = endpoint(&dir, "api");
+    drop(round_trip(&socket, b"before the kill"));
+    let broker = host.broker_pid().expect("broker pid");
+    let worker = host.worker_pid().expect("worker pid");
+    // SAFETY: a signal to the broker this test's layer spawned.
+    assert_eq!(unsafe { libc::kill(broker, libc::SIGKILL) }, 0);
+    // EVENT: the endpoint is gone and the workload cancelled for it.
+    gone(worker, "the workload of a run whose broker was killed");
+    gone(broker, "the killed broker");
+    assert!(!Path::new(&socket).exists(), "the endpoint is unlinked");
+
+    let outcome = brokered
+        .wait_outcome("run-late-wait")
+        .expect("the failed run, not an unknown one");
+    let BackendRunStatus::Failed(error) = &outcome.status else {
+        panic!("{outcome:?}");
+    };
+    assert!(error.detail.contains("connection broker exited"), "{error}");
+    assert!(outcome.connections.is_some(), "{outcome:?}");
+}
+
+/// A wait ends with a cancel only once the cancel's teardown is over: with
+/// the cancel paused after it took the run and before it signalled the
+/// worker, the wait has not returned and the worker is alive; once the
+/// cancel goes on, the wait returns with the worker reaped (re-review 2).
+#[test]
+fn a_wait_ends_only_after_the_cancelled_worker_is_reaped() {
+    use leyline_runtime::backends::libkrun::backend::StartPoint;
+    let _serial = common::serial();
+    let host = Host::new();
+    let (claimed_tx, claimed) = mpsc::channel();
+    let (resume_tx, resume) = mpsc::channel::<()>();
+    let resume = Mutex::new(resume);
+    let backend = host.backend(UNTIL_CANCELLED).with_start_hook(move |point| {
+        if point == StartPoint::CancelClaimed {
+            let _ = claimed_tx.send(());
+            let _ = resume.lock().unwrap().recv_timeout(BOUND);
+        }
+    });
+    let brokered = Arc::new(Brokered::without_broker(backend));
+    brokered
+        .start(
+            &request("run-reaped", None),
+            ServedWorkspaces::none(),
+            RunConnections::none(),
+        )
+        .expect("start");
+    let worker = host.worker_pid().expect("worker pid");
+    let waiter = Arc::clone(&brokered);
+    let (tx, waited) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(waiter.wait_outcome("run-reaped"));
+    });
+    while !brokered.awaited("run-reaped") {
+        std::thread::yield_now();
+    }
+    let canceller = Arc::clone(&brokered);
+    let cancelled = std::thread::spawn(move || canceller.cancel("run-reaped"));
+    claimed
+        .recv_timeout(BOUND)
+        .expect("the cancel took the run");
+    // The cancel holds here, before the signal: the wait is still waiting.
+    assert!(
+        matches!(waited.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "the wait returned before the worker was even signalled"
+    );
+    // A wait on the wrapped backend that begins now, with the run already
+    // taken from its active set, waits too: it blocks rather than return
+    // "not active" while the worker runs.
+    let late_waiter = Arc::clone(&brokered);
+    let (late_tx, late) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = late_tx.send(late_waiter.inner().wait_outcome("run-reaped"));
+    });
+    // EVENT: both waits are blocked, or the late one returned early.
+    while brokered.inner().blocked_waits() < 2 {
+        if let Ok(early) = late.try_recv() {
+            panic!("a wait begun during the cancel returned before the signal: {early:?}");
+        }
+        std::thread::yield_now();
+    }
+    // SAFETY: a liveness probe of the worker this test's backend spawned.
+    assert_eq!(unsafe { libc::kill(worker, 0) }, 0, "the worker is alive");
+    resume_tx.send(()).unwrap();
+
+    let outcome = waited.recv_timeout(BOUND).unwrap().expect("an outcome");
+    let BackendRunStatus::Failed(error) = &outcome.status else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(error.code, ErrorCode::Cancelled, "{error}");
+    // Reaped before the wait returned: no bound to wait out here.
+    // SAFETY: a liveness probe of the worker this test's backend spawned.
+    assert_ne!(
+        unsafe { libc::kill(worker, 0) },
+        0,
+        "the worker outlived the wait"
+    );
+    // The late wait ends with the teardown too: the run is gone.
+    let late = late.recv_timeout(BOUND).unwrap().unwrap_err();
+    assert!(late.detail.contains("run-reaped"), "{late}");
+    assert!(cancelled.join().unwrap().expect("cancel"));
 }
 
 /// A wrapped backend that cannot wait refuses by name even when the run
@@ -717,4 +887,40 @@ fn brokered_krun_waits_end_the_run_through_the_broker() {
         assert!(!Path::new(&socket).exists(), "{run_id}: endpoint unlinked");
         assert_eq!(brokered.poll_outcome(run_id).expect("poll"), None);
     }
+}
+
+/// A cancel of a live run that lands while a second start of the same id is
+/// in flight, and that start then fails, is still that run's cancel: the
+/// record the failed start replaced comes back carrying it (re-review NOTE).
+#[test]
+fn a_cancel_during_a_failed_duplicate_start_is_kept() {
+    let gated = Gated::default();
+    let brokered = Arc::new(Brokered::without_broker(gated.clone()));
+    let start = |brokered: &Brokered<Gated>| {
+        brokered.start(
+            &request("run-dup", None),
+            ServedWorkspaces::none(),
+            RunConnections::none(),
+        )
+    };
+    start(&brokered).expect("the live run");
+    let (entered, release) = gated.fail_next_start();
+    let duplicate = {
+        let brokered = Arc::clone(&brokered);
+        std::thread::spawn(move || start(&brokered))
+    };
+    entered
+        .recv_timeout(BOUND)
+        .expect("the duplicate start is in flight");
+    assert!(brokered.cancel("run-dup").expect("cancel the live run"));
+    release.send(()).unwrap();
+    assert!(duplicate.join().unwrap().is_err(), "the duplicate failed");
+
+    let outcome = brokered
+        .wait_outcome("run-dup")
+        .expect("the cancelled run, not an unknown one");
+    let BackendRunStatus::Failed(error) = &outcome.status else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(error.code, ErrorCode::Cancelled, "{error}");
 }

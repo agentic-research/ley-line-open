@@ -46,12 +46,16 @@ the output `spec` and `grant` directly in an `llo_execution_start` request.
    A run with connections carries three fields together:
    `connectionsDocument`, the `cloister/connections/v1` document in its
    canonical form; `connectionsDigest`,
-   `{"algorithm": "blake3-256", "value": <BLAKE3-256 of those bytes>}`;
-   and `credentialBrokerRefs: ["cloister/connections/v1"]`. Before it
-   returns `payload_b64`, `grant` refuses by name the marker without the
-   fields, the fields without the marker, a digest that does not match the
-   document, and a document that differs from its canonical form
-   (ADR-0046 S3).
+   `{"algorithm": "blake3-256", "value": <BLAKE3-256 of those bytes>}`,
+   whose value is 64 lowercase hex characters;
+   and `credentialBrokerRefs: ["cloister/connections/v1"]` with no other
+   entry. Before it returns `payload_b64`, `grant` refuses, each by name:
+   the marker without the fields; the fields without the marker; another
+   `credentialBrokerRefs` entry; an empty digest or document; a digest that
+   is not lowercase `blake3-256` hex; a document that is not a valid
+   `cloister/connections/v1` document; a document that differs from its
+   canonical form; and a digest that does not match the document
+   (ADR-0046 S3). These are the daemon's own checks.
 4. `catalog` takes `{catalog, servesWorkspace?}` and returns a
    validated catalog document for the daemon's `--catalog` file.
 

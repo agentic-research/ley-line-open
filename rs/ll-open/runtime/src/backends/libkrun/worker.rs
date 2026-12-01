@@ -1481,6 +1481,70 @@ mod tests {
         );
     }
 
+    /// The guest init mounts the workspace and the `guestState` directory
+    /// it is told to, each at its own place, and nothing it is not told to.
+    #[test]
+    fn the_guest_mounts_are_exactly_the_granted_shares() {
+        let base = || KrunConfig {
+            run_id: "run".into(),
+            rootfs: ResolvedRootfs {
+                digest: DigestRef {
+                    algorithm: "blake3-256".into(),
+                    value: "0".repeat(64),
+                },
+                canonical_path: PathBuf::from("/rootfs"),
+            },
+            executable: CString::new("/bin/agent").unwrap(),
+            arguments: Vec::new(),
+            environment: Vec::new(),
+            workdir: CString::new("/").unwrap(),
+            vcpus: 1,
+            ram_mib: 256,
+            wall_time_ms: 1_000,
+            tsi_features: 0,
+            port_map: Vec::new(),
+            vsock_unix_map: Vec::new(),
+        };
+        for (workspace, state, mounts, workdir) in [
+            (false, false, None, "/"),
+            (false, true, Some("state:/data"), "/"),
+            (true, false, Some("work:/work"), "/work"),
+            (true, true, Some("work:/work,state:/data"), "/work"),
+        ] {
+            let mut config = base();
+            mount_guest_filesystems(&mut config, workspace, state);
+            let expected: Vec<CString> = mounts
+                .map(|list| CString::new(format!("{VIRTIOFS_MOUNTS_ENV}={list}")).unwrap())
+                .into_iter()
+                .collect();
+            assert_eq!(config.environment, expected, "{workspace} {state}");
+            assert_eq!(config.workdir, CString::new(workdir).unwrap());
+        }
+    }
+
+    /// The operator's state root is read once, and a second is refused.
+    #[test]
+    fn worker_options_carry_the_persistent_state_root_once() {
+        let base = [
+            "--cas-root",
+            "/cas",
+            "--run-root",
+            "/runs",
+            LIFELINE_FD_ARG,
+            "4",
+        ];
+        let options = WorkerOptions::parse(arguments(&base)).unwrap();
+        assert_eq!(options.persistent_state_root, None);
+        let mut with_root = base.to_vec();
+        with_root.extend_from_slice(&[PERSISTENT_STATE_ROOT_ARG, "/state"]);
+        let options = WorkerOptions::parse(arguments(&with_root)).unwrap();
+        assert_eq!(options.persistent_state_root, Some(PathBuf::from("/state")));
+        assert_eq!(options.cas_root, PathBuf::from("/cas"));
+        with_root.extend_from_slice(&[PERSISTENT_STATE_ROOT_ARG, "/other"]);
+        let error = WorkerOptions::parse(arguments(&with_root)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSpec, "{error}");
+    }
+
     #[test]
     fn worker_options_parse_every_option_once() {
         let options = WorkerOptions::parse(arguments(&[

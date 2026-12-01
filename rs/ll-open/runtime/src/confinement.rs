@@ -1370,3 +1370,66 @@ impl CommittedConfinement {
         &self.manifest
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A grant's guest address reads back as the form it was given, and
+    /// only that form.
+    #[test]
+    fn a_guest_address_reads_back_in_its_own_form() {
+        let port = UnixSocketGrant::connect("/s")
+            .with_guest_port(13306)
+            .unwrap();
+        assert_eq!(
+            port.guest_endpoint(),
+            Some(&GuestSocketEndpoint::Tcp(13306))
+        );
+        assert_eq!(port.guest_port(), Some(13306));
+        let path = UnixSocketGrant::bind("/s")
+            .with_guest_path("/run/s.sock")
+            .unwrap();
+        assert_eq!(
+            path.guest_endpoint(),
+            Some(&GuestSocketEndpoint::Unix("/run/s.sock".into()))
+        );
+        assert_eq!(path.guest_port(), None);
+        assert_eq!(UnixSocketGrant::connect("/s").guest_endpoint(), None);
+    }
+
+    /// Setting the address a grant already has is a no-op; a different one,
+    /// in either form, is refused.
+    #[test]
+    fn a_grant_keeps_the_one_guest_address_it_was_given() {
+        let port = UnixSocketGrant::connect("/s").with_guest_port(1).unwrap();
+        assert_eq!(port.clone().with_guest_port(1).unwrap(), port);
+        assert!(port.clone().with_guest_port(2).is_err());
+        assert!(port.with_guest_path("/run/s.sock").is_err());
+        let path = UnixSocketGrant::connect("/s")
+            .with_guest_path("/run/a.sock")
+            .unwrap();
+        assert_eq!(path.clone().with_guest_path("/run/a.sock").unwrap(), path);
+        assert!(path.clone().with_guest_path("/run/b.sock").is_err());
+        assert!(path.with_guest_port(1).is_err());
+    }
+
+    /// A grant built around the builder still meets the manifest's rules:
+    /// port 0 and a malformed path are refused when the grant is added.
+    #[test]
+    fn the_manifest_refuses_a_forged_guest_address() {
+        for endpoint in [
+            GuestSocketEndpoint::Tcp(0),
+            GuestSocketEndpoint::Unix("relative.sock".into()),
+        ] {
+            let forged = UnixSocketGrant::Connect {
+                path: "/s".into(),
+                guest_endpoint: Some(endpoint.clone()),
+            };
+            assert!(
+                ConfinementManifest::new().with_unix_socket(forged).is_err(),
+                "{endpoint:?}"
+            );
+        }
+    }
+}

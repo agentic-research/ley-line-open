@@ -313,6 +313,10 @@ fn every_linked_call_reaches_libkrun() {
         ("krun_set_vm_config", api.set_vm_config(freed, 1, 256)),
         ("krun_add_virtiofs3", api.add_rootfs(freed, c"/", false)),
         (
+            "krun_add_virtiofs3",
+            api.add_host_share(freed, c"state", c"/srv/state/service"),
+        ),
+        (
             "krun_add_virtiofs_backend",
             api.add_virtiofs_backend(freed, "llo", 0, memfs()),
         ),

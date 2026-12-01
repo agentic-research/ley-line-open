@@ -69,6 +69,9 @@ pub struct BrokerConfig {
     unverified_delivery: bool,
     /// The host the tier check asks about: this one, outside a test.
     host_os: &'static str,
+    /// The microVM tier's confinement/v1 §2 `guestState` root, when the
+    /// operator configured one: no endpoint may lie beneath it.
+    persistent_state_root: Option<PathBuf>,
 }
 
 impl BrokerConfig {
@@ -79,7 +82,19 @@ impl BrokerConfig {
             drain_timeout: DRAIN_TIMEOUT,
             unverified_delivery: false,
             host_os: std::env::consts::OS,
+            persistent_state_root: None,
         }
+    }
+
+    /// Refuse every connection whose endpoint lies beneath `root`, the
+    /// operator's `--persistent-state-root`, before the broker binds it
+    /// (bead `ley-line-open-e0e595`): any run's guest granted a namespace
+    /// there writes its directory through `/data`, and could unlink the
+    /// broker's socket and bind its own, which the cross-document rule
+    /// refuses for a §2 write grant.
+    pub fn with_persistent_state_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.persistent_state_root = Some(root.into());
+        self
     }
 
     /// Run the tier check as on `os`, so the refusal a Linux host gives is
@@ -146,8 +161,8 @@ pub fn tier_delivers(class: BackendClass, os: &str) -> Result<(), String> {
     }
     Err(match class {
         BackendClass::MicroVm => format!(
-            "the {tier} tier on {os} does not deliver connections: a §6 guestPort is \
-             presented on macOS only"
+            "the {tier} tier on {os} does not deliver connections: a §6 guestPort or \
+             guestPath is presented on macOS only"
         ),
         BackendClass::Native => format!(
             "the {tier} tier on {os} does not deliver connections: it cannot mediate a \
@@ -160,8 +175,9 @@ pub fn tier_delivers(class: BackendClass, os: &str) -> Result<(), String> {
 /// confinement manifest. Each refusal names the connection and the grant.
 ///
 /// - every endpoint has exactly one §6 connect grant on that exact path, in
-///   the tier's spelling: the object form carrying `guestPort` on the microVM
-///   tier, the bare string on the native tier;
+///   the tier's spelling: the object form carrying a guest address
+///   (`guestPort`, or `guestPath` since bead `ley-line-open-db2172`) on the
+///   microVM tier, the bare string on the native tier;
 /// - no §6 grant that can bind (`bind`, `connect-bind`) names an endpoint or
 ///   is a directory grant containing one;
 /// - no §2 `fs.allow` grant with write access covers an endpoint: its path,
@@ -206,18 +222,18 @@ pub fn cross_document(
                     "the confinement manifest has no §6 connect grant on that path".into(),
                 ));
             }
-            [grant] => match (class, grant.guest_port()) {
+            [grant] => match (class, grant.guest_endpoint()) {
                 (BackendClass::MicroVm, None) => {
                     return Err(refuse(
-                        "its §6 connect grant carries no guestPort, and the microVM tier \
-                         presents a connection on the guest's loopback"
+                        "its §6 connect grant carries no guestPort or guestPath, and the \
+                         microVM tier presents a connection to the guest workload at one"
                             .into(),
                     ));
                 }
-                (BackendClass::Native, Some(port)) => {
+                (BackendClass::Native, Some(address)) => {
                     return Err(refuse(format!(
-                        "its §6 connect grant carries guestPort {port}, and the native tier \
-                         has no guest loopback; the grant is the bare path there"
+                        "its §6 connect grant carries the guest address {address:?}, and the \
+                         native tier has no guest; the grant is the bare path there"
                     )));
                 }
                 _ => {}
@@ -615,6 +631,20 @@ impl<B: Backend> Brokered<B> {
             }
         };
         cross_document(class, document, &manifest)?;
+        if let Some(root) = &config.persistent_state_root {
+            for connection in document.connections() {
+                if super::registry::lies_under(Path::new(&connection.endpoint_unix), root) {
+                    return Err(ExecutionError::invalid_grant(format!(
+                        "connection `{}`: endpoint {} lies under the guest state root {}, \
+                         where a guest granted guestState could replace the broker's socket",
+                        connection.name,
+                        connection.endpoint_unix,
+                        root.display()
+                    ))
+                    .into());
+                }
+            }
+        }
         // SAFETY: geteuid cannot fail.
         let euid = unsafe { libc::geteuid() };
         for connection in document.connections() {

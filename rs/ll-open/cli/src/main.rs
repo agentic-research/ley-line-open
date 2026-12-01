@@ -138,6 +138,14 @@ enum Cmd {
         #[arg(long)]
         catalog: PathBuf,
 
+        /// Directory of provisioned confinement/v1 `guestState` namespaces,
+        /// owned by the daemon's user and writable by no one else. A microVM
+        /// run whose signed document grants `guestState: <name>` sees
+        /// `<dir>/<name>` at /data, one VM at a time; without this flag such a
+        /// run is refused by name. `--backend micro-vm` only.
+        #[arg(long)]
+        persistent_state_root: Option<PathBuf>,
+
         /// Backend to supervise: native nono or embedded libkrun microVM.
         #[arg(long, value_enum, default_value_t = ExecutionBackendKind::Native)]
         backend: ExecutionBackendKind,
@@ -529,6 +537,7 @@ async fn main() -> Result<()> {
             connection_broker,
             catalog,
             backend: backend_kind,
+            persistent_state_root,
             devices,
             runtime_files,
             ready_timeout_ms,
@@ -566,6 +575,12 @@ async fn main() -> Result<()> {
                     })
                 })
                 .transpose()?;
+            // The broker refuses an endpoint beneath the guest state root
+            // before it binds one there (bead ley-line-open-e0e595).
+            let connection_broker = connection_broker.map(|config| match &persistent_state_root {
+                Some(root) => config.with_persistent_state_root(root.clone()),
+                None => config,
+            });
             // Both tiers materialize each run's rootfs beneath `run_root`.
             let (storage, run_root) =
                 execution_cas_storage(cas_root, cas_volume, cas_volume_size_cap_gib, run_root)?;
@@ -605,6 +620,9 @@ async fn main() -> Result<()> {
             };
             match backend_kind {
                 ExecutionBackendKind::Native => {
+                    if persistent_state_root.is_some() {
+                        bail!("--persistent-state-root requires --backend micro-vm");
+                    }
                     if !devices.is_empty() {
                         bail!("--device requires --backend micro-vm");
                     }
@@ -675,6 +693,10 @@ async fn main() -> Result<()> {
                                 tsi_hijack_inet,
                             },
                         );
+                    let backend = match persistent_state_root {
+                        Some(root) => backend.with_persistent_state_root(root),
+                        None => backend,
+                    };
                     // With a source tree, a run's granted workspace is that
                     // tree's store, served from this daemon's context: the
                     // share and the socket propose on one writer. The

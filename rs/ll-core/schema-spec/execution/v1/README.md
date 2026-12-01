@@ -21,6 +21,19 @@ or backend implementation name appears in the portable contract. Workspaces
 are logical Graph roots with explicit operations. A `.db` can be an immutable
 artifact, but never live storage authority.
 
+## Durable service state
+
+A run keeps nothing across runs by default: its root is a per-run copy,
+`/tmp` is a per-run tmpfs, and the granted workspace turns every write into
+a proposal. A microVM service that owns a database keeps it in a
+`guestState` grant instead ([confinement/v1 §2
+`guestState`](../../confinement/v1/README.md#gueststate-persistent-state-in-a-microvm)):
+the issuer names a namespace in the signed confinement document, the
+operator provisions its directory under the daemon's
+`--persistent-state-root`, and the workload sees that directory at `/data`,
+one VM at a time, on every run that is granted it. State that lives outside
+the VM, behind a declared connection (ADR-0046), needs no grant of its own.
+
 ## Authoring execution artifacts from another language
 
 Each `leyline execution-author <command>` invocation reads one JSON

@@ -93,6 +93,43 @@ fn verify_vectors_sha256() {
     );
 }
 
+/// Every vector a pin file sits beside is pinned by it: each `*.json`
+/// directly in the `test-vectors/` directory next to a listed
+/// `VECTORS.sha256` appears on one of its lines. A vector added without a pin
+/// would otherwise drift unchecked (the guestState review found
+/// `manifest-guest-state.json` could have).
+#[test]
+fn every_vector_beside_a_pin_file_is_pinned() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut unpinned = Vec::new();
+    for rel in VECTORS_FILES {
+        let manifest_path = root.join(rel);
+        let manifest_dir = manifest_path.parent().expect("manifest has a parent");
+        let contents = fs::read_to_string(&manifest_path).expect("pin file");
+        let pinned: Vec<PathBuf> = contents
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter_map(split_sha256_line)
+            .map(|(_, path)| manifest_dir.join(path))
+            .collect();
+        let vectors = manifest_dir.join("test-vectors");
+        let Ok(entries) = fs::read_dir(&vectors) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if path.extension().is_some_and(|ext| ext == "json") && !pinned.contains(&path) {
+                unpinned.push(path.display().to_string());
+            }
+        }
+    }
+    assert!(
+        unpinned.is_empty(),
+        "vectors with no SHA-256 pin: {unpinned:#?}"
+    );
+}
+
 /// Every `VECTORS.sha256` file in the spec tree is in [`VECTORS_FILES`]: a
 /// pin file the list misses would never be checked.
 #[test]

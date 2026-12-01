@@ -108,9 +108,9 @@ pub fn capabilities(document: &ConnectionsDocument) -> Result<CapabilitySet, Exe
 /// Confine the calling process. Irreversible.
 pub fn apply(document: &ConnectionsDocument) -> Result<(), ExecutionError> {
     let capabilities = capabilities(document)?;
-    nono::Sandbox::apply_auto(&capabilities)
-        .map(|_| ())
-        .map_err(nono_error)
+    crate::backends::sandbox::apply(&capabilities).map_err(|failure| {
+        ExecutionError::unsupported(format!("connection broker profile: {failure}"))
+    })
 }
 
 fn nono_error(error: nono::NonoError) -> ExecutionError {

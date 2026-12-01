@@ -58,6 +58,8 @@ pub struct KrunWorkerConfig {
 
 pub struct KrunWorkerBackend {
     config: KrunWorkerConfig,
+    /// Set by [`Self::with_persistent_state_root`]; `None` grants no state.
+    persistent_state_root: Option<PathBuf>,
     /// Whose hypervisor-entitlement rule applies to the worker: a
     /// [`std::env::consts::OS`] value, or `None` when the caller vouches for
     /// the worker. Only the `test-support` hooks below change it.
@@ -199,6 +201,7 @@ impl KrunWorkerBackend {
     pub fn new(config: KrunWorkerConfig) -> Self {
         Self {
             config,
+            persistent_state_root: None,
             entitlement_platform: Some(std::env::consts::OS),
             start_lock: Mutex::new(()),
             starting: Mutex::new(HashMap::new()),
@@ -211,6 +214,15 @@ impl KrunWorkerBackend {
             #[cfg(feature = "test-support")]
             hook: None,
         }
+    }
+
+    /// The operator's directory of provisioned confinement/v1 §2
+    /// `guestState` namespaces, forwarded to every worker as
+    /// `--persistent-state-root` (bead `ley-line-open-e0e595`). Without it a
+    /// run granted `guestState` is refused by name (`NotProvisioned`).
+    pub fn with_persistent_state_root(mut self, root: PathBuf) -> Self {
+        self.persistent_state_root = Some(root);
+        self
     }
 
     /// Call `hook` at each [`StartPoint`], on the thread that reaches it,
@@ -504,6 +516,11 @@ impl Backend for KrunWorkerBackend {
         }
         for path in &self.config.devices {
             command.arg("--device").arg(path);
+        }
+        if let Some(root) = &self.persistent_state_root {
+            command
+                .arg(super::worker::PERSISTENT_STATE_ROOT_ARG)
+                .arg(root);
         }
         // The operator's opt-in, forwarded. Without this line the worker flag
         // is reachable only by a test that spawns the worker itself, which is

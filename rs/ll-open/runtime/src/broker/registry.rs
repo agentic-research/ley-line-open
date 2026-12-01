@@ -60,6 +60,21 @@ pub fn resolved(path: &Path) -> String {
     }
 }
 
+/// Whether `path` is `root` or lies beneath it, as written or as the kernel
+/// resolves either (see [`resolved`]). The lexical comparison catches a path
+/// whose ancestors do not exist yet; the resolved one catches a path that
+/// reaches `root` through a link or a case-folded spelling. A §6 directory
+/// grant is compared by its directory.
+pub fn lies_under(path: &Path, root: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let path = Path::new(
+        text.strip_suffix('/')
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(&text),
+    );
+    path.starts_with(root) || Path::new(&resolved(path)).starts_with(Path::new(&resolved(root)))
+}
+
 impl SocketGrant {
     /// Whether this grant reaches `endpoint`: the same resolved path, or a
     /// directory grant containing it.
@@ -167,5 +182,44 @@ impl EndpointRegistry {
 
     pub fn contains(&self, run_id: &str) -> bool {
         self.runs.lock().contains_key(run_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `lies_under` as written, through a link, as a directory grant, and
+    /// not for a sibling that merely shares a prefix.
+    #[test]
+    fn lies_under_follows_spelling_and_resolution_but_not_prefixes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let root = base.join("state");
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&root, base.join("link")).unwrap();
+        for beneath in [
+            root.clone(),
+            root.join("a/b.sock"),
+            root.join("not-yet/b.sock"),
+            base.join("link/b.sock"),
+            PathBuf::from(format!("{}/", root.join("dir").display())),
+        ] {
+            assert!(lies_under(&beneath, &root), "{}", beneath.display());
+        }
+        for outside in [
+            base.join("state-other/b.sock"),
+            base.join("b.sock"),
+            PathBuf::from("/"),
+        ] {
+            assert!(!lies_under(&outside, &root), "{}", outside.display());
+        }
+        // The bare `/` is not a directory grant with an empty directory.
+        assert!(lies_under(Path::new("/"), Path::new("/")));
+        // Lexically beneath a root that does not exist yet.
+        assert!(lies_under(
+            Path::new("/nonexistent/state/a.sock"),
+            Path::new("/nonexistent/state")
+        ));
     }
 }

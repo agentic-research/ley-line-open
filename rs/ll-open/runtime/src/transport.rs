@@ -176,6 +176,79 @@ fn refuse_unknown_limit_keys(input_json: &str) -> Result<(), ExecutionError> {
     Ok(())
 }
 
+/// Refuse any key of `value` that the execution/v1 struct `T` does not
+/// define, recursively, naming its path from `object`; the retired limit
+/// keys get [`refuse_unknown_limit_keys`]'s named replacements first.
+///
+/// `capnp_json` skips unknown keys, so a misspelled field encodes as its
+/// default. Where a caller is about to sign the encoding, that is a field
+/// silently removed from what it signs (bead ley-line-open-7c72ef), so
+/// `leyline execution-author` runs this before it encodes. The daemon's
+/// start path keeps its carrier tolerance and refuses only the limit keys,
+/// whose absence would fail open. execution.capnp carries no `$Json.name`
+/// and no unions, so a JSON key is its field name.
+pub fn refuse_unknown_execution_keys<T: capnp::introspect::Introspect>(
+    object: &str,
+    value: &serde_json::Value,
+) -> Result<(), ExecutionError> {
+    refuse_unknown_limit_keys(&serde_json::json!({ object: value }).to_string())?;
+    match T::introspect().which() {
+        capnp::introspect::TypeVariant::Struct(raw) => {
+            refuse_unknown_keys(value, raw.into(), object)
+        }
+        _ => Err(ExecutionError::invalid(format!(
+            "{object} is not an execution/v1 struct"
+        ))),
+    }
+}
+
+fn refuse_unknown_keys(
+    value: &serde_json::Value,
+    schema: capnp::schema::StructSchema,
+    path: &str,
+) -> Result<(), ExecutionError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    let fields = schema
+        .get_fields()
+        .map_err(|error| ExecutionError::invalid(format!("{path}: schema: {error}")))?;
+    for (key, child) in object {
+        let field = fields
+            .iter()
+            .find(|field| {
+                field
+                    .get_proto()
+                    .get_name()
+                    .ok()
+                    .and_then(|name| name.to_str().ok())
+                    == Some(key)
+            })
+            .ok_or_else(|| {
+                ExecutionError::invalid(format!("{path}.{key} is not an execution/v1 field"))
+            })?;
+        refuse_unknown_keys_in(child, field.get_type(), &format!("{path}.{key}"))?;
+    }
+    Ok(())
+}
+
+fn refuse_unknown_keys_in(
+    value: &serde_json::Value,
+    ty: capnp::introspect::Type,
+    path: &str,
+) -> Result<(), ExecutionError> {
+    match ty.which() {
+        capnp::introspect::TypeVariant::Struct(raw) => refuse_unknown_keys(value, raw.into(), path),
+        capnp::introspect::TypeVariant::List(element) => {
+            for (index, item) in value.as_array().into_iter().flatten().enumerate() {
+                refuse_unknown_keys_in(item, element, &format!("{path}[{index}]"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn start_json_with_verifier<B: crate::Backend, R: ExecutionResolver>(
     service: &ExecutionService<B>,
     input_json: &str,
@@ -622,4 +695,117 @@ fn set_digest(
     builder.set_algorithm(algorithm);
     builder.set_value(value);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    type Spec = execution_capnp::run_spec::Owned;
+
+    fn spec() -> serde_json::Value {
+        json!({
+            "schemaVersion": "cloister/execution/v1",
+            "executable": {
+                "digest": {"algorithm": "blake3-256", "value": "a".repeat(64)},
+                "mediaType": "application/octet-stream"
+            },
+            "arguments": ["--flag"],
+            "workspaceInputs": [
+                {"name": "repo", "graphRoot": {"algorithm": "blake3-256", "value": "b".repeat(64)}}
+            ],
+            "requestedLimits": {"wallTimeMs": "1000", "memory": {"limit": "1024"}}
+        })
+    }
+
+    fn refusal(value: &serde_json::Value) -> String {
+        refuse_unknown_execution_keys::<Spec>("spec", value)
+            .expect_err("an unknown key is refused")
+            .to_string()
+    }
+
+    /// Every key the schema defines passes, at the top level, inside struct
+    /// fields and inside list elements (bead ley-line-open-7c72ef).
+    #[test]
+    fn a_spec_of_known_keys_passes() {
+        refuse_unknown_execution_keys::<Spec>("spec", &spec()).expect("known keys pass");
+    }
+
+    #[test]
+    fn an_unknown_top_level_key_is_refused_by_path() {
+        let mut value = spec();
+        value["workspaceInputz"] = json!([]);
+        let error = refusal(&value);
+        assert!(
+            error.contains("spec.workspaceInputz is not an execution/v1 field"),
+            "{error}"
+        );
+    }
+
+    /// The check descends into a struct field, and through it into a nested
+    /// struct field.
+    #[test]
+    fn an_unknown_key_inside_a_struct_field_is_refused_by_path() {
+        let mut value = spec();
+        value["executable"]["mediaTyp"] = json!("x");
+        let error = refusal(&value);
+        assert!(
+            error.contains("spec.executable.mediaTyp is not an execution/v1 field"),
+            "{error}"
+        );
+
+        let mut value = spec();
+        value["executable"]["digest"]["valu"] = json!("x");
+        let error = refusal(&value);
+        assert!(
+            error.contains("spec.executable.digest.valu is not an execution/v1 field"),
+            "{error}"
+        );
+    }
+
+    /// The check descends into each element of a list of structs, and into a
+    /// struct field of that element.
+    #[test]
+    fn an_unknown_key_inside_a_list_element_is_refused_by_path() {
+        let mut value = spec();
+        value["workspaceInputs"][0]["nam"] = json!("repo");
+        let error = refusal(&value);
+        assert!(
+            error.contains("spec.workspaceInputs[0].nam is not an execution/v1 field"),
+            "{error}"
+        );
+
+        let mut value = spec();
+        value["workspaceInputs"][0]["graphRoot"]["algo"] = json!("x");
+        let error = refusal(&value);
+        assert!(
+            error.contains("spec.workspaceInputs[0].graphRoot.algo is not an execution/v1 field"),
+            "{error}"
+        );
+    }
+
+    /// A retired limit key gets its named replacement before the generic
+    /// refusal.
+    #[test]
+    fn a_retired_limit_key_names_its_replacement() {
+        let mut value = spec();
+        value["requestedLimits"]["memoryBytes"] = json!("1");
+        let error = refusal(&value);
+        assert!(
+            error.contains("spec.requestedLimits.memoryBytes"),
+            "{error}"
+        );
+        assert!(error.contains("memory.limit"), "{error}");
+    }
+
+    /// The root type must be a struct; anything else is refused rather than
+    /// passed unchecked.
+    #[test]
+    fn a_non_struct_root_is_refused() {
+        let error = refuse_unknown_execution_keys::<capnp::text::Owned>("spec", &json!({}))
+            .expect_err("a non-struct root is refused")
+            .to_string();
+        assert!(error.contains("is not an execution/v1 struct"), "{error}");
+    }
 }

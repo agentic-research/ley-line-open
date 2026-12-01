@@ -362,9 +362,10 @@
         "input": { "type": "string" },
         "output": { "type": "string" },
         "errors": { "type": "array", "items": { "type": "string" } },
-        "name": { "type": "string" }
+        "name": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } }
       },
-      "required": ["input", "output", "errors", "name"],
+      "required": ["input", "output", "errors", "name", "tags"],
       "additionalProperties": false
     },
     "CapabilitiesOutput": {
@@ -866,9 +867,10 @@
         "input": { "type": "string" },
         "output": { "type": "string" },
         "errors": { "type": "array", "items": { "type": "string" } },
-        "name": { "type": "string" }
+        "name": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } }
       },
-      "required": ["input", "output", "errors", "name"],
+      "required": ["input", "output", "errors", "name", "tags"],
       "additionalProperties": false
     },
     "CapabilitiesOutput": {

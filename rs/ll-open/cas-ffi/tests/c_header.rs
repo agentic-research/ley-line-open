@@ -23,6 +23,11 @@ int32_t (*const hash_bytes)(const uint8_t *, uintptr_t, uint8_t *, uintptr_t) =
     leyline_hash_bytes;
 int32_t (*const derive_key)(const uint8_t *, uintptr_t, const uint8_t *, uintptr_t,
                             uint8_t *, uintptr_t) = leyline_derive_key;
+uint8_t *(*const cas_alloc)(uintptr_t) = leyline_cas_alloc;
+void (*const cas_free)(uint8_t *, uintptr_t) = leyline_cas_free;
+int32_t (*const partition_address)(const uint8_t *, uintptr_t, const uint8_t *,
+                                   uintptr_t, uint8_t *, uintptr_t) =
+    leyline_partition_address;
 "#;
 
 #[test]

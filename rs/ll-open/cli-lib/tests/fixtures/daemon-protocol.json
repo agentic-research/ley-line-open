@@ -14,10 +14,11 @@
       ],
       "last_reparse_at_ms": "0",
       "source_root": "/tmp/test/source",
+      "store_root": "fa65f6b6fcfc8ea4ad77dc596747bdec91320ca5babb2dd1349e15b9bbf1b26f",
       "root_published": false
     },
     "response_required_keys": ["ok", "generation", "phase", "arena_path", "arena_size", "enrichment_typed", "last_reparse_at_ms", "root_published"],
-    "response_optional_keys": ["current_root", "head_sha", "error", "enrichment", "source_root"],
+    "response_optional_keys": ["current_root", "head_sha", "error", "enrichment", "source_root", "store_root"],
     "go_binding": "StatusResponse",
     "go_drift_skip": null
   },

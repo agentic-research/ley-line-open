@@ -433,3 +433,186 @@ fn a_partial_or_invalid_verifier_configuration_refuses_startup() {
     ]));
     assert!(output.contains("--allow-unverified-evidence"), "{output}");
 }
+
+fn execution_author(command: &str, input: &Value) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .args(["execution-author", command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start author command");
+    serde_json::to_writer(child.stdin.take().unwrap(), input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn author_json(command: &str, input: &Value) -> Value {
+    let result = execution_author(command, input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn non_rust_issuer_prepares_signed_artifacts_the_daemon_accepts() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let issuer = leyline_envelope::Ed25519RootSigner::from_seed(&[88; 32]);
+    let original_spec = spec_bytes();
+    let prepared = author_json(
+        "spec",
+        &json!({"spec": spec_json(&original_spec), "grantId": GRANT_ID, "replayKey": REPLAY_KEY}),
+    );
+    assert_eq!(prepared["runSpecDigest"]["value"], spec_hex(&original_spec));
+    assert_eq!(
+        prepared["runId"],
+        derive_run_id(
+            &canonical_digest(&original_spec).unwrap(),
+            GRANT_ID,
+            REPLAY_KEY
+        )
+    );
+
+    let mut evidence = json!({
+        "runId": prepared["runId"],
+        "roles": ["issuerEvidence", "workloadIdentityEvidence", "actorProvenanceEvidence"],
+        "predicateType": "https://rosary.dev/Handoff/v1",
+        "predicate": {"dispatchId": "dispatch-cli"}
+    });
+    let sign = |payload: &Value| {
+        let bytes = URL_SAFE_NO_PAD.decode(payload.as_str().unwrap()).unwrap();
+        json!({
+            "signature_b64": URL_SAFE_NO_PAD.encode(issuer.sign_message(&bytes).to_bytes()),
+            "pubkey_b64": URL_SAFE_NO_PAD.encode(issuer.verifying_key().to_bytes()),
+            // leyline-sign-helper's /sign response as it comes, with its
+            // own kid; the emitted keyid is still the canonical kid.
+            "kid": "helper-kid"
+        })
+    };
+    let payload = author_json("evidence", &evidence);
+    evidence["signature"] = sign(&payload["payload_b64"]);
+    let signed = author_json("evidence", &evidence);
+    let envelope = signed["envelope"].as_str().unwrap().as_bytes();
+    assert_eq!(envelope, evidence_envelope(&issuer, &original_spec));
+
+    let digest = signed["evidence"]["digest"]["value"].as_str().unwrap();
+    let mut unsigned = grant_json(&grant_bytes(
+        &original_spec,
+        &format!("blake3-256:{digest}"),
+        None,
+    ));
+    unsigned["issuerEvidence"] = signed["evidence"].clone();
+    let mut grant = json!({"grant": unsigned});
+    let payload = author_json("grant", &grant);
+    grant["signature"] = sign(&payload["payload_b64"]);
+    let signed_grant = author_json("grant", &grant);
+    assert_eq!(
+        signed_grant["grant"],
+        grant_json(&grant_bytes(
+            &original_spec,
+            &format!("blake3-256:{digest}"),
+            Some(&issuer)
+        ))
+    );
+    grant["grant"]["replayKey"] = json!("changed-after-signing");
+    assert!(!execution_author("grant", &grant).status.success());
+
+    let host = Host::new();
+    let evidence_store = host.path("evidence");
+    CasEvidenceStore::open(&evidence_store)
+        .unwrap()
+        .insert(envelope)
+        .unwrap();
+    let trust_key = host.trust_key("issuer.key", &issuer);
+    let daemon = host.daemon(&[
+        "--trust-key".as_ref(),
+        trust_key.as_os_str(),
+        "--evidence-store".as_ref(),
+        evidence_store.as_os_str(),
+    ]);
+    let reply = call(
+        &daemon.sock,
+        json!({
+            "op": "llo_execution_start", "spec": prepared["spec"], "grant": signed_grant["grant"]
+        }),
+    );
+    assert!(
+        reply["error"].as_str().unwrap().contains("trusted catalog"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn the_catalog_command_admits_a_served_workspace_only_for_a_serving_daemon() {
+    let catalog = json!({"entries": [{
+        "artifactDigest": format!("blake3-256:{}", "a".repeat(64)),
+        "mediaType": "application/vnd.leyline.agent.v1",
+        "rootfs": {"algorithm": "blake3-256", "value": "b".repeat(64)},
+        "executable": "bin/agent",
+        "workspaceInputs": [{"name": "repo", "served": true}],
+    }]});
+    let refused = execution_author("catalog", &json!({"catalog": catalog}));
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("source-backed workspace provider"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let admitted = author_json(
+        "catalog",
+        &json!({"catalog": catalog, "servesWorkspace": true}),
+    );
+    assert_eq!(admitted, catalog);
+}
+
+/// A key capnp_json would skip is refused before anything is signed, so the
+/// signed bytes are the bytes the caller wrote (bead ley-line-open-7c72ef).
+#[test]
+fn execution_author_refuses_keys_the_wire_would_drop() {
+    let spec = spec_json(&spec_bytes());
+    let stderr = |output: std::process::Output| {
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let spec_input =
+        |spec: &Value| json!({"spec": spec, "grantId": GRANT_ID, "replayKey": REPLAY_KEY});
+
+    let mut retired = spec.clone();
+    retired["requestedLimits"] = json!({"memoryBytes": 1024});
+    let error = stderr(execution_author("spec", &spec_input(&retired)));
+    assert!(
+        error.contains("spec.requestedLimits.memoryBytes"),
+        "{error}"
+    );
+    assert!(error.contains("memory.limit"), "{error}");
+
+    let mut misspelled = spec.clone();
+    misspelled["workspaceInputz"] = json!([]);
+    let error = stderr(execution_author("spec", &spec_input(&misspelled)));
+    assert!(
+        error.contains("spec.workspaceInputz is not an execution/v1 field"),
+        "{error}"
+    );
+
+    let digest = format!("blake3-256:{}", "c".repeat(64));
+    let unsigned = grant_json(&grant_bytes(&spec_bytes(), &digest, None));
+    let mut retired = unsigned.clone();
+    retired["limits"] = json!({"cpuMillis": 5});
+    let error = stderr(execution_author("grant", &json!({"grant": retired})));
+    assert!(error.contains("grant.limits.cpuMillis"), "{error}");
+
+    let mut misspelled = unsigned.clone();
+    misspelled["expiresAtt"] = json!("0");
+    let error = stderr(execution_author("grant", &json!({"grant": misspelled})));
+    assert!(
+        error.contains("grant.expiresAtt is not an execution/v1 field"),
+        "{error}"
+    );
+
+    let prepared = author_json("grant", &json!({"grant": unsigned}));
+    assert_eq!(prepared["grant"], unsigned, "the grant the payload covers");
+    assert!(prepared["payload_b64"].is_string());
+}

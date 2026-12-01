@@ -98,10 +98,20 @@ def _run_injection_file(filename: str, suite_name: str) -> None:
         )
         fn = injection.STRATEGY_DISPATCH[v["strategy"]]
         kwargs = dict(ins.get("strategy_params", {}))
+        refusal = v.get("expected_refusal")
         try:
             out = fn(req, ins["credential"], ins["upstream_base"], **kwargs)
+        except ValueError as e:
+            if refusal is not None and refusal in str(e):
+                REPORT.passed(label)
+            else:
+                REPORT.failed(label, f"injection raised: {e}")
+            continue
         except Exception as e:  # noqa: BLE001
             REPORT.failed(label, f"injection raised: {type(e).__name__}: {e}")
+            continue
+        if refusal is not None:
+            REPORT.failed(label, f"injection succeeded; expected refusal {refusal!r}")
             continue
         exp = v["expected_upstream_request"]
         if out.method != exp["method"]:
@@ -137,6 +147,10 @@ def run_injection_collision() -> None:
     _run_injection_file("injection-collision.json", "injection-collision")
 
 
+def run_body_field_numbers() -> None:
+    _run_injection_file("body-field-numbers.json", "body-field-numbers")
+
+
 # ── 2. proxy envelope canonical bytes ───────────────────────────────────
 
 
@@ -146,13 +160,17 @@ def run_proxy_envelope_canonical() -> None:
     for v in data["vectors"]:
         label = v["name"]
         ins = v["inputs"]
-        canonical = envelope.canonical_request_bytes(
-            ins["method"],
-            ins["url"],
-            ins["ts_ms"],
-            ins["nonce_b64url_no_pad"],
-            ins["body"],
-        )
+        try:
+            canonical = envelope.canonical_request_bytes(
+                ins["method"],
+                ins["url"],
+                ins["ts_ms"],
+                ins["nonce_b64url_no_pad"],
+                ins["body"],
+            )
+        except ValueError as refused:
+            REPORT.failed(label, str(refused))
+            continue
         if canonical.hex() != v["expected_canonical_bytes_hex"]:
             REPORT.failed(
                 label,
@@ -268,10 +286,14 @@ def run_adversarial_tamper_canonical() -> None:
         label = v["name"]
         ins = v["inputs"]
         if v["kind"] == "envelope":
-            actual = envelope.canonical_request_sha256_hex(
-                ins["method"], ins["url"], ins["ts_ms"],
-                ins["nonce_b64url_no_pad"], ins["body"],
-            )
+            try:
+                actual = envelope.canonical_request_sha256_hex(
+                    ins["method"], ins["url"], ins["ts_ms"],
+                    ins["nonce_b64url_no_pad"], ins["body"],
+                )
+            except ValueError as refused:
+                REPORT.failed(label, str(refused))
+                continue
         elif v["kind"] == "receipt":
             actual = receipt.receipt_digest_hex(receipt.ReceiptFields(**ins["receipt_fields"]))
         else:
@@ -335,9 +357,14 @@ def run_error_responses() -> None:
     import hashlib
     REPORT.start("error-responses")
     data = _load("error-responses.json")
+    shape_r = '{"error":"unauthorized","reason":"credential not available or caller not authorized"}'
+    statuses = {"lease_invalid": 401, "allowed_subs_mismatch": 404, "service_undeclared": 404}
     for v in data["vectors"]:
         label = v["name"]
         body = v["expected_body"]
+        if body != shape_r or v["expected_status"] != statuses[v["inputs"]["scenario"]]:
+            REPORT.failed(label, "fixture disagrees with the specified Shape R body or status")
+            continue
         sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
         if sha != v["expected_body_sha256_hex"]:
             REPORT.failed(
@@ -414,6 +441,7 @@ def main() -> None:
     try:
         run_injection_fixtures()
         run_injection_collision()
+        run_body_field_numbers()
         run_proxy_envelope_canonical()
         run_receipt_commitment()
         run_path_parsing()

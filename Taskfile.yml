@@ -568,6 +568,12 @@ tasks:
     cmds:
       - go test -count=1 ./...
 
+  schema:zod:typecheck:
+    desc: Type-check schema-bridge's zod output (validators and interfaces) under tsc --strict against pinned zod 4 and TypeScript (d7d914)
+    cmds:
+      - (cd rs && cargo build --quiet -p leyline-schema-bridge --bin capnpc-schema-bridge-zod)
+      - tools/zod_typecheck.sh rs/target/debug/capnpc-schema-bridge-zod
+
   schema:execution-asset-consumer-test:
     desc: Compile the execution/v1 schema release assets standalone to zod RunSpec/RunGrant/RunReceipt (6d811a)
     cmds:
@@ -1941,6 +1947,7 @@ tasks:
       - task: schema:go:regen-check
       - task: schema:go:test
       - task: schema:execution-asset-consumer-test
+      - task: schema:zod:typecheck
       - task: schema:mcp-protocol-pin-test
       - task: release:version-check
       - task: release:crates:fixture-test

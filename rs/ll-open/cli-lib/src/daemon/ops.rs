@@ -580,7 +580,7 @@ fn snapshot_living_db(ctx: &DaemonContext) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Control ops (don't need the living db)
+// Control ops
 // ---------------------------------------------------------------------------
 
 /// `status`'s `source_root`: the `--source` directory with its symlinks
@@ -597,6 +597,18 @@ fn status_source_root(dir: &Path) -> String {
 
 fn op_status(ctx: &DaemonContext) -> Result<String> {
     let ctrl = Controller::open_or_create(&ctx.ctrl_path).context("open controller")?;
+    let derived_from = ctx
+        .with_read(|conn| {
+            if leyline_schema::table_exists(conn, "_meta")? {
+                crate::store_root::DerivedFrom::read(conn)
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap_or_else(|error| {
+            log::warn!("status could not read the live store address: {error:#}");
+            None
+        });
     let state = ctx.state.read();
 
     // Collect per-pass status into a Vec the typed-list builder can
@@ -616,6 +628,9 @@ fn op_status(ctx: &DaemonContext) -> Result<String> {
         builder.init_root();
     root.set_ok(true);
     root.set_phase(state.phase.as_str());
+    if let Some(stamp) = derived_from {
+        root.set_store_root(stamp.store_root.to_string());
+    }
     set_root_fields!(root, &current_root);
     root.set_arena_path(ctrl.arena_path());
     root.set_arena_size(ctrl.arena_size());
@@ -4244,6 +4259,8 @@ mod tests {
             .unwrap()
             .expect("a parse stamps derived_from");
         assert_eq!(r["store_root"], stamped.store_root.to_string());
+        let status = call(&ctx, serde_json::json!({"op": "status"}));
+        assert_eq!(status["store_root"], r["store_root"]);
         // ADR-0047 M1: the retired `tree_root` is never sent.
         assert!(
             r.get("tree_root").is_none() && r.get("retired_tree_root").is_none(),
@@ -6002,6 +6019,26 @@ mod tests {
         let status = call(&ctx, json!({"op": "status"}));
         assert_eq!(status["root_published"], true, "{status}");
         assert_eq!(status["current_root"], hex::encode(published), "{status}");
+    }
+
+    /// `store_root` is absent whenever the live store's address cannot be
+    /// read, not only before the first stamp: an unparseable stamp leaves
+    /// `status` answering without it rather than failing (bead
+    /// ley-line-open-d13576). The share still refuses a grant at open time.
+    #[tokio::test]
+    async fn status_omits_store_root_when_the_stamp_is_unreadable() {
+        let (_dir, ctx) = setup();
+        ctx.with_write(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT)",
+            )?;
+            leyline_ts::schema::set_meta(conn, crate::store_root::DERIVED_FROM_KEY, "not a stamp")?;
+            Ok(())
+        })
+        .unwrap();
+        let status = call(&ctx, json!({"op": "status"}));
+        assert_eq!(status["ok"], true, "{status}");
+        assert!(status.get("store_root").is_none(), "{status}");
     }
 
     #[test]

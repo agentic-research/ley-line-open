@@ -18,7 +18,7 @@ tasks:
 
   # Same `--ignored` reasoning as sign:wasm:verify — see that task.
   wasm:verify:
-    desc: Parse WASM_ARTIFACT's export section and assert the exact exported surface
+    desc: Verify the exact Wasm exports and run the CAS vectors from JavaScript
     dir: '{{.TASKFILE_DIR}}/../..'
     vars:
       WASM_ARTIFACT: '{{.WASM_ARTIFACT | default (printf "%s/../../target/wasm32-unknown-unknown/release/leyline_cas_ffi.wasm" .TASKFILE_DIR)}}'
@@ -26,3 +26,4 @@ tasks:
       LEYLINE_WASM_ARTIFACT: '{{.WASM_ARTIFACT}}'
     cmds:
       - cargo test -p leyline-cas-ffi --test wasm_export_surface -- --ignored
+      - node ll-open/cas-ffi/tests/wasm_vectors.mjs "{{.WASM_ARTIFACT}}"

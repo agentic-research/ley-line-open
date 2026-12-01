@@ -45,7 +45,7 @@ pub fn worker_binary() -> PathBuf {
         .expect("target directory")
         .join("leyline-krun-worker");
     assert!(
-        path.is_file(),
+        std::env::var_os("LEYLINE_KRUN_WORKER").is_some() || path.is_file(),
         "{} is missing: build it with `cargo build -p leyline-krun-worker`, \
          or set LEYLINE_KRUN_WORKER",
         path.display()
@@ -244,25 +244,23 @@ impl Host {
         digest
     }
 
-    /// The tree root the daemon holds for the checkout, as a grant names it.
-    /// Starts and stops a daemon with an empty catalog; `probe` is any file
-    /// the checkout holds.
-    pub fn graph_root(&self, probe: &str) -> String {
-        fs::write(self.path("catalog.json"), r#"{"entries":[]}"#).expect("catalog");
-        let daemon = self.daemon("seed");
-        let (_, store_root) = read_source(&daemon.sock, probe).expect("the probe file is stored");
+    /// Read the running daemon's store address in the form a grant names it.
+    pub fn graph_root(&self, daemon: &Daemon) -> String {
+        let status = call(&daemon.sock, json!({"op": "status"}));
+        let store_root = status["store_root"]
+            .as_str()
+            .expect("daemon status has store_root");
         format!("blake3-256:{store_root}")
     }
 
-    /// Write the catalog entry naming the agent binary inside `rootfs`, as
-    /// the run's executable over workspace `repo` at `graph_root`.
-    pub fn write_catalog(&self, rootfs: &str, agent_digest: &str, graph_root: &str) {
+    /// Write the catalog entry admitting the run over this daemon's workspace.
+    pub fn write_catalog(&self, rootfs: &str, agent_digest: &str) {
         let catalog = json!({"entries": [{
             "artifactDigest": format!("blake3-256:{agent_digest}"),
             "mediaType": MEDIA_TYPE,
             "rootfs": {"algorithm": "blake3-256", "value": rootfs},
             "executable": "bin/agent",
-            "workspaceInputs": [{"name": "repo", "graphRoot": graph_root}],
+            "workspaceInputs": [{"name": "repo", "served": true}],
         }]});
         fs::write(self.path("catalog.json"), catalog.to_string()).expect("catalog");
     }

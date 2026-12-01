@@ -1,0 +1,9 @@
+{
+  "name": "leyline-zod-typecheck",
+  "private": true,
+  "description": "Type-checks schema-bridge's zod output under tsc --strict against the zod major consumers pin (bead ley-line-open-d7d914). Installed into a temp dir by tools/zod_typecheck.sh; never into the tree.",
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "zod": "4.4.3"
+  }
+}

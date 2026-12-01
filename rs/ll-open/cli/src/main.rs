@@ -4,6 +4,8 @@
 //! `leyline_cli_lib::Commands`. The `Daemon` variant is defined here so
 //! ley-line (private) can define its own extended Daemon without conflict.
 
+mod execution_author;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,6 +67,10 @@ fn host_mount() -> Option<leyline_cli_lib::cmd_daemon::HostMountRef> {
 enum Cmd {
     #[command(flatten)]
     Shared(leyline_cli_lib::Commands),
+
+    /// Prepare execution/v1 artifacts for an external signer using JSON on stdin.
+    #[command(subcommand)]
+    ExecutionAuthor(execution_author::Action),
 
     /// Run the first-party native-nono execution daemon over the control UDS.
     /// All runtime resources are explicit; this command never invokes
@@ -519,6 +525,7 @@ async fn main() -> Result<()> {
             }
             r
         }
+        Cmd::ExecutionAuthor(action) => execution_author::run(action),
         Cmd::ExecutionDaemon {
             arena,
             control,
@@ -580,10 +587,14 @@ async fn main() -> Result<()> {
             let cas_root = storage.cas_root();
             let catalog_bytes = std::fs::read(&catalog)
                 .with_context(|| format!("read execution catalog {}", catalog.display()))?;
-            let resolver = Arc::new(
+            let resolver = if source.is_some()
+                && matches!(backend_kind, ExecutionBackendKind::MicroVm)
+            {
+                leyline_runtime::CatalogResolver::from_json_with_served_workspace(&catalog_bytes)
+            } else {
                 leyline_runtime::CatalogResolver::from_json(&catalog_bytes)
-                    .context("parse execution catalog")?,
-            );
+            };
+            let resolver = Arc::new(resolver.context("parse execution catalog")?);
             let mache_dir = dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".mache");

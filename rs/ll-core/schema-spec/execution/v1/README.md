@@ -34,6 +34,48 @@ operator provisions its directory under the daemon's
 one VM at a time, on every run that is granted it. State that lives outside
 the VM, behind a declared connection (ADR-0046), needs no grant of its own.
 
+## Authoring execution artifacts from another language
+
+Each `leyline execution-author <command>` invocation reads one JSON
+object on stdin and writes one JSON result on stdout. A caller can use
+the output `spec` and `grant` directly in an `llo_execution_start` request.
+
+1. `spec` takes `{spec, grantId, replayKey}`. It returns `spec`,
+   `runSpecDigest`, and `runId`.
+2. `evidence` takes `{runId, roles, predicateType, predicate}`. Roles
+   are `issuerEvidence`, `workloadIdentityEvidence`, and
+   `actorProvenanceEvidence`. It returns `payload_b64`, the
+   base64url-encoded DSSE signing bytes. Send this value as
+   `payload_b64` to the signing helper and request the public key.
+   Pass the same input to `evidence` with
+   `signature: {signature_b64, pubkey_b64}`. The command verifies the
+   signature and returns the exact `envelope` string to store in CAS
+   and the `evidence` reference to use in the grant.
+3. `grant` takes `{grant}` with the spec digest and evidence
+   references filled in by the issuer. It returns `payload_b64`
+   for the signing helper. Pass the same input with
+   `signature: {signature_b64, pubkey_b64}` to verify and attach the
+   signature and get the final `grant` object.
+4. `catalog` takes `{catalog, servesWorkspace?}` and returns a
+   validated catalog document for the daemon's `--catalog` file.
+
+The issuer decides what to grant and which evidence predicates to sign.
+The daemon still validates signed grants and evidence with its configured
+trust keys before resolving any run.
+
+## Issuing runs for a source-backed daemon
+
+A microVM execution daemon with `--source` can load a trusted catalog with
+`{"name":"repo","served":true}` in an artifact's `workspaceInputs`. This
+admits the named workspace served by that daemon. Once the daemon reports
+`ready`, its base `status` response carries the live store's directory
+Merkle address in `store_root`. The separate `current_root` field names
+the last published SQLite arena snapshot. Prefix the `store_root` address with `blake3-256:`
+for the RunSpec and signed RunGrant workspace `graphRoot`. The share
+provider verifies the grant against the store at open time. Catalogs
+can also specify `graphRoot` directly to pin the artifact to a particular
+store version.
+
 ## Workspace graph root
 
 A `WorkspaceGrant.graphRoot` served by an LLO store is

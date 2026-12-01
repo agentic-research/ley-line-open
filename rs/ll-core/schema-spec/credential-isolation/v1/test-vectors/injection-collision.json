@@ -14,7 +14,10 @@
           "method": "POST",
           "upstream_path": "v1/chat/completions",
           "query": "",
-          "headers": {"Content-Type": "application/json", "Authorization": "Bearer skill-supplied-WRONG-token"},
+          "headers": {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer skill-supplied-WRONG-token"
+          },
           "body": "{}"
         }
       },
@@ -35,7 +38,9 @@
       "inputs": {
         "credential": "vault-FAKE-secret",
         "upstream_base": "https://x",
-        "strategy_params": {"param_name": "key"},
+        "strategy_params": {
+          "param_name": "key"
+        },
         "skill_request": {
           "method": "GET",
           "upstream_path": "v1/foo",
@@ -53,25 +58,60 @@
     },
     {
       "name": "body_overwrite_at_json_path",
-      "description": "Skill JSON body already contains the credential field. The bodyField strategy OVERWRITES — same rationale as the header case. The output is re-serialized canonically (sort_keys=True, separators=(',', ':')), so the field order is alphabetical regardless of input order.",
+      "description": "Skill JSON body already contains the credential field. The bodyField strategy OVERWRITES — same rationale as the header case. The output is re-serialized per wire/injection-strategies.md § bodyField, so keys are sorted by UTF-16 code unit regardless of input order.",
       "strategy": "bodyField",
       "inputs": {
         "credential": "real-vault-FAKE",
         "upstream_base": "https://x",
-        "strategy_params": {"json_path": "client_secret"},
+        "strategy_params": {
+          "json_path": "client_secret"
+        },
         "skill_request": {
           "method": "POST",
           "upstream_path": "token",
           "query": "",
-          "headers": {"Content-Type": "application/json"},
+          "headers": {
+            "Content-Type": "application/json"
+          },
           "body": "{\"client_secret\":\"skill-supplied-WRONG\",\"grant_type\":\"client_credentials\"}"
         }
       },
       "expected_upstream_request": {
         "method": "POST",
         "url": "https://x/token",
-        "headers": {"Content-Type": "application/json"},
+        "headers": {
+          "Content-Type": "application/json"
+        },
         "body": "{\"client_secret\":\"real-vault-FAKE\",\"grant_type\":\"client_credentials\"}"
+      }
+    },
+    {
+      "name": "body_sorts_utf16_keys_and_preserves_utf8_values",
+      "description": "Object keys are sorted by UTF-16 code units. Output strings use raw UTF-8.",
+      "strategy": "bodyField",
+      "inputs": {
+        "credential": "real-vault-FAKE",
+        "upstream_base": "https://x",
+        "strategy_params": {
+          "json_path": "client_secret"
+        },
+        "skill_request": {
+          "method": "POST",
+          "upstream_path": "token",
+          "query": "",
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body": "{\"\":\"café\",\"𐀀\":\"雪\",\"client_secret\":\"old\"}"
+        }
+      },
+      "expected_upstream_request": {
+        "method": "POST",
+        "url": "https://x/token",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"client_secret\":\"real-vault-FAKE\",\"𐀀\":\"雪\",\"\":\"café\"}"
       }
     }
   ]

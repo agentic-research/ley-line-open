@@ -13,11 +13,12 @@ made falsifiable.
 | File | Covers | Cases |
 |---|---|---|
 | [`injection-fixtures.json`](injection-fixtures.json) | All 5 injection strategies (`authorizationBearer`, `authorizationBasic`, `headerNamed`, `queryParam`, `bodyField`). Each case fixes (skill request, credential, upstream base, strategy params) and pins the byte-exact upstream request the proxy MUST produce. | 5 |
-| [`injection-collision.json`](injection-collision.json) | Skill-supplied field collides with vault injection. Header/body strategies OVERWRITE; query-param APPENDS. Behavior is intentional and pinned. | 3 |
-| [`proxy-envelope-canonical.json`](proxy-envelope-canonical.json) | The canonical request bytes that go into `Interlace-Sig` (per `wire/proxy-envelope.md` §"Request canonicalization"). URL is the cloister-router path, NOT the upstream URL. | 3 |
+| [`injection-collision.json`](injection-collision.json) | Skill-supplied field collides with vault injection. Header/body strategies OVERWRITE; query-param APPENDS. Behavior is intentional and pinned. | 4 |
+| [`body-field-numbers.json`](body-field-numbers.json) | bodyField number serialization: ECMAScript Number form, and refusal of an integer literal no double carries exactly. | 3 |
+| [`proxy-envelope-canonical.json`](proxy-envelope-canonical.json) | The canonical request bytes that go into `X-Signet-Sig` (per `wire/proxy-envelope.md` §"Request canonicalization"). The URL is the full incoming proxy request URL. | 3 |
 | [`receipt-commitment.json`](receipt-commitment.json) | The canonical bytes that get hashed into a receipt commitment + the sha256 digest. The capability tag `cloister/credential-isolation/v1` is the first field — domain-separation guarantee. | 3 |
 | [`path-parsing.json`](path-parsing.json) | `/vault/proxy/<service>/<path>` parse — accept good shapes, reject bad ones. The 404-vs-400 boundary lives here. | 4 |
-| [`error-responses.json`](error-responses.json) | Constant-time-shape 401 / 403 / 404 body bytes. Per spec, 401 and 404 are byte-equal; 403 has its own (distinct) body. | 3 |
+| [`error-responses.json`](error-responses.json) | Byte-equal Shape R bodies for HTTP 401 and 404. | 3 |
 | [`reserved-response-headers.json`](reserved-response-headers.json) | Two headers the proxy MUST set/overwrite on its OWN response (`Interlace-Receipt`, `Server`); all other upstream headers pass through unchanged. | 2 |
 | [`adversarial-malformed-envelope.json`](adversarial-malformed-envelope.json) | Reject malformed lease envelopes — missing required header, malformed nonce / timestamp / signature. Tests the spec's pre-signature parse path. | 4 |
 | [`adversarial-credential-leak.json`](adversarial-credential-leak.json) | Reject receipt rows that commit to forbidden fields per README §"MUST NOT commit (security-load-bearing)" — credential value, `allowedSubs`, request/response body, query, KEK source. | 5 |

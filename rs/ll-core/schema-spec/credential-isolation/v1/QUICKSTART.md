@@ -95,8 +95,10 @@ holds the credential:
 
 ```sh
 curl -X POST 'http://localhost:8787/vault/proxy/openai/v1/chat/completions' \
-  -H "X-Interlace-Cert: $(cat lease.cert)" \
-  -H "X-Interlace-Sig: $(cat lease.sig)" \
+  -H "Authorization: Signet $(cat lease.cert)" \
+  -H "X-Signet-Sig: $(cat lease.sig)" \
+  -H "X-Signet-Ts: $(cat lease.ts)" \
+  -H "X-Signet-Nonce: $(cat lease.nonce)" \
   -H "Content-Type: application/json" \
   --data '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'
 ```
@@ -134,9 +136,7 @@ by the no-leak Phase 5 tests in `test/routes/vault-proxy.test.ts`).
 
 | Symptom | Likely cause |
 |---|---|
-| `404 {error:"not_found", service:"<svc>"}` | Vault DO has no row for `(subjectFp, service)`. Re-run step 3. |
-| `404 {error:"unauthorized", reason:"..."}` | Service not declared in `vaultProxyServices`. Step 1 missed. |
-| `403` | `peerFp` not in `allowedSubs` glob list. Tighten the credential's allowedSubs OR fix the caller's identity. |
+| `404` with the Shape R body | One of: the service is not declared in `vaultProxyServices` (step 1 missed), the vault has no row for `(subjectFp, service)` (re-run step 3), or the caller is not in `allowedSubs`. The body is byte-equal across all three on purpose; the vault DO's internal `{error:"not_found", service:"<svc>"}` never reaches the caller. |
 | `429` with `retry-after` | Per-(peerFp, service) rate budget exhausted. Tune `rateLimitPerMinute` in the service config. |
 | Route falls back to `InMemoryCredentialStore` | `env.VAULT_STORE` binding missing. Check wrangler.toml + config.capnp. |
 
@@ -164,7 +164,7 @@ shared `env.VAULT_STORE` binding. ADR-0021's per-bundle isolation.
 If you're implementing this capability in a different language /
 substrate:
 
-- Pass the test vectors in `vectors/` (when shipped — see
+- Pass the test vectors in `test-vectors/` (see
   [cloister-954f21](#)) on the same inputs
 - Match the wire envelope shape in `wire/proxy-envelope.md`
 - Match the receipt commitment shape in `wire/receipt-commitment.md`

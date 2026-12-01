@@ -204,7 +204,7 @@ the CAS volume, the microVM worker and mutation testing are documented in
 
 The current release is `v0.32.0`. It publishes platform binaries, the macOS
 microVM worker, FFI staticlibs, and the Apache-2.0 Go schema module at
-`clients/go/leyline-schema/v0.31.0`. See
+`clients/go/leyline-schema/v0.32.0`. See
 [releases/latest](https://github.com/agentic-research/ley-line-open/releases/latest)
 for assets and [GETTING-STARTED.md](GETTING-STARTED.md) for download commands.
 

@@ -84,6 +84,8 @@ const ANN_TRAITS_DOC: u64 = 0xd3b652fd6a4debee;
 const ANN_TRAITS_OPTIONAL: u64 = 0xd3b652fd6a4debef;
 const ANN_TRAITS_DEFAULT: u64 = 0xd3b652fd6a4debf0;
 const ANN_TRAITS_MAP: u64 = 0xd3b652fd6a4debf1;
+const ANN_TRAITS_POSITION: u64 = 0xd3b652fd6a4debf2;
+const ANN_TRAITS_VALUE_NAME: u64 = 0xd3b652fd6a4debf3;
 
 // An annotation id we don't lower → the same loud UnmappedConstruct the
 // old blanket `check_annotations` produced, with the same `kind` string
@@ -110,6 +112,8 @@ struct FieldAnnotations {
     // `$Map` — render this `List(Entry)` field as a string-keyed
     // dictionary rather than an array. See `_traits.capnp`.
     map: bool,
+    cli_position: Option<u16>,
+    cli_value_name: Option<String>,
 }
 
 // Lower the `_traits` annotations on a base data field: `$Doc`,
@@ -123,6 +127,8 @@ fn parse_field_annotations(
         optional: false,
         default: None,
         map: false,
+        cli_position: None,
+        cli_value_name: None,
     };
     for ann in annotations.iter() {
         match ann.get_id() {
@@ -131,6 +137,15 @@ fn parse_field_annotations(
             ANN_TRAITS_OPTIONAL => fa.optional = true,
             ANN_TRAITS_DEFAULT => fa.default = Some(annotation_text(ann, location)?),
             ANN_TRAITS_MAP => fa.map = true,
+            ANN_TRAITS_POSITION => {
+                let schema_capnp::value::Which::Uint16(position) = ann.get_value()?.which()? else {
+                    return Err(SchemaBridgeError::SchemaShape(format!(
+                        "{location}: expected a UInt16 position annotation value"
+                    )));
+                };
+                fa.cli_position = Some(position);
+            }
+            ANN_TRAITS_VALUE_NAME => fa.cli_value_name = Some(annotation_text(ann, location)?),
             other => return Err(unmapped_annotation(other, location)),
         }
     }
@@ -195,7 +210,7 @@ fn check_enumerant_annotations(
 }
 
 // Decode a `$Op(OpInfo)` struct-valued annotation. OpInfo is an
-// all-pointer struct (`input @0`, `output @1`, `errors @2`, `name @3` —
+// all-pointer struct (`input @0`, `output @1`, `errors @2`, `name @3`, `tags @4` —
 // all Text / List(Text)), so pointer-slot index == ordinal. We read the
 // slots directly rather than looking up OpInfo's node: the layout is
 // frozen by `_traits.capnp`'s append-only rule, and the annotation value
@@ -217,6 +232,7 @@ fn decode_op_info(ann: schema_capnp::annotation::Reader<'_>, location: &str) -> 
         output: read_op_text(&sr, 1)?,
         errors: read_op_text_list(&sr, 2)?,
         name: read_op_text(&sr, 3)?,
+        tags: read_op_text_list(&sr, 4)?,
     })
 }
 
@@ -883,9 +899,7 @@ fn parse_struct<'a>(
             schema_capnp::field::Which::Slot(slot) => {
                 let ty = field_type(slot.get_type()?, struct_names, enum_names, &field_location)?;
                 if is_inline_variant {
-                    // Union variants don't carry the field vocabulary
-                    // ($Doc/$Optional/$Default) — reject any annotation.
-                    check_annotations(field.get_annotations()?, &field_location)?;
+                    check_union_variant_annotations(field.get_annotations()?, &field_location)?;
                     inline_variants.push(UnionVariant {
                         name: field_name,
                         ty,
@@ -931,6 +945,8 @@ fn parse_struct<'a>(
                         // emitters). An explicit annotation overrides the
                         // schema; the schema overrides the type.
                         default: fann.default.or(native_default),
+                        cli_position: fann.cli_position,
+                        cli_value_name: fann.cli_value_name,
                     });
                     if fann.map {
                         // Resolved after the walk: the Entry struct this
@@ -976,7 +992,7 @@ fn parse_struct<'a>(
                 if union.is_some() {
                     return Err(SchemaBridgeError::SchemaShape(format!(
                         "struct {name} has more than one union group; \
-                         capnp permits only one union per struct"
+                         schema-bridge supports only one union per struct"
                     )));
                 }
                 union = Some(parse_union(
@@ -993,19 +1009,33 @@ fn parse_struct<'a>(
 
     // Assemble the anonymous-inline union from collected variants, if
     // we saw a discriminant on the parent struct. Mutually exclusive
-    // with the named-group case (capnp permits one union per struct,
-    // and the two shapes set discriminant_count at different levels).
+    // with the named-group case in the current IR. Cap'n Proto sets
+    // discriminant_count at different levels for the two shapes.
     if is_anonymous_inline {
         if union.is_some() {
             return Err(SchemaBridgeError::SchemaShape(format!(
                 "struct {name} has both an anonymous-inline union and a \
-                 named-group union; capnp permits only one"
+                 named-group union; schema-bridge supports only one union per struct"
             )));
         }
         union = Some(Union {
             discriminant_name: None,
             variants: inline_variants,
         });
+    }
+
+    // A positional argument names one slot on the command line; two fields
+    // claiming the same slot leave a consumer no order to parse them in.
+    let mut positions = std::collections::BTreeMap::new();
+    for field in &fields {
+        if let Some(position) = field.cli_position
+            && let Some(earlier) = positions.insert(position, &field.name)
+        {
+            return Err(SchemaBridgeError::SchemaShape(format!(
+                "struct {name}: fields {earlier} and {} both claim $Traits.position({position})",
+                field.name
+            )));
+        }
     }
 
     Ok(Struct {
@@ -1015,6 +1045,18 @@ fn parse_struct<'a>(
         fields,
         union,
     })
+}
+
+fn check_union_variant_annotations(
+    annotations: capnp::struct_list::Reader<'_, schema_capnp::annotation::Owned>,
+    location: &str,
+) -> Result<()> {
+    if annotations.iter().any(|ann| ann.get_id() == ANN_TRAITS_DOC) {
+        return Err(SchemaBridgeError::SchemaShape(format!(
+            "{location}: schema-bridge does not support $Traits.doc on union variants"
+        )));
+    }
+    check_annotations(annotations, location)
 }
 
 fn parse_union<'a>(
@@ -1030,7 +1072,7 @@ fn parse_union<'a>(
         let variant_name = field.get_name()?.to_str()?.to_owned();
         let variant_location = format!("{location}.{variant_name}");
 
-        check_annotations(field.get_annotations()?, &variant_location)?;
+        check_union_variant_annotations(field.get_annotations()?, &variant_location)?;
 
         // Defensive: union variants always carry a discriminant value
         // (and non-variant fields shouldn't appear inside a union

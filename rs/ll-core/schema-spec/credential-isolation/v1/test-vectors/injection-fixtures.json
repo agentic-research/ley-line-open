@@ -83,7 +83,7 @@
     },
     {
       "name": "legacy_google_apikey",
-      "description": "queryParam: legacy Google-API-style ?key=<secret>. The skill's existing query string (address=...) is preserved; the credential param is appended with '&'. Credential is URL-encoded per RFC 3986 — special chars (&, =) MUST be percent-encoded so they don't break parsing.",
+      "description": "queryParam: legacy Google-API-style ?key=<secret>. The skill's existing query string (address=...) is preserved; the credential param is appended with '&'. The parameter name and credential are percent-encoded with the encodeURIComponent character set, so & and = cannot break parsing.",
       "strategy": "queryParam",
       "inputs": {
         "credential": "AIzaFAKE-1234567890&special=chars",
@@ -106,7 +106,7 @@
     },
     {
       "name": "oauth2_client_credentials",
-      "description": "bodyField: OAuth2 client_credentials grant. The proxy parses the JSON body, sets the credential at the named JSONPath ('client_secret'), and re-serializes with sort_keys=True + separators=(',', ':') for byte stability. Existing skill body fields are preserved; the credential field is added (or overwritten if present).",
+      "description": "bodyField: OAuth2 client_credentials grant. The proxy parses the JSON body, sets the credential at the named JSONPath ('client_secret'), and re-serializes compactly with keys sorted by UTF-16 code unit and numbers in ECMAScript Number form (wire/injection-strategies.md § bodyField). Existing skill body fields are preserved; the credential field is added (or overwritten if present).",
       "strategy": "bodyField",
       "inputs": {
         "credential": "client-secret-FAKEDEMO-9999",

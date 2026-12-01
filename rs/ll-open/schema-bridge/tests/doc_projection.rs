@@ -42,6 +42,8 @@ fn documented_schema() -> Schema {
                 doc: Some(FIELD_DOC.to_owned()),
                 optional: false,
                 default: None,
+                cli_position: None,
+                cli_value_name: None,
             }],
             union: None,
         }],

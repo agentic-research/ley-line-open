@@ -9,8 +9,8 @@
         "scenario": "lease_invalid"
       },
       "expected_status": 401,
-      "expected_body": "{\"error\":\"unauthorized\",\"reason\":\"interlace lease verification failed\"}",
-      "expected_body_sha256_hex": "ea0cb215fca9e6532cfc10622c18d850fef582af2e6cdc3f5ee1af07645f55f9"
+      "expected_body": "{\"error\":\"unauthorized\",\"reason\":\"credential not available or caller not authorized\"}",
+      "expected_body_sha256_hex": "b67cad331e11520af1ca7793e7baf28abaf4ff49e35381f2710139ded6e40e53"
     },
     {
       "name": "not_found_404_allowed_subs_collapsed",
@@ -19,8 +19,8 @@
         "scenario": "allowed_subs_mismatch"
       },
       "expected_status": 404,
-      "expected_body": "{\"error\":\"unauthorized\",\"reason\":\"interlace lease verification failed\"}",
-      "expected_body_sha256_hex": "ea0cb215fca9e6532cfc10622c18d850fef582af2e6cdc3f5ee1af07645f55f9"
+      "expected_body": "{\"error\":\"unauthorized\",\"reason\":\"credential not available or caller not authorized\"}",
+      "expected_body_sha256_hex": "b67cad331e11520af1ca7793e7baf28abaf4ff49e35381f2710139ded6e40e53"
     },
     {
       "name": "not_found_404_service_undeclared",
@@ -29,8 +29,8 @@
         "scenario": "service_undeclared"
       },
       "expected_status": 404,
-      "expected_body": "{\"error\":\"unauthorized\",\"reason\":\"interlace lease verification failed\"}",
-      "expected_body_sha256_hex": "ea0cb215fca9e6532cfc10622c18d850fef582af2e6cdc3f5ee1af07645f55f9"
+      "expected_body": "{\"error\":\"unauthorized\",\"reason\":\"credential not available or caller not authorized\"}",
+      "expected_body_sha256_hex": "b67cad331e11520af1ca7793e7baf28abaf4ff49e35381f2710139ded6e40e53"
     }
   ]
 }

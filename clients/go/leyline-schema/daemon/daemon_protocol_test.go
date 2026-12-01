@@ -141,6 +141,7 @@ type statusResponse struct {
 	Error           *string           `json:"error,omitempty"`
 	// Bead ley-line-open-246526: the canonical --source directory.
 	SourceRoot *string `json:"source_root,omitempty"`
+	StoreRoot  *string `json:"store_root,omitempty"`
 	// Bead ley-line-open-80f037: whether a root has been published;
 	// current_root is present exactly when it is true.
 	RootPublished *bool `json:"root_published"`

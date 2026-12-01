@@ -111,6 +111,16 @@ fn render_tool(schema: &Schema, op_struct: &Struct, op: &OpInfo) -> Result<Strin
         escape_json_string(description)
     )
     .expect("write! to String is infallible");
+    if !op.tags.is_empty() {
+        let tags = op
+            .tags
+            .iter()
+            .map(|tag| format!(r#""{}""#, escape_json_string(tag)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out, r#"    "_meta": {{"leyline.dev/cliTags": [{tags}]}},"#)
+            .expect("write! to String is infallible");
+    }
     writeln!(out, r#"    "inputSchema": {{"#).expect("write! to String is infallible");
     writeln!(out, r#"      "type": "object","#).expect("write! to String is infallible");
 
@@ -125,7 +135,7 @@ fn render_tool(schema: &Schema, op_struct: &Struct, op: &OpInfo) -> Result<Strin
                 format!(
                     "        \"{name}\": {prop}",
                     name = escape_json_string(&f.name),
-                    prop = render_property(f)
+                    prop = render_tool_property(f)
                 )
             })
             .collect();
@@ -159,4 +169,23 @@ fn render_tool(schema: &Schema, op_struct: &Struct, op: &OpInfo) -> Result<Strin
     writeln!(out, "    }}").expect("write! to String is infallible");
     write!(out, "  }}").expect("write! to String is infallible");
     Ok(out)
+}
+
+fn render_tool_property(field: &crate::ir::StructField) -> String {
+    let mut property = render_property(field);
+    if let Some(position) = field.cli_position {
+        property.pop();
+        write!(property, r#", "x-leyline-cli-position": {position}}}"#)
+            .expect("write! to String is infallible");
+    }
+    if let Some(value_name) = &field.cli_value_name {
+        property.pop();
+        write!(
+            property,
+            r#", "x-leyline-cli-value-name": "{}"}}"#,
+            escape_json_string(value_name)
+        )
+        .expect("write! to String is infallible");
+    }
+    property
 }

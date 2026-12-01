@@ -859,21 +859,13 @@ impl GuestState {
 
     /// Open and lease `namespace` under the operator's state root.
     ///
-    /// Refused by name, before anything is mounted, when this platform has
-    /// not run the mount live, when the operator configured no state root,
+    /// Refused by name, before anything is mounted, when the operator
+    /// configured no state root,
     /// when the root is not a directory only the daemon user can write (a
     /// directory another user could write is one where they could swap a
     /// namespace for a link to elsewhere), when the namespace was not
     /// provisioned or is a link, and when another VM holds it.
     pub fn open(root: Option<&Path>, namespace: &str) -> Result<Self, ExecutionError> {
-        if !cfg!(target_os = "macos") {
-            return Err(ExecutionError::invalid(format!(
-                "confinement/v1 guestState {namespace:?} is not deliverable on {}: the \
-                 /data mount has run live on macOS/HVF only, and this tier refuses it \
-                 elsewhere (bead ley-line-open-e0e595)",
-                std::env::consts::OS
-            )));
-        }
         let not_provisioned = |detail: String| ExecutionError {
             code: crate::ErrorCode::NotProvisioned,
             retryable: false,
@@ -977,8 +969,24 @@ pub fn admit_guest_state(
     }
     dimensions
         .guest_state
-        .map(|namespace| GuestState::open(state_root, namespace))
+        .map(|namespace| {
+            refuse_guest_state_off(std::env::consts::OS, namespace)?;
+            GuestState::open(state_root, namespace)
+        })
         .transpose()
+}
+
+/// The `/data` mount has run live on macOS/HVF only; elsewhere a
+/// `guestState` grant is refused by name rather than attested unproven.
+fn refuse_guest_state_off(os: &str, namespace: &str) -> Result<(), ExecutionError> {
+    if os == "macos" {
+        return Ok(());
+    }
+    Err(ExecutionError::invalid(format!(
+        "confinement/v1 guestState {namespace:?} is not deliverable on {os}: the /data \
+         mount has run live on macOS/HVF only, and this tier refuses it elsewhere (bead \
+         ley-line-open-e0e595)"
+    )))
 }
 
 /// Apply exactly the committed policy to the current worker process. This is
@@ -2160,7 +2168,6 @@ mod tests {
 
     /// An owner-only state root with the namespace `service`, a link
     /// `linked` to it, and a regular file `file`.
-    #[cfg(target_os = "macos")]
     fn state_root() -> (tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let fixture = tempfile::tempdir().unwrap();
@@ -2177,7 +2184,6 @@ mod tests {
     /// meets while the first is held. Releasing a lease is asserted in
     /// `tests/guest_state_admission.rs`, a binary nothing forks in: here a
     /// sibling test's forked child can hold the descriptor until it execs.
-    #[cfg(target_os = "macos")]
     #[test]
     fn guest_state_open_refuses_by_name_and_admits_one_holder() {
         use std::os::unix::fs::PermissionsExt;
@@ -2211,7 +2217,6 @@ mod tests {
 
     /// The VMM is granted the leased directory only on the microVM tier and
     /// only for the namespace the document names.
-    #[cfg(target_os = "macos")]
     #[test]
     fn guest_state_compiles_with_its_own_lease_and_no_other() {
         let (_fixture, root) = state_root();
@@ -2235,8 +2240,8 @@ mod tests {
 
     /// The state root's rules for one run: a socket beneath it is refused
     /// with or without `guestState`; a run granted a namespace leaves with
-    /// its lease; without a root nothing is checked or leased.
-    #[cfg(target_os = "macos")]
+    /// its lease; without a root nothing is checked or leased. The lease is
+    /// macOS's alone: elsewhere the grant is refused by name.
     #[test]
     fn admission_refuses_sockets_beneath_the_root_and_leases_the_namespace() {
         let (_fixture, root) = state_root();
@@ -2259,12 +2264,28 @@ mod tests {
             let fine = base
                 .with_unix_socket(UnixSocketGrant::connect(elsewhere))
                 .unwrap();
-            let lease = admit_guest_state(&fine, Some(&root)).unwrap();
-            assert_eq!(
-                lease.map(|lease| lease.path().to_path_buf()),
-                guest_state.then(|| root.join("service"))
+            match admit_guest_state(&fine, Some(&root)) {
+                Ok(lease) => {
+                    assert!(cfg!(target_os = "macos") || !guest_state);
+                    assert_eq!(
+                        lease.map(|lease| lease.path().to_path_buf()),
+                        guest_state.then(|| root.join("service"))
+                    );
+                }
+                Err(error) => {
+                    assert!(!cfg!(target_os = "macos") && guest_state, "{error}");
+                    assert!(error.detail.contains(std::env::consts::OS), "{error}");
+                }
+            }
+        }
+        for os in ["linux", "freebsd"] {
+            let error = refuse_guest_state_off(os, "service").unwrap_err();
+            assert!(
+                error.detail.contains(os) && error.detail.contains("service"),
+                "{error}"
             );
         }
+        refuse_guest_state_off("macos", "service").unwrap();
         let unrooted = ConfinementManifest::new()
             .with_unix_socket(UnixSocketGrant::connect(beneath.as_str()))
             .unwrap();

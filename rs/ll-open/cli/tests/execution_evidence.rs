@@ -616,3 +616,204 @@ fn execution_author_refuses_keys_the_wire_would_drop() {
     assert_eq!(prepared["grant"], unsigned, "the grant the payload covers");
     assert!(prepared["payload_b64"].is_string());
 }
+
+/// The `connections-canonical.json` vector as a grant carries it: the
+/// canonical document text and its pinned `connectionsDigest`.
+fn connections_vector() -> (String, String) {
+    let vector =
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../ll-core/schema-spec/connections/v1/test-vectors/connections-canonical.json",
+        ))
+        .expect("the connections/v1 vector ships with the schema");
+    let document = leyline_schema_spec::connections::parse(&vector).expect("a valid vector");
+    // Pinned in connections/v1/CONNECTIONS_DIGESTS.blake3.
+    assert_eq!(
+        document.digest_hex(),
+        "9653bdf60e626486d61f63249853462e77dc74a7600d54848c6053bcd0470996"
+    );
+    (
+        String::from_utf8(document.canonical_bytes()).expect("canonical UTF-8"),
+        document.digest_hex(),
+    )
+}
+
+fn with_connections(grant: &mut Value, document: &str, digest_hex: &str, marker: bool) {
+    grant["connectionsDocument"] = json!(document);
+    grant["connectionsDigest"] = json!({"algorithm": "blake3-256", "value": digest_hex});
+    if marker {
+        grant["credentialBrokerRefs"] = json!(["cloister/connections/v1"]);
+    }
+}
+
+/// A grant carrying a connections/v1 vector document, its pinned digest and
+/// the marker goes through execution-author unchanged, is signed outside the
+/// process, and passes the daemon's grant verification and ADR-0046 S3 check:
+/// the run stops only where the daemon looks for a connection broker, which
+/// this test's daemon does not have (bead ley-line-open-bdb202).
+#[test]
+fn an_issuer_signs_a_grant_with_connections_the_daemon_verifies() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let issuer = leyline_envelope::Ed25519RootSigner::from_seed(&[89; 32]);
+    let sign = |payload: &Value| {
+        let bytes = URL_SAFE_NO_PAD.decode(payload.as_str().unwrap()).unwrap();
+        json!({
+            "signature_b64": URL_SAFE_NO_PAD.encode(issuer.sign_message(&bytes).to_bytes()),
+            "pubkey_b64": URL_SAFE_NO_PAD.encode(issuer.verifying_key().to_bytes()),
+        })
+    };
+    let original_spec = spec_bytes();
+    let prepared = author_json(
+        "spec",
+        &json!({"spec": spec_json(&original_spec), "grantId": GRANT_ID, "replayKey": REPLAY_KEY}),
+    );
+    let mut evidence = json!({
+        "runId": prepared["runId"],
+        "roles": ["issuerEvidence", "workloadIdentityEvidence", "actorProvenanceEvidence"],
+        "predicateType": "https://rosary.dev/Handoff/v1",
+        "predicate": {"dispatchId": "dispatch-connections"}
+    });
+    let payload = author_json("evidence", &evidence);
+    evidence["signature"] = sign(&payload["payload_b64"]);
+    let signed = author_json("evidence", &evidence);
+    let envelope = signed["envelope"].as_str().unwrap().as_bytes().to_vec();
+    let digest = signed["evidence"]["digest"]["value"].as_str().unwrap();
+
+    let (document, connections_digest) = connections_vector();
+    let mut unsigned = grant_json(&grant_bytes(
+        &original_spec,
+        &format!("blake3-256:{digest}"),
+        None,
+    ));
+    unsigned["issuerEvidence"] = signed["evidence"].clone();
+    with_connections(&mut unsigned, &document, &connections_digest, true);
+    let mut grant = json!({"grant": unsigned});
+    let payload = author_json("grant", &grant);
+    // The three fields reach the bytes being signed unchanged.
+    assert_eq!(payload["grant"]["connectionsDocument"], json!(document));
+    assert_eq!(
+        payload["grant"]["connectionsDigest"]["value"],
+        json!(connections_digest)
+    );
+    assert_eq!(
+        payload["grant"]["credentialBrokerRefs"],
+        json!(["cloister/connections/v1"])
+    );
+    grant["signature"] = sign(&payload["payload_b64"]);
+    let signed_grant = author_json("grant", &grant)["grant"].clone();
+    assert_eq!(signed_grant["connectionsDocument"], json!(document));
+
+    let host = Host::new();
+    let evidence_store = host.path("evidence");
+    CasEvidenceStore::open(&evidence_store)
+        .unwrap()
+        .insert(&envelope)
+        .unwrap();
+    let trust_key = host.trust_key("issuer.key", &issuer);
+    let daemon = host.daemon(&[
+        "--trust-key".as_ref(),
+        trust_key.as_os_str(),
+        "--evidence-store".as_ref(),
+        evidence_store.as_os_str(),
+    ]);
+    let start = |grant: &Value| {
+        call(
+            &daemon.sock,
+            json!({"op": "llo_execution_start", "spec": prepared["spec"], "grant": grant}),
+        )
+    };
+    const PAST_AUTHORIZATION: &str = "this daemon has no connection broker";
+    let reply = start(&signed_grant);
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains(PAST_AUTHORIZATION),
+        "{reply}"
+    );
+
+    // The daemon checks what was signed: one changed byte of the document
+    // after signing is refused at the grant signature.
+    let mut tampered = signed_grant.clone();
+    tampered["connectionsDocument"] = json!(document.replace("30080", "30081"));
+    let reply = start(&tampered);
+    let error = reply["error"].as_str().unwrap();
+    assert!(
+        error.contains("RunGrant signature is not by a trusted issuer"),
+        "{reply}"
+    );
+}
+
+/// Each way a grant breaks ADR-0046 S3 is refused by name before
+/// execution-author emits any bytes to sign (bead ley-line-open-bdb202).
+#[test]
+fn execution_author_refuses_a_grant_the_connections_rule_refuses() {
+    let (document, digest) = connections_vector();
+    let base = grant_json(&grant_bytes(
+        &spec_bytes(),
+        &format!("blake3-256:{}", "c".repeat(64)),
+        None,
+    ));
+    let refused = |grant: Value, expected: &str| {
+        let output = execution_author("grant", &json!({"grant": grant}));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{expected}: accepted");
+        assert!(
+            output.stdout.is_empty(),
+            "{expected}: emitted {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    };
+
+    let mut marker_only = base.clone();
+    marker_only["credentialBrokerRefs"] = json!(["cloister/connections/v1"]);
+    refused(
+        marker_only,
+        "RunGrant connections are all-or-nothing: missing connectionsDigest, connectionsDocument",
+    );
+
+    let mut fields_only = base.clone();
+    with_connections(&mut fields_only, &document, &digest, false);
+    refused(
+        fields_only,
+        "missing credentialBrokerRefs entry cloister/connections/v1",
+    );
+
+    let mut mismatch = base.clone();
+    with_connections(&mut mismatch, &document, &"d".repeat(64), true);
+    refused(mismatch, "but connectionsDigest names blake3-256:");
+
+    // The canonical form is two-space indented (connections/v1 README
+    // "Canonical form"); the same document compacted parses but is not it.
+    let compact =
+        serde_json::to_string(&serde_json::from_str::<Value>(&document).unwrap()).unwrap();
+    assert_ne!(compact, document);
+    let mut non_canonical = base.clone();
+    with_connections(&mut non_canonical, &compact, &digest, true);
+    refused(non_canonical, "is not in canonical form");
+
+    // The attach call runs the same check: an S3-invalid grant sent with a
+    // signature is refused by name before any signature is read or attached.
+    let mut marker_only = base.clone();
+    marker_only["credentialBrokerRefs"] = json!(["cloister/connections/v1"]);
+    let output = execution_author(
+        "grant",
+        &json!({"grant": marker_only, "signature": {
+            "signature_b64": "A".repeat(86),
+            "pubkey_b64": "A".repeat(43),
+        }}),
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("RunGrant connections are all-or-nothing"),
+        "{stderr}"
+    );
+
+    // The control: the same grant with all three, well formed, is accepted.
+    let mut whole = base.clone();
+    with_connections(&mut whole, &document, &digest, true);
+    assert!(author_json("grant", &json!({"grant": whole}))["payload_b64"].is_string());
+}

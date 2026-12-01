@@ -787,6 +787,26 @@ pub fn authorize_with_verifier(
 /// so the marker makes the fields a critical extension.
 pub const CONNECTIONS_BROKER_REF: &str = "cloister/connections/v1";
 
+/// Check a grant's connections against ADR-0046 S3 as authorization will:
+/// `connectionsDigest @16`, `connectionsDocument @17` and the
+/// [`CONNECTIONS_BROKER_REF`] marker present together or absent together,
+/// the document a valid `cloister/connections/v1` document byte-equal to its
+/// canonical form, and the digest recomputed from it.
+///
+/// For an issuer, on the unsigned grant: `leyline execution-author grant`
+/// runs it before it emits signing bytes, so an issuer is never handed bytes
+/// to sign for a grant the daemon's S3 check will refuse (bead
+/// ley-line-open-bdb202). It is the same check authorization runs after the
+/// signature. It covers S3 only: expiry, the runSpecDigest binding,
+/// capabilities and evidence are still checked by authorization alone.
+pub fn check_grant_connections(grant_bytes: &[u8]) -> Result<(), ExecutionError> {
+    let message = read_message(grant_bytes, "RunGrant")?;
+    let grant = message
+        .get_root::<execution_capnp::run_grant::Reader<'_>>()
+        .map_err(|error| ExecutionError::invalid(format!("invalid RunGrant root: {error}")))?;
+    read_connections(&grant).map(|_| ())
+}
+
 /// The connections a grant authorizes, verified: `@16`, `@17` and the marker
 /// present together or absent together; the digest recomputed from the
 /// document; the document byte-equal to its canonical form.
@@ -1454,5 +1474,107 @@ fn workspace_operation(operation: execution_capnp::WorkspaceOperation) -> Worksp
         execution_capnp::WorkspaceOperation::Query => WorkspaceOperation::Query,
         execution_capnp::WorkspaceOperation::Mutate => WorkspaceOperation::Mutate,
         execution_capnp::WorkspaceOperation::Commit => WorkspaceOperation::Commit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A RunGrant carrying only what `check_grant_connections` reads: the
+    /// broker refs and, when given, the two connections fields.
+    fn grant(marker: bool, connections: Option<(&str, &str)>) -> Vec<u8> {
+        let mut message = capnp::message::Builder::new_default();
+        let mut root = message.init_root::<execution_capnp::run_grant::Builder<'_>>();
+        if marker {
+            root.reborrow()
+                .init_credential_broker_refs(1)
+                .set(0, CONNECTIONS_BROKER_REF);
+        }
+        if let Some((digest, document)) = connections {
+            let mut digest_ref = root.reborrow().init_connections_digest();
+            digest_ref.set_algorithm("blake3-256");
+            digest_ref.set_value(digest);
+            root.set_connections_document(document);
+        }
+        capnp::serialize::write_message_to_words(&message)
+    }
+
+    fn canonical_document() -> (String, String) {
+        let document = leyline_schema_spec::connections::parse(
+            br#"{"connections":[{"appProtocol":"art.tcp","endpoint":{"unix":"/tmp/a.sock"},"name":"a","target":{"tcp":{"host":"127.0.0.1","port":1}}}],"version":"cloister/connections/v1"}"#,
+        )
+        .expect("a valid connections/v1 document");
+        (
+            String::from_utf8(document.canonical_bytes()).expect("UTF-8"),
+            document.digest_hex(),
+        )
+    }
+
+    fn refusal(bytes: &[u8]) -> String {
+        check_grant_connections(bytes)
+            .expect_err("the grant breaks ADR-0046 S3")
+            .to_string()
+    }
+
+    /// ADR-0046 S3 on unsigned grant bytes, the check `execution-author`
+    /// runs before signing (bead ley-line-open-bdb202).
+    #[test]
+    fn check_grant_connections_applies_the_s3_rule() {
+        check_grant_connections(&grant(false, None)).expect("no connections at all passes");
+        let (document, digest) = canonical_document();
+        check_grant_connections(&grant(true, Some((&digest, &document))))
+            .expect("marker, digest and canonical document pass");
+
+        let error = refusal(&grant(true, None));
+        assert!(
+            error.contains("all-or-nothing: missing connectionsDigest, connectionsDocument"),
+            "{error}"
+        );
+        let error = refusal(&grant(false, Some((&digest, &document))));
+        assert!(
+            error.contains("missing credentialBrokerRefs entry cloister/connections/v1"),
+            "{error}"
+        );
+        let error = refusal(&grant(true, Some((&"d".repeat(64), &document))));
+        assert!(
+            error.contains("but connectionsDigest names blake3-256:"),
+            "{error}"
+        );
+        let error = refusal(&grant(true, Some((&digest.to_uppercase(), &document))));
+        assert!(
+            error.contains("must be a lowercase blake3-256 digest"),
+            "{error}"
+        );
+        let compact = document.split_whitespace().collect::<String>();
+        let error = refusal(&grant(true, Some((&digest, &compact))));
+        assert!(error.contains("is not in canonical form"), "{error}");
+        let error = refusal(&grant(true, Some((&digest, ""))));
+        assert!(
+            error.contains("connectionsDocument is present but empty"),
+            "{error}"
+        );
+        let error = refusal(&grant(true, Some((&digest, "{}"))));
+        assert!(
+            error.contains("is not a valid cloister/connections/v1 document"),
+            "{error}"
+        );
+
+        // Another broker entry beside the marker is one this daemon does not
+        // implement.
+        let mut message = capnp::message::Builder::new_default();
+        let mut root = message.init_root::<execution_capnp::run_grant::Builder<'_>>();
+        let mut refs = root.reborrow().init_credential_broker_refs(2);
+        refs.set(0, CONNECTIONS_BROKER_REF);
+        refs.set(1, "vault/v1");
+        let mut digest_ref = root.reborrow().init_connections_digest();
+        digest_ref.set_algorithm("blake3-256");
+        digest_ref.set_value(&digest);
+        root.set_connections_document(&document);
+        let error = refusal(&capnp::serialize::write_message_to_words(&message));
+        assert!(
+            error.contains("credential broker authority requires a broker integration"),
+            "{error}"
+        );
     }
 }

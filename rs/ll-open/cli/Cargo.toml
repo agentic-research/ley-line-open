@@ -74,6 +74,9 @@ serde_json = { workspace = true }
 base64 = "0.22"
 
 [dev-dependencies]
+# tests/execution_evidence.rs: the canonical cloister/connections/v1
+# document a grant's connectionsDocument carries (bead ley-line-open-bdb202).
+leyline-schema-spec = { path = "../../ll-core/schema-spec" }
 # tests/agent_in_guest.rs: builds the execution/v1 RunSpec and RunGrant a
 # caller sends, and the guest rootfs manifest.
 blake3 = { workspace = true }

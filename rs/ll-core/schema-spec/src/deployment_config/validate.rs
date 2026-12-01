@@ -1004,9 +1004,15 @@ fn execution(tree: &Json, host: &HostFacts) -> R<ExecutionDaemonConfig> {
                 let obj = Obj::new(
                     "backend.microVm",
                     body,
-                    &["devices", "tsiHijackInet", "workspace"],
+                    &[
+                        "devices",
+                        "persistentStateRoot",
+                        "tsiHijackInet",
+                        "workspace",
+                    ],
                 )?;
                 let devices = path_set(&obj, "devices", host, 0)?;
+                let persistent_state_root = path_or_null(&obj, "persistentStateRoot", host)?;
                 let tsi_hijack_inet = bool_or(&obj, "tsiHijackInet", false)?;
                 let ws = obj.section("workspace", &["ttlMs", "changedTtlMs", "changeWindowMs"])?;
                 let workspace = WorkspaceFreshness {
@@ -1016,6 +1022,7 @@ fn execution(tree: &Json, host: &HostFacts) -> R<ExecutionDaemonConfig> {
                 };
                 BackendSettings::MicroVm {
                     devices,
+                    persistent_state_root,
                     tsi_hijack_inet,
                     workspace,
                 }

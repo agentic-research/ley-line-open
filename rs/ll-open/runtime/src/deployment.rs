@@ -119,6 +119,11 @@ pub enum BackendDeployment {
         config: KrunWorkerConfig,
         /// ADR-0044 read freshness of a workspace share.
         workspace: WorkspaceFreshness,
+        /// The directory of provisioned guestState namespaces, given to
+        /// `KrunWorkerBackend::with_persistent_state_root` and to the
+        /// connection broker's config, as `--persistent-state-root` is.
+        /// `None` grants no persistent state.
+        persistent_state_root: Option<PathBuf>,
     },
 }
 
@@ -219,6 +224,7 @@ fn deployment(
         },
         BackendSettings::MicroVm {
             devices,
+            persistent_state_root,
             tsi_hijack_inet,
             workspace,
         } => BackendDeployment::MicroVm {
@@ -236,6 +242,7 @@ fn deployment(
                 changed: Duration::from_millis(workspace.changed_ttl_ms),
                 window: Duration::from_millis(workspace.change_window_ms),
             },
+            persistent_state_root: persistent_state_root.as_ref().map(PathBuf::from),
         },
     };
     let cas = match &doc.cas {
@@ -346,7 +353,22 @@ pub fn check_execution_host(deployment: &ExecutionDeployment) -> HostCheck {
             }
         }
         BackendDeployment::Native { .. } => {}
-        BackendDeployment::MicroVm { config, .. } => {
+        BackendDeployment::MicroVm {
+            config,
+            persistent_state_root,
+            ..
+        } => {
+            // The rule every run's guestState admission applies to the
+            // root, checked here once so a bad root fails the deployment
+            // rather than each run (bead ley-line-open-94af9f).
+            if let Some(root) = persistent_state_root
+                && let Err(refusal) = crate::backends::libkrun::confinement::check_state_root(root)
+            {
+                refuse(host_refusal(
+                    "backend.microVm.persistentStateRoot",
+                    format!("{}: {refusal}", root.display()),
+                ));
+            }
             for device in &config.devices {
                 if !device.exists() {
                     refuse(host_refusal(
@@ -760,6 +782,68 @@ mod tests {
                 check.refusals
             );
         }
+    }
+
+    /// `backend.microVm.persistentStateRoot` meets the rule a run's
+    /// guestState admission applies (`check_state_root`), checked once at
+    /// the host check: a missing root and one another user could write are
+    /// refused by field; a private directory passes (bead
+    /// ley-line-open-94af9f).
+    #[test]
+    fn the_persistent_state_root_meets_the_admission_rule() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let check_with = |root: &Path| {
+            let doc = format!(
+                r#"{{"apiVersion": "config.leyline/v1", "kind": "ExecutionDaemonConfig",
+                "cas": {{"directory": {{"root": "/cas", "runRoot": "/runs"}}}},
+                "worker": {{"path": "/worker"}}, "catalog": "/catalog.json",
+                "evidence": {{"unverified": {{}}}},
+                "backend": {{"microVm": {{"persistentStateRoot": "{}"}}}}}}"#,
+                root.display()
+            );
+            let d = resolve_execution_deployment(doc.as_bytes(), Syntax::Json, &host(Os::MacOs))
+                .unwrap();
+            let BackendDeployment::MicroVm {
+                persistent_state_root,
+                ..
+            } = &d.backend
+            else {
+                panic!("a microVm document resolves to the microVm backend");
+            };
+            assert_eq!(persistent_state_root.as_deref(), Some(root));
+            check_execution_host(&d)
+                .refusals
+                .into_iter()
+                .filter(|r| r.field == "backend.microVm.persistentStateRoot")
+                .map(|r| r.message)
+                .collect::<Vec<_>>()
+        };
+
+        let missing = check_with(&state);
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(
+            missing[0].contains("cannot resolve the state root"),
+            "{missing:?}"
+        );
+
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let shared = check_with(&state);
+        assert_eq!(shared.len(), 1, "{shared:?}");
+        assert!(shared[0].contains("writable by no one else"), "{shared:?}");
+
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(check_with(&state), Vec::<String>::new());
+
+        // A file is not a root.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let not_dir = check_with(&file);
+        assert!(not_dir[0].contains("must be a directory"), "{not_dir:?}");
     }
 
     #[test]

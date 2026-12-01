@@ -118,7 +118,13 @@ Field rules:
   (`run-root-overlaps-cas-root`; under `cas.volume` the CAS root is
   `<stateDir>/cas-volume/mnt/cas` on macOS, `<stateDir>/cas` on Linux). Then
   `backend.native.cgroupRoot` on a host that is not Linux is
-  `cgroup-root-linux-only`.
+  `cgroup-root-linux-only`. `backend.microVm.persistentStateRoot` is a path
+  like any other; the host check (`--check-config`, and start) refuses it
+  with `host-check-failed` unless it resolves to an existing directory owned
+  by the daemon user and writable by no one else, which is the rule every
+  run's guestState admission applies to `--persistent-state-root`. Like
+  every configuration flag, `--persistent-state-root` and `--config` are
+  never combined (ADR-0049 D3).
 - `SignHelperConfig`: `auth.required` with no `auth.callerTokens` is
   `caller-tokens-required` (a named file that holds no caller is refused the
   same way when it is read); `signAllow.required` with no caller holding a

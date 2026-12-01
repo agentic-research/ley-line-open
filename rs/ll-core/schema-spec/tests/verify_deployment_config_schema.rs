@@ -468,8 +468,9 @@ fn fail_closed_defaults_never_loosen_within_v1() {
         );
     }
     assert_eq!(
-        total, 5,
-        "mcp.noAuth, mcp.http.allowPublic, backend.microVm.tsiHijackInet, auth.required, signAllow.required"
+        total, 6,
+        "mcp.noAuth, mcp.http.allowPublic, backend.microVm.persistentStateRoot, \
+         backend.microVm.tsiHijackInet, auth.required, signAllow.required"
     );
 
     // A fixture whose fail-closed default loosened fails the gate.

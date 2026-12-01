@@ -576,6 +576,10 @@ pub enum BackendSettings {
     MicroVm {
         /// `backend.microVm.devices`, sorted and distinct.
         devices: Vec<String>,
+        /// `backend.microVm.persistentStateRoot`: the directory of
+        /// provisioned confinement/v1 guestState namespaces, or `None`,
+        /// which grants no persistent state (bead ley-line-open-94af9f).
+        persistent_state_root: Option<String>,
         /// `backend.microVm.tsiHijackInet`.
         tsi_hijack_inet: bool,
         /// `backend.microVm.workspace`.
@@ -592,12 +596,17 @@ impl BackendSettings {
             )]),
             BackendSettings::MicroVm {
                 devices,
+                persistent_state_root,
                 tsi_hijack_inet,
                 workspace,
             } => Value::object([(
                 "microVm",
                 Value::object([
                     ("devices", Value::strs(devices.iter().cloned())),
+                    (
+                        "persistentStateRoot",
+                        Value::opt(persistent_state_root.as_ref(), Value::str),
+                    ),
                     ("tsiHijackInet", Value::Bool(*tsi_hijack_inet)),
                     (
                         "workspace",

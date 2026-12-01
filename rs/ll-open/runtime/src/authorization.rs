@@ -787,6 +787,24 @@ pub fn authorize_with_verifier(
 /// so the marker makes the fields a critical extension.
 pub const CONNECTIONS_BROKER_REF: &str = "cloister/connections/v1";
 
+/// Check a grant's connections against ADR-0046 S3 as authorization will:
+/// `connectionsDigest @16`, `connectionsDocument @17` and the
+/// [`CONNECTIONS_BROKER_REF`] marker present together or absent together,
+/// the document a valid `cloister/connections/v1` document byte-equal to its
+/// canonical form, and the digest recomputed from it.
+///
+/// For an issuer, on the unsigned grant: `leyline execution-author grant`
+/// runs it before it emits signing bytes, so an issuer is never handed bytes
+/// to sign for a grant the daemon will refuse (bead ley-line-open-bdb202).
+/// It is the same check authorization runs after the signature.
+pub fn check_grant_connections(grant_bytes: &[u8]) -> Result<(), ExecutionError> {
+    let message = read_message(grant_bytes, "RunGrant")?;
+    let grant = message
+        .get_root::<execution_capnp::run_grant::Reader<'_>>()
+        .map_err(|error| ExecutionError::invalid(format!("invalid RunGrant root: {error}")))?;
+    read_connections(&grant).map(|_| ())
+}
+
 /// The connections a grant authorizes, verified: `@16`, `@17` and the marker
 /// present together or absent together; the digest recomputed from the
 /// document; the document byte-equal to its canonical form.

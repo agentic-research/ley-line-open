@@ -43,6 +43,15 @@ the output `spec` and `grant` directly in an `llo_execution_start` request.
    for the signing helper. Pass the same input with
    `signature: {signature_b64, pubkey_b64}` to verify and attach the
    signature and get the final `grant` object.
+   A run with connections carries three fields together:
+   `connectionsDocument`, the `cloister/connections/v1` document in its
+   canonical form; `connectionsDigest`,
+   `{"algorithm": "blake3-256", "value": <BLAKE3-256 of those bytes>}`;
+   and `credentialBrokerRefs: ["cloister/connections/v1"]`. Before it
+   returns `payload_b64`, `grant` refuses by name the marker without the
+   fields, the fields without the marker, a digest that does not match the
+   document, and a document that differs from its canonical form
+   (ADR-0046 S3).
 4. `catalog` takes `{catalog, servesWorkspace?}` and returns a
    validated catalog document for the daemon's `--catalog` file.
 

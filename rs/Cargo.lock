@@ -5102,6 +5102,7 @@ dependencies = [
  "leyline-envelope",
  "leyline-public-schema",
  "leyline-runtime",
+ "leyline-schema-spec",
  "leyline-storefs",
  "libc",
  "rusqlite 0.41.1",

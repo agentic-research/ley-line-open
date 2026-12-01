@@ -5,6 +5,6 @@
 
 8455da94ec31681e7f254b9239f1ce83bb178cb93b9494456239f4c1098be567  test-vectors/canonical-strings.json
 b2f8d2594df42fae90dd720895aa86d11d817b43f62ddf7f1258b4ffe19c0eca  test-vectors/daemon-config-cases.json
-639571eb82871f7620126a4befe8c7e401646bfae197e6692c74b700bf81759a  test-vectors/execution-daemon-config-cases.json
+2efca9900a8a1c02f21ff9ad753496aaa535b822ec7174dfb279810eef1f16b5  test-vectors/execution-daemon-config-cases.json
 7041d1aa3591fc2dafca66b44799176333c7cd411c04391948ecb29382921cb5  test-vectors/sign-helper-config-cases.json
 f26de65eac8851dfb2580f64d2596c5b4056139cf7f09f19274f40129dbc6d77  test-vectors/toml-equivalence.json

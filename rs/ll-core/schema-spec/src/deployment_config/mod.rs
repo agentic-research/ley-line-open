@@ -903,6 +903,16 @@ mod tests {
             ),
             ["evidence.unverified", "backend.microVm.tsiHijackInet"]
         );
+        assert_eq!(
+            exec(
+                r#"{"verified":{"trustKeys":["/t"],"store":"/s"}}"#,
+                r#"{"microVm":{"persistentStateRoot":"/state","tsiHijackInet":true}}"#
+            ),
+            [
+                "backend.microVm.persistentStateRoot",
+                "backend.microVm.tsiHijackInet"
+            ]
+        );
         let verified = r#"{"verified":{"trustKeys":["/t"],"store":"/s"}}"#;
         assert!(exec(verified, r#"{"microVm":{}}"#).is_empty());
         assert!(exec(verified, r#"{"native":{}}"#).is_empty());

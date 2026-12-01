@@ -129,8 +129,11 @@ Field rules:
   writable by no one else, the rule every run's guestState admission
   applies. The ownership check compares against the user running it, so run
   `--check-config` as the daemon's user. `--persistent-state-root` is held to
-  the same rules at start. Like every configuration flag, it is never
-  combined with `--config` (ADR-0049 D3).
+  the same rules at start. Not wired yet: `leyline execution-daemon` reads
+  only its flags today; `--config`, `--check-config` and `--print-config`
+  for it, and the D3 refusal of a flag beside `--config`, arrive with the
+  daemon's CLI slice. Until then the document is resolved and checked by the
+  library entry (`resolve_execution_deployment`, `check_execution_host`).
 - `SignHelperConfig`: `auth.required` with no `auth.callerTokens` is
   `caller-tokens-required` (a named file that holds no caller is refused the
   same way when it is read); `signAllow.required` with no caller holding a
@@ -159,8 +162,12 @@ Every other default is in the schema's `default` keyword;
 `verify_deployment_config_defaults` checks the resolver agrees with each.
 Defaults that refuse or narrow stay so: `evidence` has none, `mcp.http.bind`
 is `127.0.0.1`, `mcp.noAuth`, `mcp.http.allowPublic` and
-`backend.microVm.tsiHijackInet` are `false`, and the sign helper's
-`auth.required` and `signAllow.required` are `true`. `worker.readyTimeoutMs`
+`backend.microVm.tsiHijackInet` are `false`,
+`backend.microVm.persistentStateRoot` is `null` (no persistent state), and
+the sign helper's `auth.required` and `signAllow.required` are `true`. Each
+is `x-leyline-fail-closed`; a field whose strict default is `null` is
+loosened by any non-null default. Setting one to its loosening value prints
+a notice at `--check-config`, `--print-config` and start. `worker.readyTimeoutMs`
 is 60000.
 
 ## Canonical form and `configDigest`

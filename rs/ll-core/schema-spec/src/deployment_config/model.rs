@@ -448,6 +448,17 @@ impl ExecutionDaemonConfig {
             ));
         }
         if let BackendSettings::MicroVm {
+            persistent_state_root: Some(_),
+            ..
+        } = self.backend
+        {
+            out.push((
+                "backend.microVm.persistentStateRoot",
+                "a run whose signed grant names a guestState namespace mounts it writable at /data, \
+                 and its writes persist across runs",
+            ));
+        }
+        if let BackendSettings::MicroVm {
             tsi_hijack_inet: true,
             ..
         } = self.backend

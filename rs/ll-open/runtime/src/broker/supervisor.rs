@@ -349,6 +349,14 @@ struct Shared {
     /// settled the run's entry, before it returns. `test-support` only.
     #[cfg(feature = "test-support")]
     cancel_hook: Mutex<Option<CancelHook>>,
+    /// Called inside a finish right after a live run's entry turns
+    /// `Ending`, before its broker is drained. `test-support` only.
+    #[cfg(feature = "test-support")]
+    ending_hook: Mutex<Option<CancelHook>>,
+    /// How many waits are blocked in `settled` right now. `test-support`
+    /// only.
+    #[cfg(feature = "test-support")]
+    settling: std::sync::atomic::AtomicUsize,
 }
 
 /// A `test-support` hook called inside [`Backend::cancel`].
@@ -570,6 +578,10 @@ impl<B: Backend> Brokered<B> {
                 instances: Mutex::new(HashMap::new()),
                 #[cfg(feature = "test-support")]
                 cancel_hook: Mutex::new(None),
+                #[cfg(feature = "test-support")]
+                ending_hook: Mutex::new(None),
+                #[cfg(feature = "test-support")]
+                settling: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -625,6 +637,23 @@ impl<B: Backend> Brokered<B> {
     #[cfg(feature = "test-support")]
     pub fn on_cancel_settled(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
         *self.shared.cancel_hook.lock() = Some(Arc::new(hook));
+    }
+
+    /// Call `hook` inside every finish of a live run, right after its entry
+    /// turns `Ending` and before its broker is drained, so a test can act
+    /// while a teardown is under way. `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn on_ending(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        *self.shared.ending_hook.lock() = Some(Arc::new(hook));
+    }
+
+    /// How many [`Backend::wait_outcome`] calls are blocked waiting for a
+    /// teardown to settle right now. `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn settling_waits(&self) -> usize {
+        self.shared
+            .settling
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether `run_id`'s broker failure is published and not yet collected:
@@ -1149,6 +1178,10 @@ impl<B: Backend> Brokered<B> {
                 }
             }
         };
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = self.shared.ending_hook.lock().clone() {
+            hook(run_id);
+        }
         let drain = self
             .shared
             .config
@@ -1179,7 +1212,15 @@ impl<B: Backend> Brokered<B> {
             runs.get(run_id),
             Some(Entry::Live(_) | Entry::Ending | Entry::Starting { .. })
         ) {
+            #[cfg(feature = "test-support")]
+            self.shared
+                .settling
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.shared.changed.wait(&mut runs);
+            #[cfg(feature = "test-support")]
+            self.shared
+                .settling
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 

@@ -363,6 +363,9 @@ struct GatedState {
     woken: Mutex<Option<mpsc::Sender<()>>>,
     /// Reports each time a wait blocks on a running run.
     blocked: Mutex<Option<mpsc::Sender<()>>>,
+    /// The next time a blocked wait wakes, it reports on the sender and
+    /// holds until the receiver fires, before it looks at the run again.
+    paused_wake: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     /// The next start reports on the sender, holds until the receiver
     /// fires, then fails.
     failing_start: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
@@ -385,6 +388,14 @@ impl Gated {
         let (tx, rx) = mpsc::channel();
         *self.0.blocked.lock().unwrap() = Some(tx);
         rx
+    }
+
+    /// Pause the next woken wait before it looks again: (woken, release).
+    fn pause_next_wake(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (woken_tx, woken) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        *self.0.paused_wake.lock().unwrap() = Some((woken_tx, release_rx));
+        (woken, release)
     }
 
     /// Hold the next start, then fail it: returns (entered, release).
@@ -473,6 +484,13 @@ impl Backend for Gated {
                             let _ = blocked.send(());
                         }
                         runs = self.0.changed.wait(runs).unwrap();
+                        let paused = self.0.paused_wake.lock().unwrap().take();
+                        if let Some((woken, release)) = paused {
+                            drop(runs);
+                            let _ = woken.send(());
+                            let _ = release.recv_timeout(BOUND);
+                            runs = self.0.runs.lock().unwrap();
+                        }
                     }
                 }
             }
@@ -991,4 +1009,69 @@ fn the_test_accessors_track_the_states_they_name() {
         panic!("the published failure is the poll's");
     };
     assert!(!brokered.failure_published("run-published"), "collected");
+}
+
+/// A wait whose wrapped wait finds no run because another caller collected
+/// the run's normal end, while that caller's teardown is still under way,
+/// is told so (the wrapped backend's error), never that the run was
+/// cancelled: nothing cancelled it. The wait is paused after its wake and
+/// released from inside the other caller's teardown, so it meets the entry
+/// `Ending`, with no failure and no cancel.
+#[test]
+fn a_wait_that_loses_a_normal_end_to_a_poll_is_not_told_cancelled() {
+    let _serial = common::serial();
+    let host = Host::new();
+    let (_keep, dir) = channel_dir();
+    let gated = Gated::default();
+    let brokered = Arc::new(Brokered::new(gated.clone(), host.broker(None)));
+    let declared = connections(&dir, &["api"], "127.0.0.1", echo());
+    let granted = manifest(vec![native_grant(&dir, "api")]);
+    brokered
+        .start(
+            &request("run-collected", Some(&granted)),
+            ServedWorkspaces::none(),
+            RunConnections::verified(declared),
+        )
+        .expect("start");
+    let blocked = gated.on_block();
+    let waiter = Arc::clone(&brokered);
+    let (tx, waited) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(waiter.wait_outcome("run-collected"));
+    });
+    blocked.recv_timeout(BOUND).expect("the wait blocks");
+    let (woken, release) = gated.pause_next_wake();
+    // Inside the poll's teardown, with the entry `Ending`: let the paused
+    // wait go, and hold the teardown until the wait is blocked in it.
+    let release = Mutex::new(release);
+    let watched = Arc::downgrade(&brokered);
+    brokered.on_ending(move |_| {
+        if let Some(brokered) = watched.upgrade() {
+            assert_eq!(brokered.settling_waits(), 0, "nothing settles before");
+        }
+        let _ = release.lock().unwrap().send(());
+        if let Some(brokered) = watched.upgrade() {
+            until("the wait settling on the teardown", || {
+                brokered.settling_waits() >= 1
+            });
+        }
+    });
+    gated.end("run-collected", BackendRunStatus::Succeeded);
+    woken
+        .recv_timeout(BOUND)
+        .expect("the end wakes the wait, paused");
+    // The other collector: it takes the normal end, then tears down.
+    let collected = brokered
+        .poll_outcome("run-collected")
+        .expect("poll")
+        .expect("the normal end is the poll's");
+    assert_eq!(collected.status, BackendRunStatus::Succeeded);
+    assert!(collected.connections.is_some());
+
+    let error = waited
+        .recv_timeout(BOUND)
+        .unwrap()
+        .expect_err("the wait has no end to report");
+    assert_ne!(error.code, ErrorCode::Cancelled, "{error}");
+    assert_eq!(error.code, ErrorCode::InvalidSpec, "{error}");
 }

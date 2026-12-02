@@ -121,6 +121,24 @@ pub trait Backend: Send + Sync + 'static {
         }))
     }
 
+    /// Block until `run_id` ends and return its outcome, consuming the
+    /// completion as [`Backend::poll_outcome`] does (bead
+    /// `ley-line-open-bd90b4`). For an embedder with no
+    /// [`crate::ExecutionService`] that must wait for a run: called on a
+    /// [`Brokered`] backend, the run's broker is drained and its endpoints
+    /// released before this returns, and the outcome carries its
+    /// connections.
+    ///
+    /// Refused for a run that is neither active nor holding a completion.
+    /// The default refuses by name, as `unsupportedBackend`: a backend that
+    /// cannot wait for completion says so instead of polling.
+    fn wait_outcome(&self, run_id: &str) -> Result<crate::RunOutcome, ExecutionError> {
+        Err(ExecutionError::unsupported(format!(
+            "this execution backend has no blocking wait for run {run_id}; observe its end \
+             with Backend::poll_outcome"
+        )))
+    }
+
     /// Cancel one active execution and release backend-owned resources.
     ///
     /// The boolean is false when the backend has no active run with this ID;

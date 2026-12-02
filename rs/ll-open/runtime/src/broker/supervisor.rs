@@ -338,6 +338,130 @@ struct Shared {
     registry: EndpointRegistry,
     runs: Mutex<HashMap<String, Entry>>,
     changed: Condvar,
+    /// Every run started through this layer whose end nobody has collected
+    /// yet: whether a cancel reached it, and whether a
+    /// [`Backend::wait_outcome`] is blocked on it. Created at start, replaced
+    /// by the next start of the id, and removed once the run's end is
+    /// collected (`take_connections`, a wait's outcome), so it holds runs
+    /// that are live or uncollected, not runs that ever were.
+    instances: Mutex<HashMap<String, Instance>>,
+    /// Called inside [`Backend::cancel`] right after its teardown has
+    /// settled the run's entry, before it returns. `test-support` only.
+    #[cfg(feature = "test-support")]
+    cancel_hook: Mutex<Option<CancelHook>>,
+    /// Called inside a finish right after a live run's entry turns
+    /// `Ending`, before its broker is drained. `test-support` only.
+    #[cfg(feature = "test-support")]
+    ending_hook: Mutex<Option<CancelHook>>,
+    /// How many waits are blocked in `settled` right now. `test-support`
+    /// only.
+    #[cfg(feature = "test-support")]
+    settling: std::sync::atomic::AtomicUsize,
+}
+
+/// A `test-support` hook called inside [`Backend::cancel`].
+#[cfg(feature = "test-support")]
+type CancelHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// One start of a run id, as a waiter sees it.
+#[derive(Default)]
+struct Instance {
+    /// A cancel reached this run. Set before the cancel touches the
+    /// workload, so a wait woken by it, or begun after it, knows.
+    cancelled: bool,
+    /// A wait is blocked on this run. One at a time: the completion is one
+    /// value, and a second waiter could only be refused after the first
+    /// took it.
+    awaited: bool,
+}
+
+/// Puts back the record a start replaced when the start does not happen,
+/// on an error or an unwind out of it alike. A cancel that reached the
+/// replacement meant the run still live under the id, so it carries over.
+struct RestoreInstance<'a> {
+    shared: &'a Shared,
+    run_id: &'a str,
+    /// `Some` until the start is accepted: what to put back.
+    previous: Option<Option<Instance>>,
+}
+
+impl Drop for RestoreInstance<'_> {
+    fn drop(&mut self) {
+        let Some(previous) = self.previous.take() else {
+            return;
+        };
+        let mut instances = self.shared.instances.lock();
+        let Some(replacement) = instances.get(self.run_id) else {
+            return;
+        };
+        if replacement.awaited {
+            return;
+        }
+        let cancelled = replacement.cancelled;
+        match previous {
+            Some(mut previous) => {
+                previous.cancelled |= cancelled;
+                instances.insert(self.run_id.to_owned(), previous);
+            }
+            None => {
+                instances.remove(self.run_id);
+            }
+        }
+    }
+}
+
+/// The one waiter of a run, registered for as long as it waits.
+struct Waiting<'a> {
+    shared: &'a Shared,
+    run_id: &'a str,
+    /// The run's end went to this waiter: its record goes with it.
+    collected: bool,
+}
+
+impl<'a> Waiting<'a> {
+    /// Register the run's one waiter. Refused by name for a run this layer
+    /// did not start or whose end was already collected, and for a second
+    /// waiter.
+    fn register(shared: &'a Shared, run_id: &'a str) -> Result<Self, ExecutionError> {
+        let mut instances = shared.instances.lock();
+        let Some(instance) = instances.get_mut(run_id) else {
+            return Err(ExecutionError::invalid(format!(
+                "run {run_id} is not awaitable here: it was not started through this \
+                 layer, or its end was already collected"
+            )));
+        };
+        if instance.awaited {
+            return Err(ExecutionError::resource_conflict(format!(
+                "run {run_id} is already awaited; one wait collects a run's end"
+            )));
+        }
+        instance.awaited = true;
+        Ok(Self {
+            shared,
+            run_id,
+            collected: false,
+        })
+    }
+
+    /// Whether a cancel reached the run, before this wait or during it.
+    fn cancelled(&self) -> bool {
+        self.shared
+            .instances
+            .lock()
+            .get(self.run_id)
+            .is_some_and(|instance| instance.cancelled)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut instances = self.shared.instances.lock();
+        if self.collected {
+            instances.remove(self.run_id);
+        } else if let Some(instance) = instances.get_mut(self.run_id) {
+            instance.awaited = false;
+        }
+    }
 }
 
 /// A backend with its runs' connections served around it. See the module
@@ -451,6 +575,13 @@ impl<B: Backend> Brokered<B> {
                 registry: EndpointRegistry::new(),
                 runs: Mutex::new(HashMap::new()),
                 changed: Condvar::new(),
+                instances: Mutex::new(HashMap::new()),
+                #[cfg(feature = "test-support")]
+                cancel_hook: Mutex::new(None),
+                #[cfg(feature = "test-support")]
+                ending_hook: Mutex::new(None),
+                #[cfg(feature = "test-support")]
+                settling: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -461,8 +592,9 @@ impl<B: Backend> Brokered<B> {
     /// broker, and its §6 grants are not in the endpoint registry, so nothing
     /// keeps it from another run's endpoint. Start runs through `Brokered`.
     /// A run's end must also be observed through `Brokered` (`poll`,
-    /// `poll_outcome`, `cancel`): that is where its broker is drained and its
-    /// registration released.
+    /// `poll_outcome`, `wait_outcome`, `cancel`): that is where its broker is
+    /// drained and its registration released. Waiting through this reference
+    /// consumes the completion before this layer sees it.
     pub fn inner(&self) -> &B {
         &self.inner
     }
@@ -473,6 +605,16 @@ impl<B: Backend> Brokered<B> {
     /// The outcome waits here until it is taken. A new run started under the
     /// same run id replaces an outcome nobody took.
     pub fn take_connections(&self, run_id: &str) -> Option<ConnectionsOutcome> {
+        // Collected: the run's record goes, unless a waiter still holds it.
+        {
+            let mut instances = self.shared.instances.lock();
+            if instances
+                .get(run_id)
+                .is_some_and(|instance| !instance.awaited)
+            {
+                instances.remove(run_id);
+            }
+        }
         let mut runs = self.shared.runs.lock();
         match runs.get_mut(run_id) {
             // Kept while it still holds the run's registration.
@@ -487,6 +629,58 @@ impl<B: Backend> Brokered<B> {
             },
             _ => None,
         }
+    }
+
+    /// Call `hook` inside every [`Backend::cancel`], right after the cancel's
+    /// teardown has settled the run's entry and before it returns, so a test
+    /// can act in that window. `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn on_cancel_settled(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        *self.shared.cancel_hook.lock() = Some(Arc::new(hook));
+    }
+
+    /// Call `hook` inside every finish of a live run, right after its entry
+    /// turns `Ending` and before its broker is drained, so a test can act
+    /// while a teardown is under way. `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn on_ending(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        *self.shared.ending_hook.lock() = Some(Arc::new(hook));
+    }
+
+    /// How many [`Backend::wait_outcome`] calls are blocked waiting for a
+    /// teardown to settle right now. `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn settling_waits(&self) -> usize {
+        self.shared
+            .settling
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether `run_id`'s broker failure is published and not yet collected:
+    /// its teardown is over and a poll or wait would report it. Lets a test
+    /// act once that has happened instead of guessing when it has.
+    /// `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn failure_published(&self, run_id: &str) -> bool {
+        matches!(
+            self.shared.runs.lock().get(run_id),
+            Some(Entry::Ended {
+                failure: Some(_),
+                ..
+            })
+        )
+    }
+
+    /// Whether a [`Backend::wait_outcome`] is registered on `run_id`, so a
+    /// test can act once a wait has begun instead of guessing when it has.
+    /// `test-support` only.
+    #[cfg(feature = "test-support")]
+    pub fn awaited(&self, run_id: &str) -> bool {
+        self.shared
+            .instances
+            .lock()
+            .get(run_id)
+            .is_some_and(|instance| instance.awaited)
     }
 
     /// Whether a cancel of `run_id` has been seen: by this layer, for a run
@@ -506,6 +700,41 @@ impl<B: Backend> Brokered<B> {
     /// layer has registered the run (`ExecutionService` marks a starting run
     /// this way), and with the failed-cancel path told apart.
     pub(crate) fn start_cancellable(
+        &self,
+        request: &ExecutionRequest,
+        workspaces: ServedWorkspaces,
+        connections: RunConnections,
+        cancel: &AtomicBool,
+    ) -> Result<BackendRun, StartRefusal> {
+        let run_id = request.run_id.as_str();
+        let previous = {
+            let mut instances = self.shared.instances.lock();
+            if instances
+                .get(run_id)
+                .is_some_and(|instance| instance.awaited)
+            {
+                return Err(ExecutionError::resource_conflict(format!(
+                    "run {run_id} is still awaited; it starts again once its wait has \
+                     collected its end"
+                ))
+                .into());
+            }
+            instances.insert(run_id.to_owned(), Instance::default())
+        };
+        let mut restore = RestoreInstance {
+            shared: &self.shared,
+            run_id,
+            previous: Some(previous),
+        };
+        let started = self.start_instance(request, workspaces, connections, cancel);
+        if started.is_ok() {
+            restore.previous = None;
+        }
+        started
+    }
+
+    /// [`Self::start_cancellable`] once the run has its record.
+    fn start_instance(
         &self,
         request: &ExecutionRequest,
         workspaces: ServedWorkspaces,
@@ -891,6 +1120,15 @@ impl<B: Backend> Brokered<B> {
     /// run's registration unless the workload may still be alive. Returns the
     /// run's failure when its broker had ended under it.
     fn finish(&self, run_id: &str, workload: Workload) -> Option<ExecutionError> {
+        self.finish_with(run_id, workload, true)
+    }
+
+    /// [`Self::finish`]. With `take` false a failure the broker left is
+    /// reported and kept in place, under the same lock, for the next poll or
+    /// wait to collect: a cancel of a run whose broker had already failed it
+    /// answers that, and must not leave a window in which the run looks
+    /// failure-free.
+    fn finish_with(&self, run_id: &str, workload: Workload, take: bool) -> Option<ExecutionError> {
         let live = {
             let mut runs = self.shared.runs.lock();
             loop {
@@ -908,7 +1146,11 @@ impl<B: Backend> Brokered<B> {
                         registered,
                         ..
                     }) => {
-                        let failure = failure.take();
+                        let failure = if take {
+                            failure.take()
+                        } else {
+                            failure.clone()
+                        };
                         if *registered && workload != Workload::MayLive {
                             *registered = false;
                             self.shared.registry.remove(run_id);
@@ -936,6 +1178,10 @@ impl<B: Backend> Brokered<B> {
                 }
             }
         };
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = self.shared.ending_hook.lock().clone() {
+            hook(run_id);
+        }
         let drain = self
             .shared
             .config
@@ -956,6 +1202,26 @@ impl<B: Backend> Brokered<B> {
         );
         self.shared.changed.notify_all();
         None
+    }
+
+    /// Wait until no teardown of `run_id` is in progress here: a cancel or a
+    /// broker failure that has begun has published what it ends with.
+    fn settled(&self, run_id: &str) {
+        let mut runs = self.shared.runs.lock();
+        while matches!(
+            runs.get(run_id),
+            Some(Entry::Live(_) | Entry::Ending | Entry::Starting { .. })
+        ) {
+            #[cfg(feature = "test-support")]
+            self.shared
+                .settling
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.shared.changed.wait(&mut runs);
+            #[cfg(feature = "test-support")]
+            self.shared
+                .settling
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// The failure a poll reports for a run whose broker ended under it.
@@ -1139,6 +1405,93 @@ impl<B: Backend> Backend for Brokered<B> {
         Ok(Some(outcome))
     }
 
+    /// Block until the run ends: [`Backend::wait_outcome`] on the wrapped
+    /// backend, then what [`Self::poll_outcome`] does with its completion.
+    /// The broker is drained and stopped, the run's registration released,
+    /// and its connections taken into the outcome before this returns, so
+    /// nothing consumes the completion ahead of this layer's teardown.
+    ///
+    /// The wait ends with the run failed when its broker ends under it: that
+    /// teardown cancels the workload, which wakes the wrapped wait. It ends
+    /// with the run cancelled (`cancelled`) when a [`Backend::cancel`]
+    /// stops it, from another thread during the wait or before the wait
+    /// began, once that cancel's teardown has finished, so the outcome still
+    /// carries the connections. A broker failure stays the run's result when
+    /// a cancel follows it.
+    ///
+    /// One wait per run: a second, while the first waits, is refused
+    /// (`resourceConflict`), and the run id does not start again until the
+    /// wait has collected its end.
+    ///
+    /// A cancel is recorded against the run id's current start. One that
+    /// lands after the previous run under the id ended, while a new start of
+    /// the id is being accepted, can be recorded against the new run. It
+    /// shows only on this wait's error path, where the wrapped backend
+    /// reports no completion and no run, which means someone else collected
+    /// the new run's end through [`Self::inner`]. A wrapped backend with no blocking wait
+    /// refuses by name (`unsupportedBackend`), whatever has happened to the
+    /// run.
+    fn wait_outcome(&self, run_id: &str) -> Result<RunOutcome, ExecutionError> {
+        let mut waiting = Waiting::register(&self.shared, run_id)?;
+        let waited = self.inner.wait_outcome(run_id);
+        if let Err(error) = &waited
+            && error.code == crate::ErrorCode::UnsupportedBackend
+        {
+            // The wrapped backend cannot wait at all: that refusal is the
+            // answer, whatever else has happened to the run.
+            return waited;
+        }
+        let mut outcome = match waited {
+            Ok(mut outcome) => {
+                if let Some(failure) = self.pending_failure(run_id) {
+                    // The workload was cancelled because its broker ended; a
+                    // completion it published first is not this run's result.
+                    outcome.status = BackendRunStatus::Failed(failure);
+                } else if let Some(failure) = self.finish(run_id, Workload::Gone) {
+                    outcome.status = BackendRunStatus::Failed(failure);
+                }
+                outcome
+            }
+            Err(error) => {
+                // The wrapped backend has no completion and no such run. A
+                // teardown here (a broker failure, under way or published; a
+                // cancel) is why: wait for it to publish what it ended with.
+                // Anything else is a run this wait does not know.
+                let ending = matches!(
+                    self.shared.runs.lock().get(run_id),
+                    Some(
+                        Entry::Ending
+                            | Entry::Ended {
+                                failure: Some(_),
+                                ..
+                            }
+                    )
+                );
+                if !(ending || waiting.cancelled()) {
+                    return Err(error);
+                }
+                self.settled(run_id);
+                let status = match self.pending_failure(run_id) {
+                    Some(failure) => failure,
+                    None if waiting.cancelled() => ExecutionError {
+                        code: crate::ErrorCode::Cancelled,
+                        retryable: false,
+                        detail: format!("run {run_id} was cancelled"),
+                    },
+                    None => return Err(error),
+                };
+                RunOutcome {
+                    status: BackendRunStatus::Failed(status),
+                    output: None,
+                    connections: None,
+                }
+            }
+        };
+        outcome.connections = self.take_connections(run_id);
+        waiting.collected = true;
+        Ok(outcome)
+    }
+
     /// Cancel the run, a starting one included: its broker is killed where it
     /// stands and the call returns once the start has torn down.
     ///
@@ -1146,6 +1499,12 @@ impl<B: Backend> Backend for Brokered<B> {
     /// wrapped backend and nothing else; `ExecutionService` covers that
     /// window with its own mark.
     fn cancel(&self, run_id: &str) -> Result<bool, ExecutionError> {
+        // Before the workload is touched: a wait woken by this cancel, or
+        // begun after it, learns that it was a cancel, not a run it does not
+        // know.
+        if let Some(instance) = self.shared.instances.lock().get_mut(run_id) {
+            instance.cancelled = true;
+        }
         let starting = match self.shared.runs.lock().get_mut(run_id) {
             Some(Entry::Starting { broker, cancelled }) => {
                 *cancelled = true;
@@ -1175,24 +1534,25 @@ impl<B: Backend> Backend for Brokered<B> {
         // The workload first, then the drain, so a connection that was open
         // when the workload ended has its final record.
         let cancelled = self.inner.cancel(run_id);
-        let failed = self.finish(
+        let failed = self.finish_with(
             run_id,
             match &cancelled {
                 Ok(true) => Workload::Gone,
                 Ok(false) => Workload::Unknown,
                 Err(_) => Workload::MayLive,
             },
+            false,
         );
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = self.shared.cancel_hook.lock().clone() {
+            hook(run_id);
+        }
         // A run whose broker ended under it had already failed when this
         // cancel arrived (D7 rule 5): the workload was cancelled for that,
-        // not for this. The failure goes back for the next poll to report,
-        // and the answer here is that no active run was left to cancel.
-        if let Some(failure) = failed {
-            if let Some(Entry::Ended { failure: slot, .. }) =
-                self.shared.runs.lock().get_mut(run_id)
-            {
-                *slot = Some(failure);
-            }
+        // not for this. The failure stays, never taken, for the next poll or
+        // wait to report, and the answer here is that no active run was left
+        // to cancel.
+        if failed.is_some() {
             return cancelled.map(|_| false);
         }
         cancelled

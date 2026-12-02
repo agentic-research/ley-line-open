@@ -2136,7 +2136,12 @@ fn a_wait_on_a_cancelled_run_ends_only_after_the_worker_is_reaped() {
         rx
     };
     let first = wait(&backend);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while backend.blocked_waits() < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first wait never blocked"
+        );
         std::thread::yield_now();
     }
     let canceller = Arc::clone(&backend);
@@ -2147,6 +2152,10 @@ fn a_wait_on_a_cancelled_run_ends_only_after_the_worker_is_reaped() {
     let late = wait(&backend);
     // EVENT: both waits are blocked, or the late one returned early.
     while backend.blocked_waits() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the late wait never blocked"
+        );
         if let Ok(early) = late.try_recv() {
             panic!("a wait begun during the cancel returned before the signal: {early:?}");
         }

@@ -42,6 +42,20 @@ use broker_fixture::{
 /// A worker that runs until its supervisor cancels it or is gone.
 const UNTIL_CANCELLED: &str = "exec cat > /dev/null";
 
+/// Spin until `ready` holds, panicking with `what` if it has not within
+/// [`BOUND`]: a spin on an event that never comes fails fast rather than
+/// hanging (a mutated accessor, a lost wakeup).
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + BOUND;
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} did not happen within {BOUND:?}"
+        );
+        std::thread::yield_now();
+    }
+}
+
 fn gone(pid: libc::pid_t, what: &str) {
     common::await_exit(pid, BOUND).unwrap_or_else(|error| panic!("{what} is still alive: {error}"));
 }
@@ -178,9 +192,7 @@ fn a_cancel_from_another_thread_ends_the_wait_with_its_connections() {
     let broker = host.broker_pid().expect("broker pid");
     let worker = host.worker_pid().expect("worker pid");
     // EVENT: the wait is registered before the cancel arrives.
-    while !brokered.awaited("run-cancel") {
-        std::thread::yield_now();
-    }
+    until("the wait registering", || brokered.awaited("run-cancel"));
 
     assert!(brokered.cancel("run-cancel").expect("cancel"));
     let outcome = waited
@@ -686,9 +698,9 @@ fn a_wait_begun_after_a_broker_failure_gets_the_failure() {
     assert!(!Path::new(&socket).exists(), "the endpoint is unlinked");
     // EVENT: the failure is published (the teardown is over, not under
     // way), so this wait meets the published failure, never `Ending`.
-    while !brokered.failure_published("run-late-wait") {
-        std::thread::yield_now();
-    }
+    until("the broker failure publishing", || {
+        brokered.failure_published("run-late-wait")
+    });
 
     let outcome = brokered
         .wait_outcome("run-late-wait")
@@ -732,9 +744,7 @@ fn a_wait_ends_only_after_the_cancelled_worker_is_reaped() {
     std::thread::spawn(move || {
         let _ = tx.send(waiter.wait_outcome("run-reaped"));
     });
-    while !brokered.awaited("run-reaped") {
-        std::thread::yield_now();
-    }
+    until("the wait registering", || brokered.awaited("run-reaped"));
     let canceller = Arc::clone(&brokered);
     let cancelled = std::thread::spawn(move || canceller.cancel("run-reaped"));
     claimed
@@ -754,12 +764,12 @@ fn a_wait_ends_only_after_the_cancelled_worker_is_reaped() {
         let _ = late_tx.send(late_waiter.inner().wait_outcome("run-reaped"));
     });
     // EVENT: both waits are blocked, or the late one returned early.
-    while brokered.inner().blocked_waits() < 2 {
+    until("both waits blocking", || {
         if let Ok(early) = late.try_recv() {
             panic!("a wait begun during the cancel returned before the signal: {early:?}");
         }
-        std::thread::yield_now();
-    }
+        brokered.inner().blocked_waits() >= 2
+    });
     // SAFETY: a liveness probe of the worker this test's backend spawned.
     assert_eq!(unsafe { libc::kill(worker, 0) }, 0, "the worker is alive");
     resume_tx.send(()).unwrap();
@@ -870,9 +880,7 @@ fn brokered_krun_waits_end_the_run_through_the_broker() {
             let _ = tx.send(waiter.wait_outcome(run_id));
         });
         if run_id == "run-krun-cancel" {
-            while !brokered.awaited(run_id) {
-                std::thread::yield_now();
-            }
+            until("the wait registering", || brokered.awaited(run_id));
             assert!(brokered.cancel(run_id).expect("cancel"));
         }
         let outcome = waited
@@ -928,4 +936,59 @@ fn a_cancel_during_a_failed_duplicate_start_is_kept() {
         panic!("{outcome:?}");
     };
     assert_eq!(error.code, ErrorCode::Cancelled, "{error}");
+}
+
+/// The `test-support` accessors the tests above synchronize on say what
+/// they claim: `awaited` is true exactly while a wait is registered, and
+/// `failure_published` exactly once a broker failure is published and
+/// uncollected.
+#[test]
+fn the_test_accessors_track_the_states_they_name() {
+    let _serial = common::serial();
+    let gated = Gated::default();
+    let brokered = Arc::new(Brokered::without_broker(gated.clone()));
+    brokered
+        .start(
+            &request("run-accessors", None),
+            ServedWorkspaces::none(),
+            RunConnections::none(),
+        )
+        .expect("start");
+    assert!(!brokered.awaited("run-accessors"), "no wait yet");
+    let blocked = gated.on_block();
+    let waiter = Arc::clone(&brokered);
+    let (tx, waited) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(waiter.wait_outcome("run-accessors"));
+    });
+    blocked.recv_timeout(BOUND).expect("the wait blocks");
+    assert!(brokered.awaited("run-accessors"), "a blocked wait");
+    gated.end("run-accessors", BackendRunStatus::Succeeded);
+    waited.recv_timeout(BOUND).unwrap().expect("its end");
+    assert!(!brokered.awaited("run-accessors"), "the wait has returned");
+
+    let host = Host::new();
+    let (_keep, dir) = channel_dir();
+    let gated = Gated::default();
+    let brokered = Brokered::new(gated, host.broker(None));
+    let declared = connections(&dir, &["api"], "127.0.0.1", echo());
+    let granted = manifest(vec![native_grant(&dir, "api")]);
+    brokered
+        .start(
+            &request("run-published", Some(&granted)),
+            ServedWorkspaces::none(),
+            RunConnections::verified(declared),
+        )
+        .expect("start");
+    assert!(!brokered.failure_published("run-published"), "a live run");
+    let broker = host.broker_pid().expect("broker pid");
+    // SAFETY: a signal to the broker this test's layer spawned.
+    assert_eq!(unsafe { libc::kill(broker, libc::SIGKILL) }, 0);
+    until("the broker failure publishing", || {
+        brokered.failure_published("run-published")
+    });
+    let Some(BackendRunStatus::Failed(_)) = brokered.poll("run-published").expect("poll") else {
+        panic!("the published failure is the poll's");
+    };
+    assert!(!brokered.failure_published("run-published"), "collected");
 }

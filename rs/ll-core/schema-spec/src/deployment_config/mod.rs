@@ -291,6 +291,10 @@ pub enum Reason {
     UnknownMcpGroup,
     /// The run root is inside, a parent of, or equal to the CAS root.
     RunRootOverlapsCasRoot,
+    /// `backend.microVm.persistentStateRoot` is inside, a parent of, or
+    /// equal to the CAS root, the run root or the source tree, or equal to
+    /// or a parent of the state directory.
+    StateRootOverlaps,
     /// `backend.native.cgroupRoot` on a host that is not Linux.
     CgroupRootLinuxOnly,
     /// `auth.required` with an empty caller map.
@@ -359,6 +363,7 @@ impl Reason {
         Reason::PublicBindWithoutOptIn,
         Reason::UnknownMcpGroup,
         Reason::RunRootOverlapsCasRoot,
+        Reason::StateRootOverlaps,
         Reason::CgroupRootLinuxOnly,
         Reason::CallerTokensRequired,
         Reason::SignAllowRequired,
@@ -409,6 +414,7 @@ impl Reason {
             Reason::PublicBindWithoutOptIn => "public-bind-without-opt-in",
             Reason::UnknownMcpGroup => "unknown-mcp-group",
             Reason::RunRootOverlapsCasRoot => "run-root-overlaps-cas-root",
+            Reason::StateRootOverlaps => "state-root-overlaps",
             Reason::CgroupRootLinuxOnly => "cgroup-root-linux-only",
             Reason::CallerTokensRequired => "caller-tokens-required",
             Reason::SignAllowRequired => "sign-allow-required",
@@ -896,6 +902,16 @@ mod tests {
                 r#"{"microVm":{"tsiHijackInet":true}}"#
             ),
             ["evidence.unverified", "backend.microVm.tsiHijackInet"]
+        );
+        assert_eq!(
+            exec(
+                r#"{"verified":{"trustKeys":["/t"],"store":"/s"}}"#,
+                r#"{"microVm":{"persistentStateRoot":"/state","tsiHijackInet":true}}"#
+            ),
+            [
+                "backend.microVm.persistentStateRoot",
+                "backend.microVm.tsiHijackInet"
+            ]
         );
         let verified = r#"{"verified":{"trustKeys":["/t"],"store":"/s"}}"#;
         assert!(exec(verified, r#"{"microVm":{}}"#).is_empty());

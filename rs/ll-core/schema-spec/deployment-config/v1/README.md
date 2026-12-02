@@ -118,7 +118,22 @@ Field rules:
   (`run-root-overlaps-cas-root`; under `cas.volume` the CAS root is
   `<stateDir>/cas-volume/mnt/cas` on macOS, `<stateDir>/cas` on Linux). Then
   `backend.native.cgroupRoot` on a host that is not Linux is
-  `cgroup-root-linux-only`.
+  `cgroup-root-linux-only`. Then `backend.microVm.persistentStateRoot` is
+  neither inside, a parent of, nor equal to the CAS root, the run root or
+  `source.path`, and neither equal to nor a parent of `stateDir`
+  (`state-root-overlaps`): a guestState namespace beneath it is writable at
+  a guest's `/data`. The host check repeats the overlap rule on the paths as
+  the host names them (symlinks resolved; on macOS case and Unicode
+  normalization folded), and refuses the root with `host-check-failed`
+  unless it resolves to an existing directory owned by the daemon user and
+  writable by no one else, the rule every run's guestState admission
+  applies. The ownership check compares against the user running it, so run
+  `--check-config` as the daemon's user. `--persistent-state-root` is held to
+  the same rules at start. Not wired yet: `leyline execution-daemon` reads
+  only its flags today; `--config`, `--check-config` and `--print-config`
+  for it, and the D3 refusal of a flag beside `--config`, arrive with the
+  daemon's CLI slice. Until then the document is resolved and checked by the
+  library entry (`resolve_execution_deployment`, `check_execution_host`).
 - `SignHelperConfig`: `auth.required` with no `auth.callerTokens` is
   `caller-tokens-required` (a named file that holds no caller is refused the
   same way when it is read); `signAllow.required` with no caller holding a
@@ -147,8 +162,12 @@ Every other default is in the schema's `default` keyword;
 `verify_deployment_config_defaults` checks the resolver agrees with each.
 Defaults that refuse or narrow stay so: `evidence` has none, `mcp.http.bind`
 is `127.0.0.1`, `mcp.noAuth`, `mcp.http.allowPublic` and
-`backend.microVm.tsiHijackInet` are `false`, and the sign helper's
-`auth.required` and `signAllow.required` are `true`. `worker.readyTimeoutMs`
+`backend.microVm.tsiHijackInet` are `false`,
+`backend.microVm.persistentStateRoot` is `null` (no persistent state), and
+the sign helper's `auth.required` and `signAllow.required` are `true`. Each
+is `x-leyline-fail-closed`; a field whose strict default is `null` is
+loosened by any non-null default. Setting one to its loosening value prints
+a notice at `--check-config`, `--print-config` and start. `worker.readyTimeoutMs`
 is 60000.
 
 ## Canonical form and `configDigest`
@@ -237,7 +256,7 @@ Every refusal is `{"field": <dotted, empty for the document>, "reason":
 
 | Exit | Codes |
 |---|---|
-| 65 (document refused) | `malformed`, `duplicate-key`, `bad-string`, `wrong-type`, `missing-key`, `unknown-key`, `bad-api-version`, `unknown-kind`, `wrong-kind`, `out-of-range`, `not-an-integer`, `non-canonical-address`, `bad-address`, `null-not-allowed`, `union-empty`, `union-ambiguous`, `not-in-enum`, `path-not-absolute`, `bad-path`, `duplicate-entry`, `secret-inlined`, `secret-ref-not-delivered`, `bad-label`, `bad-query-hash`, `bad-url-prefix`, `public-bind-without-opt-in`, `unknown-mcp-group`, `run-root-overlaps-cas-root`, `caller-tokens-required`, `sign-allow-required`, `bind-not-loopback`, `resolve-allow-signing-key`, `toml-type-not-mapped`, `unknown-config-syntax` |
+| 65 (document refused) | `malformed`, `duplicate-key`, `bad-string`, `wrong-type`, `missing-key`, `unknown-key`, `bad-api-version`, `unknown-kind`, `wrong-kind`, `out-of-range`, `not-an-integer`, `non-canonical-address`, `bad-address`, `null-not-allowed`, `union-empty`, `union-ambiguous`, `not-in-enum`, `path-not-absolute`, `bad-path`, `duplicate-entry`, `secret-inlined`, `secret-ref-not-delivered`, `bad-label`, `bad-query-hash`, `bad-url-prefix`, `public-bind-without-opt-in`, `unknown-mcp-group`, `run-root-overlaps-cas-root`, `state-root-overlaps`, `caller-tokens-required`, `sign-allow-required`, `bind-not-loopback`, `resolve-allow-signing-key`, `toml-type-not-mapped`, `unknown-config-syntax` |
 | 66 (file unreadable) | `unreadable` |
 | 78 (valid, but this host or binary cannot run it) | `cgroup-root-linux-only`, `bad-host-default`, `unsupported-os`, `secret-file-permissions`, `secret-file-invalid`, `config-file-permissions`, `config-digest-mismatch`, `mount-feature-not-built`, `fuse-feature-not-built`, `host-check-failed` |
 

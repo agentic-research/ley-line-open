@@ -186,10 +186,10 @@
       "description": "Every field set: ~/ paths expand against HOME, set lists sort by UTF-8 bytes, and a partial workspace object fills its defaults.",
       "host": "macos",
       "syntax": "json",
-      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"volume\": {\"sizeCapGib\": 128, \"runRoot\": \"~/state/cas-volume/mnt/runs-cloister\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\", \"runtimeFiles\": [\"~/lib/libkrunfw.5.dylib\", \"/opt/homebrew/lib/libkrun.dylib\"], \"readyTimeoutMs\": 30000}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"verified\": {\"trustKeys\": [\"~/keys/issuer-b.pub\", \"/etc/leyline/keys/issuer-a.pub\"], \"store\": \"/var/lib/leyline/evidence\"}}, \"arena\": {\"path\": \"~/state/exec.arena\"}, \"control\": \"/run/leyline/exec.ctrl\", \"stateDir\": \"~/state\", \"backend\": {\"microVm\": {\"devices\": [\"/dev/zero\", \"/dev/null\"], \"tsiHijackInet\": true, \"workspace\": {\"ttlMs\": 0}}}, \"cdc\": {\"enabled\": true}, \"source\": {\"path\": \"~/src/project\", \"language\": \"rust\"}, \"parser\": {\"trustedQueryHashes\": [\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"0000000000000000000000000000000000000000000000000000000000000000\"], \"queryMatchLimit\": 65536, \"queryProgressBudget\": 1}, \"head\": {\"signingKey\": {\"file\": \"~/.config/leyline/head-signing.key\"}, \"trustedKeys\": [\"~/keys/head.pub\"], \"requireSignature\": true}, \"diagnostics\": {\"profile\": true, \"sheafAblationLog\": \"~/logs/sheaf.jsonl\"}, \"enrichment\": {\"sessionCorpus\": \"~/corpus\"}}",
-      "canonical": "{\n  \"apiVersion\": \"config.leyline/v1\",\n  \"arena\": {\n    \"path\": \"/Users/fixture/state/exec.arena\"\n  },\n  \"backend\": {\n    \"microVm\": {\n      \"devices\": [\n        \"/dev/null\",\n        \"/dev/zero\"\n      ],\n      \"tsiHijackInet\": true,\n      \"workspace\": {\n        \"changeWindowMs\": 60000,\n        \"changedTtlMs\": 1000,\n        \"ttlMs\": 0\n      }\n    }\n  },\n  \"cas\": {\n    \"volume\": {\n      \"runRoot\": \"/Users/fixture/state/cas-volume/mnt/runs-cloister\",\n      \"sizeCapGib\": 128\n    }\n  },\n  \"catalog\": \"/etc/leyline/execution-catalog.json\",\n  \"cdc\": {\n    \"enabled\": true\n  },\n  \"control\": \"/run/leyline/exec.ctrl\",\n  \"diagnostics\": {\n    \"profile\": true,\n    \"sheafAblationLog\": \"/Users/fixture/logs/sheaf.jsonl\"\n  },\n  \"enrichment\": {\n    \"sessionCorpus\": \"/Users/fixture/corpus\"\n  },\n  \"evidence\": {\n    \"verified\": {\n      \"store\": \"/var/lib/leyline/evidence\",\n      \"trustKeys\": [\n        \"/Users/fixture/keys/issuer-b.pub\",\n        \"/etc/leyline/keys/issuer-a.pub\"\n      ]\n    }\n  },\n  \"head\": {\n    \"requireSignature\": true,\n    \"signingKey\": {\n      \"file\": \"/Users/fixture/.config/leyline/head-signing.key\"\n    },\n    \"trustedKeys\": [\n      \"/Users/fixture/keys/head.pub\"\n    ]\n  },\n  \"kind\": \"ExecutionDaemonConfig\",\n  \"parser\": {\n    \"queryMatchLimit\": 65536,\n    \"queryProgressBudget\": 1,\n    \"trustedQueryHashes\": [\n      \"0000000000000000000000000000000000000000000000000000000000000000\",\n      \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"\n    ]\n  },\n  \"source\": {\n    \"language\": \"rust\",\n    \"path\": \"/Users/fixture/src/project\"\n  },\n  \"stateDir\": \"/Users/fixture/state\",\n  \"worker\": {\n    \"path\": \"/usr/local/libexec/leyline-krun-worker\",\n    \"readyTimeoutMs\": 30000,\n    \"runtimeFiles\": [\n      \"/Users/fixture/lib/libkrunfw.5.dylib\",\n      \"/opt/homebrew/lib/libkrun.dylib\"\n    ]\n  }\n}",
-      "configDigest": "blake3-256:2d834a58cbef7a418d36f6289ea0a7a51857485026b2b59fcdbe679f6babc016",
-      "resolved": "{\"worker\":{\"runtimeFiles\":[\"/opt/homebrew/lib/libkrun.dylib\",\"/Users/fixture/lib/libkrunfw.5.dylib\"],\"readyTimeoutMs\":30000,\"path\":\"/usr/local/libexec/leyline-krun-worker\"},\"stateDir\":\"/Users/fixture/state\",\"source\":{\"path\":\"/Users/fixture/src/project\",\"language\":\"rust\"},\"parser\":{\"trustedQueryHashes\":[\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"0000000000000000000000000000000000000000000000000000000000000000\"],\"queryProgressBudget\":1,\"queryMatchLimit\":65536},\"kind\":\"ExecutionDaemonConfig\",\"head\":{\"trustedKeys\":[\"/Users/fixture/keys/head.pub\"],\"signingKey\":{\"file\":\"/Users/fixture/.config/leyline/head-signing.key\"},\"requireSignature\":true},\"evidence\":{\"verified\":{\"trustKeys\":[\"/etc/leyline/keys/issuer-a.pub\",\"/Users/fixture/keys/issuer-b.pub\"],\"store\":\"/var/lib/leyline/evidence\"}},\"enrichment\":{\"sessionCorpus\":\"/Users/fixture/corpus\"},\"diagnostics\":{\"sheafAblationLog\":\"/Users/fixture/logs/sheaf.jsonl\",\"profile\":true},\"control\":\"/run/leyline/exec.ctrl\",\"cdc\":{\"enabled\":true},\"catalog\":\"/etc/leyline/execution-catalog.json\",\"cas\":{\"volume\":{\"sizeCapGib\":128,\"runRoot\":\"/Users/fixture/state/cas-volume/mnt/runs-cloister\"}},\"backend\":{\"microVm\":{\"workspace\":{\"ttlMs\":0,\"changedTtlMs\":1000,\"changeWindowMs\":60000},\"tsiHijackInet\":true,\"devices\":[\"/dev/zero\",\"/dev/null\"]}},\"arena\":{\"path\":\"/Users/fixture/state/exec.arena\"},\"apiVersion\":\"config.leyline/v1\"}",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"volume\": {\"sizeCapGib\": 128, \"runRoot\": \"~/state/cas-volume/mnt/runs-cloister\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\", \"runtimeFiles\": [\"~/lib/libkrunfw.5.dylib\", \"/opt/homebrew/lib/libkrun.dylib\"], \"readyTimeoutMs\": 30000}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"verified\": {\"trustKeys\": [\"~/keys/issuer-b.pub\", \"/etc/leyline/keys/issuer-a.pub\"], \"store\": \"/var/lib/leyline/evidence\"}}, \"arena\": {\"path\": \"~/state/exec.arena\"}, \"control\": \"/run/leyline/exec.ctrl\", \"stateDir\": \"~/state\", \"backend\": {\"microVm\": {\"devices\": [\"/dev/zero\", \"/dev/null\"], \"tsiHijackInet\": true, \"workspace\": {\"ttlMs\": 0}, \"persistentStateRoot\": \"~/state/guest-state\"}}, \"cdc\": {\"enabled\": true}, \"source\": {\"path\": \"~/src/project\", \"language\": \"rust\"}, \"parser\": {\"trustedQueryHashes\": [\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"0000000000000000000000000000000000000000000000000000000000000000\"], \"queryMatchLimit\": 65536, \"queryProgressBudget\": 1}, \"head\": {\"signingKey\": {\"file\": \"~/.config/leyline/head-signing.key\"}, \"trustedKeys\": [\"~/keys/head.pub\"], \"requireSignature\": true}, \"diagnostics\": {\"profile\": true, \"sheafAblationLog\": \"~/logs/sheaf.jsonl\"}, \"enrichment\": {\"sessionCorpus\": \"~/corpus\"}}",
+      "canonical": "{\n  \"apiVersion\": \"config.leyline/v1\",\n  \"arena\": {\n    \"path\": \"/Users/fixture/state/exec.arena\"\n  },\n  \"backend\": {\n    \"microVm\": {\n      \"devices\": [\n        \"/dev/null\",\n        \"/dev/zero\"\n      ],\n      \"persistentStateRoot\": \"/Users/fixture/state/guest-state\",\n      \"tsiHijackInet\": true,\n      \"workspace\": {\n        \"changeWindowMs\": 60000,\n        \"changedTtlMs\": 1000,\n        \"ttlMs\": 0\n      }\n    }\n  },\n  \"cas\": {\n    \"volume\": {\n      \"runRoot\": \"/Users/fixture/state/cas-volume/mnt/runs-cloister\",\n      \"sizeCapGib\": 128\n    }\n  },\n  \"catalog\": \"/etc/leyline/execution-catalog.json\",\n  \"cdc\": {\n    \"enabled\": true\n  },\n  \"control\": \"/run/leyline/exec.ctrl\",\n  \"diagnostics\": {\n    \"profile\": true,\n    \"sheafAblationLog\": \"/Users/fixture/logs/sheaf.jsonl\"\n  },\n  \"enrichment\": {\n    \"sessionCorpus\": \"/Users/fixture/corpus\"\n  },\n  \"evidence\": {\n    \"verified\": {\n      \"store\": \"/var/lib/leyline/evidence\",\n      \"trustKeys\": [\n        \"/Users/fixture/keys/issuer-b.pub\",\n        \"/etc/leyline/keys/issuer-a.pub\"\n      ]\n    }\n  },\n  \"head\": {\n    \"requireSignature\": true,\n    \"signingKey\": {\n      \"file\": \"/Users/fixture/.config/leyline/head-signing.key\"\n    },\n    \"trustedKeys\": [\n      \"/Users/fixture/keys/head.pub\"\n    ]\n  },\n  \"kind\": \"ExecutionDaemonConfig\",\n  \"parser\": {\n    \"queryMatchLimit\": 65536,\n    \"queryProgressBudget\": 1,\n    \"trustedQueryHashes\": [\n      \"0000000000000000000000000000000000000000000000000000000000000000\",\n      \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"\n    ]\n  },\n  \"source\": {\n    \"language\": \"rust\",\n    \"path\": \"/Users/fixture/src/project\"\n  },\n  \"stateDir\": \"/Users/fixture/state\",\n  \"worker\": {\n    \"path\": \"/usr/local/libexec/leyline-krun-worker\",\n    \"readyTimeoutMs\": 30000,\n    \"runtimeFiles\": [\n      \"/Users/fixture/lib/libkrunfw.5.dylib\",\n      \"/opt/homebrew/lib/libkrun.dylib\"\n    ]\n  }\n}",
+      "configDigest": "blake3-256:077fa7423d92b10ae742ed2e79c65db75dba043bff8290435d2fc4d60a06ab78",
+      "resolved": "{\"worker\": {\"runtimeFiles\": [\"/opt/homebrew/lib/libkrun.dylib\", \"/Users/fixture/lib/libkrunfw.5.dylib\"], \"readyTimeoutMs\": 30000, \"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"stateDir\": \"/Users/fixture/state\", \"source\": {\"path\": \"/Users/fixture/src/project\", \"language\": \"rust\"}, \"parser\": {\"trustedQueryHashes\": [\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"0000000000000000000000000000000000000000000000000000000000000000\"], \"queryProgressBudget\": 1, \"queryMatchLimit\": 65536}, \"kind\": \"ExecutionDaemonConfig\", \"head\": {\"trustedKeys\": [\"/Users/fixture/keys/head.pub\"], \"signingKey\": {\"file\": \"/Users/fixture/.config/leyline/head-signing.key\"}, \"requireSignature\": true}, \"evidence\": {\"verified\": {\"trustKeys\": [\"/etc/leyline/keys/issuer-a.pub\", \"/Users/fixture/keys/issuer-b.pub\"], \"store\": \"/var/lib/leyline/evidence\"}}, \"enrichment\": {\"sessionCorpus\": \"/Users/fixture/corpus\"}, \"diagnostics\": {\"sheafAblationLog\": \"/Users/fixture/logs/sheaf.jsonl\", \"profile\": true}, \"control\": \"/run/leyline/exec.ctrl\", \"cdc\": {\"enabled\": true}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"cas\": {\"volume\": {\"sizeCapGib\": 128, \"runRoot\": \"/Users/fixture/state/cas-volume/mnt/runs-cloister\"}}, \"backend\": {\"microVm\": {\"workspace\": {\"ttlMs\": 0, \"changedTtlMs\": 1000, \"changeWindowMs\": 60000}, \"tsiHijackInet\": true, \"devices\": [\"/dev/zero\", \"/dev/null\"], \"persistentStateRoot\": \"/Users/fixture/state/guest-state\"}}, \"arena\": {\"path\": \"/Users/fixture/state/exec.arena\"}, \"apiVersion\": \"config.leyline/v1\"}",
       "backend": {
         "worker": "/usr/local/libexec/leyline-krun-worker",
         "casRoot": "/Users/fixture/state/cas-volume/mnt/cas",
@@ -209,7 +209,8 @@
           "ttlMs": 0,
           "changedTtlMs": 1000,
           "changeWindowMs": 60000
-        }
+        },
+        "persistentStateRoot": "/Users/fixture/state/guest-state"
       }
     },
     {
@@ -218,9 +219,9 @@
       "host": "linux",
       "syntax": "json",
       "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"volume\": {}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\", \"runtimeFiles\": [\"/usr/local/lib/libkrunfw.so.5\"]}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"backend\": {\"microVm\": {}}}",
-      "canonical": "{\n  \"apiVersion\": \"config.leyline/v1\",\n  \"arena\": {\n    \"path\": \"/home/fixture/.mache/execution.arena\"\n  },\n  \"backend\": {\n    \"microVm\": {\n      \"devices\": [],\n      \"tsiHijackInet\": false,\n      \"workspace\": {\n        \"changeWindowMs\": 60000,\n        \"changedTtlMs\": 1000,\n        \"ttlMs\": 60000\n      }\n    }\n  },\n  \"cas\": {\n    \"volume\": {\n      \"runRoot\": \"/home/fixture/.local/state/leyline/runs\",\n      \"sizeCapGib\": 64\n    }\n  },\n  \"catalog\": \"/etc/leyline/execution-catalog.json\",\n  \"cdc\": {\n    \"enabled\": false\n  },\n  \"control\": \"/home/fixture/.mache/execution.ctrl\",\n  \"diagnostics\": {\n    \"profile\": false,\n    \"sheafAblationLog\": null\n  },\n  \"enrichment\": {\n    \"sessionCorpus\": null\n  },\n  \"evidence\": {\n    \"unverified\": {}\n  },\n  \"head\": {\n    \"requireSignature\": false,\n    \"signingKey\": null,\n    \"trustedKeys\": []\n  },\n  \"kind\": \"ExecutionDaemonConfig\",\n  \"parser\": {\n    \"queryMatchLimit\": 4096,\n    \"queryProgressBudget\": 100000,\n    \"trustedQueryHashes\": []\n  },\n  \"source\": null,\n  \"stateDir\": \"/home/fixture/.local/state/leyline\",\n  \"worker\": {\n    \"path\": \"/usr/local/libexec/leyline-krun-worker\",\n    \"readyTimeoutMs\": 60000,\n    \"runtimeFiles\": [\n      \"/usr/local/lib/libkrunfw.so.5\"\n    ]\n  }\n}",
-      "configDigest": "blake3-256:1756bb994122a5c2f2a3516cc2ffc93b14d4ff8213a4238bf4ae6581481afe97",
-      "resolved": "{\"worker\":{\"runtimeFiles\":[\"/usr/local/lib/libkrunfw.so.5\"],\"readyTimeoutMs\":60000,\"path\":\"/usr/local/libexec/leyline-krun-worker\"},\"stateDir\":\"/home/fixture/.local/state/leyline\",\"source\":null,\"parser\":{\"trustedQueryHashes\":[],\"queryProgressBudget\":100000,\"queryMatchLimit\":4096},\"kind\":\"ExecutionDaemonConfig\",\"head\":{\"trustedKeys\":[],\"signingKey\":null,\"requireSignature\":false},\"evidence\":{\"unverified\":{}},\"enrichment\":{\"sessionCorpus\":null},\"diagnostics\":{\"sheafAblationLog\":null,\"profile\":false},\"control\":\"/home/fixture/.mache/execution.ctrl\",\"cdc\":{\"enabled\":false},\"catalog\":\"/etc/leyline/execution-catalog.json\",\"cas\":{\"volume\":{\"sizeCapGib\":64,\"runRoot\":\"/home/fixture/.local/state/leyline/runs\"}},\"backend\":{\"microVm\":{\"workspace\":{\"ttlMs\":60000,\"changedTtlMs\":1000,\"changeWindowMs\":60000},\"tsiHijackInet\":false,\"devices\":[]}},\"arena\":{\"path\":\"/home/fixture/.mache/execution.arena\"},\"apiVersion\":\"config.leyline/v1\"}",
+      "canonical": "{\n  \"apiVersion\": \"config.leyline/v1\",\n  \"arena\": {\n    \"path\": \"/home/fixture/.mache/execution.arena\"\n  },\n  \"backend\": {\n    \"microVm\": {\n      \"devices\": [],\n      \"persistentStateRoot\": null,\n      \"tsiHijackInet\": false,\n      \"workspace\": {\n        \"changeWindowMs\": 60000,\n        \"changedTtlMs\": 1000,\n        \"ttlMs\": 60000\n      }\n    }\n  },\n  \"cas\": {\n    \"volume\": {\n      \"runRoot\": \"/home/fixture/.local/state/leyline/runs\",\n      \"sizeCapGib\": 64\n    }\n  },\n  \"catalog\": \"/etc/leyline/execution-catalog.json\",\n  \"cdc\": {\n    \"enabled\": false\n  },\n  \"control\": \"/home/fixture/.mache/execution.ctrl\",\n  \"diagnostics\": {\n    \"profile\": false,\n    \"sheafAblationLog\": null\n  },\n  \"enrichment\": {\n    \"sessionCorpus\": null\n  },\n  \"evidence\": {\n    \"unverified\": {}\n  },\n  \"head\": {\n    \"requireSignature\": false,\n    \"signingKey\": null,\n    \"trustedKeys\": []\n  },\n  \"kind\": \"ExecutionDaemonConfig\",\n  \"parser\": {\n    \"queryMatchLimit\": 4096,\n    \"queryProgressBudget\": 100000,\n    \"trustedQueryHashes\": []\n  },\n  \"source\": null,\n  \"stateDir\": \"/home/fixture/.local/state/leyline\",\n  \"worker\": {\n    \"path\": \"/usr/local/libexec/leyline-krun-worker\",\n    \"readyTimeoutMs\": 60000,\n    \"runtimeFiles\": [\n      \"/usr/local/lib/libkrunfw.so.5\"\n    ]\n  }\n}",
+      "configDigest": "blake3-256:33909242c9e8bc0457e65c54c3a9e49939fb130cb5581b3c29f24992aed1e611",
+      "resolved": "{\"worker\": {\"runtimeFiles\": [\"/usr/local/lib/libkrunfw.so.5\"], \"readyTimeoutMs\": 60000, \"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"stateDir\": \"/home/fixture/.local/state/leyline\", \"source\": null, \"parser\": {\"trustedQueryHashes\": [], \"queryProgressBudget\": 100000, \"queryMatchLimit\": 4096}, \"kind\": \"ExecutionDaemonConfig\", \"head\": {\"trustedKeys\": [], \"signingKey\": null, \"requireSignature\": false}, \"evidence\": {\"unverified\": {}}, \"enrichment\": {\"sessionCorpus\": null}, \"diagnostics\": {\"sheafAblationLog\": null, \"profile\": false}, \"control\": \"/home/fixture/.mache/execution.ctrl\", \"cdc\": {\"enabled\": false}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"cas\": {\"volume\": {\"sizeCapGib\": 64, \"runRoot\": \"/home/fixture/.local/state/leyline/runs\"}}, \"backend\": {\"microVm\": {\"workspace\": {\"ttlMs\": 60000, \"changedTtlMs\": 1000, \"changeWindowMs\": 60000}, \"tsiHijackInet\": false, \"devices\": [], \"persistentStateRoot\": null}}, \"arena\": {\"path\": \"/home/fixture/.mache/execution.arena\"}, \"apiVersion\": \"config.leyline/v1\"}",
       "backend": {
         "worker": "/usr/local/libexec/leyline-krun-worker",
         "casRoot": "/home/fixture/.local/state/leyline/cas",
@@ -236,7 +237,36 @@
           "ttlMs": 60000,
           "changedTtlMs": 1000,
           "changeWindowMs": 60000
-        }
+        },
+        "persistentStateRoot": null
+      }
+    },
+    {
+      "name": "microvm-explicit-null-state-root",
+      "description": "cloister-host-runtime-shape with backend.microVm.persistentStateRoot written as null: an explicit null is the default, so the canonical bytes and configDigest equal the omitted case's.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"volume\": {}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\", \"runtimeFiles\": [\"/usr/local/lib/libkrunfw.so.5\"]}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"backend\": {\"microVm\": {\"persistentStateRoot\": null}}}",
+      "canonical": "{\n  \"apiVersion\": \"config.leyline/v1\",\n  \"arena\": {\n    \"path\": \"/home/fixture/.mache/execution.arena\"\n  },\n  \"backend\": {\n    \"microVm\": {\n      \"devices\": [],\n      \"persistentStateRoot\": null,\n      \"tsiHijackInet\": false,\n      \"workspace\": {\n        \"changeWindowMs\": 60000,\n        \"changedTtlMs\": 1000,\n        \"ttlMs\": 60000\n      }\n    }\n  },\n  \"cas\": {\n    \"volume\": {\n      \"runRoot\": \"/home/fixture/.local/state/leyline/runs\",\n      \"sizeCapGib\": 64\n    }\n  },\n  \"catalog\": \"/etc/leyline/execution-catalog.json\",\n  \"cdc\": {\n    \"enabled\": false\n  },\n  \"control\": \"/home/fixture/.mache/execution.ctrl\",\n  \"diagnostics\": {\n    \"profile\": false,\n    \"sheafAblationLog\": null\n  },\n  \"enrichment\": {\n    \"sessionCorpus\": null\n  },\n  \"evidence\": {\n    \"unverified\": {}\n  },\n  \"head\": {\n    \"requireSignature\": false,\n    \"signingKey\": null,\n    \"trustedKeys\": []\n  },\n  \"kind\": \"ExecutionDaemonConfig\",\n  \"parser\": {\n    \"queryMatchLimit\": 4096,\n    \"queryProgressBudget\": 100000,\n    \"trustedQueryHashes\": []\n  },\n  \"source\": null,\n  \"stateDir\": \"/home/fixture/.local/state/leyline\",\n  \"worker\": {\n    \"path\": \"/usr/local/libexec/leyline-krun-worker\",\n    \"readyTimeoutMs\": 60000,\n    \"runtimeFiles\": [\n      \"/usr/local/lib/libkrunfw.so.5\"\n    ]\n  }\n}",
+      "configDigest": "blake3-256:33909242c9e8bc0457e65c54c3a9e49939fb130cb5581b3c29f24992aed1e611",
+      "resolved": "{\"worker\": {\"runtimeFiles\": [\"/usr/local/lib/libkrunfw.so.5\"], \"readyTimeoutMs\": 60000, \"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"stateDir\": \"/home/fixture/.local/state/leyline\", \"source\": null, \"parser\": {\"trustedQueryHashes\": [], \"queryProgressBudget\": 100000, \"queryMatchLimit\": 4096}, \"kind\": \"ExecutionDaemonConfig\", \"head\": {\"trustedKeys\": [], \"signingKey\": null, \"requireSignature\": false}, \"evidence\": {\"unverified\": {}}, \"enrichment\": {\"sessionCorpus\": null}, \"diagnostics\": {\"sheafAblationLog\": null, \"profile\": false}, \"control\": \"/home/fixture/.mache/execution.ctrl\", \"cdc\": {\"enabled\": false}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"cas\": {\"volume\": {\"sizeCapGib\": 64, \"runRoot\": \"/home/fixture/.local/state/leyline/runs\"}}, \"backend\": {\"microVm\": {\"workspace\": {\"ttlMs\": 60000, \"changedTtlMs\": 1000, \"changeWindowMs\": 60000}, \"tsiHijackInet\": false, \"devices\": [], \"persistentStateRoot\": null}}, \"arena\": {\"path\": \"/home/fixture/.mache/execution.arena\"}, \"apiVersion\": \"config.leyline/v1\"}",
+      "backend": {
+        "worker": "/usr/local/libexec/leyline-krun-worker",
+        "casRoot": "/home/fixture/.local/state/leyline/cas",
+        "ephemeralRoot": "/home/fixture/.local/state/leyline/runs",
+        "runtimeFiles": [
+          "/usr/local/lib/libkrunfw.so.5"
+        ],
+        "readyTimeoutMs": 60000,
+        "kind": "microVm",
+        "devices": [],
+        "tsiHijackInet": false,
+        "workspace": {
+          "ttlMs": 60000,
+          "changedTtlMs": 1000,
+          "changeWindowMs": 60000
+        },
+        "persistentStateRoot": null
       }
     },
     {
@@ -958,6 +988,86 @@
       "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/var/lib/leyline/cas\", \"runRoot\": \"/var/lib/leyline/runs\"}}, \"worker\": {\"path\": \"/usr/libexec/leyline-native-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}}",
       "field": "arena.path",
       "reason": "bad-host-default",
+      "schemaRefuses": false
+    },
+    {
+      "name": "persistent-state-root-relative",
+      "description": "backend.microVm.persistentStateRoot is a path: a relative one is refused by name, as every path is.",
+      "host": "macos",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/var/lib/leyline/cas\", \"runRoot\": \"/var/lib/leyline/runs\"}}, \"worker\": {\"path\": \"/usr/libexec/leyline-native-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"state/guest\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "path-not-absolute",
+      "schemaRefuses": true
+    },
+    {
+      "name": "state-root-equals-cas-root",
+      "description": "backend.microVm.persistentStateRoot /srv/cas overlaps the CAS root: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/srv/cas\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-inside-cas-root",
+      "description": "backend.microVm.persistentStateRoot /srv/cas/guest overlaps the CAS root: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/srv/cas/guest\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-parent-of-cas-root",
+      "description": "backend.microVm.persistentStateRoot /srv overlaps the CAS root: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/srv\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-inside-run-root",
+      "description": "backend.microVm.persistentStateRoot /srv/runs/guest overlaps the run root: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/srv/runs/guest\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-equals-state-dir",
+      "description": "backend.microVm.persistentStateRoot /var/lib/leyline overlaps the state directory: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/var/lib/leyline\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-parent-of-state-dir",
+      "description": "backend.microVm.persistentStateRoot /var/lib overlaps the state directory: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/var/lib\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
+      "schemaRefuses": false
+    },
+    {
+      "name": "state-root-inside-source",
+      "description": "backend.microVm.persistentStateRoot /home/fixture/src/project/state overlaps the source tree: a guestState namespace there would be writable at a guest's /data.",
+      "host": "linux",
+      "syntax": "json",
+      "input": "{\"apiVersion\": \"config.leyline/v1\", \"kind\": \"ExecutionDaemonConfig\", \"cas\": {\"directory\": {\"root\": \"/srv/cas\", \"runRoot\": \"/srv/runs\"}}, \"worker\": {\"path\": \"/usr/local/libexec/leyline-krun-worker\"}, \"catalog\": \"/etc/leyline/execution-catalog.json\", \"evidence\": {\"unverified\": {}}, \"stateDir\": \"/var/lib/leyline\", \"source\": {\"path\": \"/home/fixture/src/project\"}, \"backend\": {\"microVm\": {\"persistentStateRoot\": \"/home/fixture/src/project/state\"}}}",
+      "field": "backend.microVm.persistentStateRoot",
+      "reason": "state-root-overlaps",
       "schemaRefuses": false
     }
   ]

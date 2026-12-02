@@ -575,12 +575,6 @@ async fn main() -> Result<()> {
                     })
                 })
                 .transpose()?;
-            // The broker refuses an endpoint beneath the guest state root
-            // before it binds one there (bead ley-line-open-e0e595).
-            let connection_broker = connection_broker.map(|config| match &persistent_state_root {
-                Some(root) => config.with_persistent_state_root(root.clone()),
-                None => config,
-            });
             // Both tiers materialize each run's rootfs beneath `run_root`.
             let (storage, run_root) =
                 execution_cas_storage(cas_root, cas_volume, cas_volume_size_cap_gib, run_root)?;
@@ -681,6 +675,38 @@ async fn main() -> Result<()> {
                     if devices.iter().any(|path| !path.exists()) {
                         bail!("all --device paths must exist");
                     }
+                    // The rules backend.microVm.persistentStateRoot meets at
+                    // the host check, applied to the flag at start: the root
+                    // a run's admission requires, and apart from the CAS,
+                    // the run root and the served tree (bead
+                    // ley-line-open-94af9f).
+                    if let Some(root) = &persistent_state_root {
+                        leyline_runtime::backends::libkrun::confinement::check_state_root(root)
+                            .map_err(|refusal| {
+                                anyhow::anyhow!(
+                                    "--persistent-state-root {}: {refusal}",
+                                    root.display()
+                                )
+                            })?;
+                        use leyline_runtime::deployment::StateRootRelation::Disjoint;
+                        let mut neighbours = vec![
+                            ("the CAS root", cas_root.as_path(), Disjoint),
+                            ("the run root", run_root.as_path(), Disjoint),
+                        ];
+                        if let Some(source) = &source {
+                            neighbours.push(("the source tree", source.as_path(), Disjoint));
+                        }
+                        if let Some((name, other)) =
+                            leyline_runtime::deployment::state_root_conflict(root, &neighbours)
+                        {
+                            bail!(
+                                "--persistent-state-root {} overlaps {name} {}; a guestState \
+                                 namespace there would be writable at a guest's /data",
+                                root.display(),
+                                other.display()
+                            );
+                        }
+                    }
                     let backend =
                         leyline_runtime::backends::libkrun::backend::KrunWorkerBackend::new(
                             leyline_runtime::backends::libkrun::backend::KrunWorkerConfig {
@@ -693,10 +719,14 @@ async fn main() -> Result<()> {
                                 tsi_hijack_inet,
                             },
                         );
-                    let backend = match persistent_state_root {
-                        Some(root) => backend.with_persistent_state_root(root),
-                        None => backend,
-                    };
+                    // The backend mounts the root's namespaces and the broker
+                    // refuses an endpoint beneath it: both get it, or neither.
+                    let (backend, connection_broker) =
+                        leyline_runtime::deployment::with_persistent_state_root(
+                            backend,
+                            connection_broker,
+                            persistent_state_root.as_deref(),
+                        );
                     // With a source tree, a run's granted workspace is that
                     // tree's store, served from this daemon's context: the
                     // share and the socket propose on one writer. The

@@ -874,7 +874,8 @@ impl GuestState {
         let root = root.ok_or_else(|| {
             not_provisioned(format!(
                 "confinement/v1 guestState {namespace:?} needs a state directory, and the \
-                 daemon was started without --persistent-state-root"
+                 daemon has none (--persistent-state-root, or deployment-config \
+                 backend.microVm.persistentStateRoot)"
             ))
         })?;
         let failure = |what: &str, error: std::io::Error| {
@@ -884,20 +885,13 @@ impl GuestState {
                 root.display()
             ))
         };
-        let root = root
-            .canonicalize()
-            .map_err(|error| failure("cannot resolve the state root", error))?;
-        let metadata =
-            fs::metadata(&root).map_err(|error| failure("cannot read the state root", error))?;
-        // SAFETY: geteuid reads the calling process's effective user ID.
-        let uid = unsafe { libc::geteuid() };
-        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
-            return Err(not_provisioned(format!(
-                "--persistent-state-root {} must be a directory owned by the daemon user \
-                 (uid {uid}) and writable by no one else",
-                root.display()
-            )));
-        }
+        let root = match check_state_root(root) {
+            Ok(root) => root,
+            Err(StateRootRefusal::Io(what, error)) => return Err(failure(what, error)),
+            Err(refusal @ StateRootRefusal::NotPrivate { .. }) => {
+                return Err(not_provisioned(refusal.to_string()));
+            }
+        };
         let path = root.join(namespace);
         // O_NOFOLLOW: a link at the namespace is refused, never mounted
         // through. The root above admits no other writer, so the directory
@@ -929,6 +923,56 @@ impl GuestState {
             _lease: lease,
         })
     }
+}
+
+/// Why a persistent state root is refused.
+#[derive(Debug)]
+pub enum StateRootRefusal {
+    /// The root cannot be resolved or read: missing, or unreadable.
+    Io(&'static str, std::io::Error),
+    /// The root is not a directory owned by the daemon user and writable by
+    /// no one else.
+    NotPrivate {
+        /// The resolved root.
+        root: PathBuf,
+        /// The daemon's effective user ID.
+        uid: u32,
+    },
+}
+
+impl std::fmt::Display for StateRootRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(what, error) => write!(f, "{what}: {error}"),
+            Self::NotPrivate { root, uid } => write!(
+                f,
+                "the persistent state root {} must be a directory owned by the daemon user \
+                 (uid {uid}) and writable by no one else",
+                root.display()
+            ),
+        }
+    }
+}
+
+/// The one rule a persistent state root must meet, wherever it is named
+/// (`--persistent-state-root`, or deployment-config
+/// `backend.microVm.persistentStateRoot`, bead ley-line-open-94af9f): it
+/// resolves, and the directory it resolves to is owned by the daemon's
+/// effective user with no group or other write bit. A directory another
+/// user could write is one where they could swap a namespace for a link to
+/// elsewhere. Returns the resolved root.
+pub fn check_state_root(root: &Path) -> Result<PathBuf, StateRootRefusal> {
+    let root = root
+        .canonicalize()
+        .map_err(|error| StateRootRefusal::Io("cannot resolve the state root", error))?;
+    let metadata = fs::metadata(&root)
+        .map_err(|error| StateRootRefusal::Io("cannot read the state root", error))?;
+    // SAFETY: geteuid reads the calling process's effective user ID.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+        return Err(StateRootRefusal::NotPrivate { root, uid });
+    }
+    Ok(root)
 }
 
 /// Refuse every §6 grant whose host socket lies beneath `root`, the

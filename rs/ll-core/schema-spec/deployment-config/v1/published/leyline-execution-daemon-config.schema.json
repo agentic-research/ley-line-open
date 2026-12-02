@@ -211,6 +211,19 @@
               },
               "type": "array"
             },
+            "persistentStateRoot": {
+              "default": null,
+              "description": "The directory of provisioned confinement/v1 guestState namespaces, mounted at /data for a run whose grant names one. Neither inside, a parent of, nor equal to the CAS root, the run root or source.path, nor equal to or a parent of stateDir (`state-root-overlaps`). The host check refuses a root that is not an existing directory owned by the daemon user and writable by no one else, the rule a run's admission applies. `null`: no run is granted persistent state. Replaces --persistent-state-root.",
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/path"
+                }
+              ],
+              "x-leyline-fail-closed": true
+            },
             "tsiHijackInet": {
               "default": false,
               "description": "Carry guest TCP sockets over vsock (libkrun TSI). Weakens isolation. Replaces --tsi-hijack-inet.",

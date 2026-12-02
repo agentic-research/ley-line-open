@@ -817,3 +817,63 @@ fn execution_author_refuses_a_grant_the_connections_rule_refuses() {
     with_connections(&mut whole, &document, &digest, true);
     assert!(author_json("grant", &json!({"grant": whole}))["payload_b64"].is_string());
 }
+
+/// `--persistent-state-root` meets the rule `backend.microVm.persistentStateRoot`
+/// meets at the host check: a root that overlaps the CAS root or the run root
+/// (here through a symlinked spelling), or that another user could write, is
+/// refused at start, before the daemon binds anything (bead
+/// ley-line-open-94af9f).
+#[test]
+fn a_persistent_state_root_flag_is_held_to_the_deployment_rule() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let host = Host::new();
+    for dir in ["cas", "runs", "home"] {
+        std::fs::create_dir_all(host.path(dir)).unwrap();
+    }
+    std::fs::write(host.path("worker"), b"").unwrap();
+    std::fs::write(host.path("catalog.json"), br#"{"entries":[]}"#).unwrap();
+    std::os::unix::fs::symlink(host.path("cas"), host.path("cas-alias")).unwrap();
+    let shared = host.path("shared-state");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::fs::set_permissions(host.path("cas"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(host.path("runs"), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let refusal = |root: &std::path::Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .arg("execution-daemon")
+            .arg("--backend")
+            .arg("micro-vm")
+            .arg("--arena")
+            .arg(host.path("daemon.arena"))
+            .arg("--control")
+            .arg(host.path("daemon.ctrl"))
+            .arg("--cas-root")
+            .arg(host.path("cas"))
+            .arg("--run-root")
+            .arg(host.path("runs"))
+            .arg("--worker")
+            .arg(host.path("worker"))
+            .arg("--catalog")
+            .arg(host.path("catalog.json"))
+            .arg("--allow-unverified-evidence")
+            .arg("--persistent-state-root")
+            .arg(root)
+            .env("HOME", host.path("home"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("run leyline execution-daemon");
+        assert!(!output.status.success(), "{}: started", root.display());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let error = refusal(&host.path("cas-alias"));
+    assert!(error.contains("overlaps the CAS root"), "{error}");
+    let error = refusal(&host.path("runs"));
+    assert!(error.contains("overlaps the run root"), "{error}");
+    let error = refusal(&shared);
+    assert!(error.contains("writable by no one else"), "{error}");
+    let error = refusal(&host.path("absent"));
+    assert!(error.contains("cannot resolve the state root"), "{error}");
+}

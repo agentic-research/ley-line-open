@@ -407,7 +407,9 @@ defaults from `--print-config`, not from reading LLO's source.
 schema default, and loosening it takes the same explicit field the flag took:
 `evidence` has no default (no verifier, no start); `mcp.http.bind` defaults to `127.0.0.1` and a
 non-loopback bind needs `mcp.http.allowPublic: true`; `mcp.noAuth` defaults to `false`;
-`backend.microVm.tsiHijackInet` defaults to `false`; `sign-helper` `auth.required` and
+`backend.microVm.tsiHijackInet` defaults to `false`; `backend.microVm.persistentStateRoot`
+defaults to `null`, no persistent state (added after acceptance, bead `ley-line-open-94af9f`);
+`sign-helper` `auth.required` and
 `signAllow.required` default to `true` (changed from today's flag defaults; Q5).
 
 **Q4: `mcp.groups` defaults to every group (`null`), as today.** The MCP surface is already
@@ -445,8 +447,9 @@ to this document.
 
 **Loosening is visible.** `--check-config`, `--print-config` and start each write a stderr
 notice for every field set to its loosening value: `evidence.unverified`, `mcp.noAuth`,
-`mcp.http.allowPublic`, `backend.microVm.tsiHijackInet`, sign-helper `auth.required = false`
-and `signAllow.required = false`, matching the warnings start logs today.
+`mcp.http.allowPublic`, `backend.microVm.tsiHijackInet`, `backend.microVm.persistentStateRoot`
+set to a path, sign-helper `auth.required = false` and `signAllow.required = false`, matching
+the warnings start logs today.
 
 **What the document does not carry.** No `RunGrant`, confinement manifest or connections
 document, and nothing per run. It does carry standing caller authority, moved unchanged from
@@ -662,7 +665,8 @@ source builds without the feature.
   document still means "LLO's default", the change fails closed, and the consumer's pinned
   `--print-config` test catches it.
 - **Loosening a default** is v2, never a v1 change. A document that omitted `mcp.noAuth`,
-  `mcp.http.allowPublic`, `backend.microVm.tsiHijackInet`, sign-helper `auth.required` or
+  `mcp.http.allowPublic`, `backend.microVm.tsiHijackInet`,
+  `backend.microVm.persistentStateRoot`, sign-helper `auth.required` or
   `signAllow.required`, or any other field whose default refuses or narrows, would otherwise
   be weakened under an unchanged `apiVersion`. The schema marks such fields
   `"x-leyline-fail-closed": true`, and a schema-spec test compares each one's default with the

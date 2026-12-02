@@ -420,7 +420,12 @@ fn fail_closed_violations(baseline: &Value, kind: Kind, schema: &Value) -> Vec<S
             continue;
         };
         if entry["default"] != default {
-            if default == entry["loose"] {
+            // A field whose strict default is `null` (nothing granted) is
+            // loosened by any concrete default: its baseline's `loose` names
+            // a class of values, not one value, so it cannot be compared.
+            let loosened =
+                default == entry["loose"] || (entry["default"].is_null() && !default.is_null());
+            if loosened {
                 out.push(format!(
                     "{}: {field} loosened from {} to {default} under {}; loosening a fail-closed default is a new apiVersion",
                     kind.name(),
@@ -468,14 +473,24 @@ fn fail_closed_defaults_never_loosen_within_v1() {
         );
     }
     assert_eq!(
-        total, 5,
-        "mcp.noAuth, mcp.http.allowPublic, backend.microVm.tsiHijackInet, auth.required, signAllow.required"
+        total, 6,
+        "mcp.noAuth, mcp.http.allowPublic, backend.microVm.persistentStateRoot, \
+         backend.microVm.tsiHijackInet, auth.required, signAllow.required"
     );
 
     // A fixture whose fail-closed default loosened fails the gate.
     let mut loosened: Value = serde_json::from_str(published_schema(Kind::Daemon)).unwrap();
     loosened["properties"]["mcp"]["properties"]["noAuth"]["default"] = json!(true);
     let violations = fail_closed_violations(&baseline, Kind::Daemon, &loosened);
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(violations[0].contains("loosened"), "{violations:?}");
+    // A null-default field (backend.microVm.persistentStateRoot) loosens to
+    // any concrete path, which its baseline's `loose` cannot spell.
+    let mut loosened: Value =
+        serde_json::from_str(published_schema(Kind::ExecutionDaemon)).unwrap();
+    loosened["properties"]["backend"]["properties"]["microVm"]["properties"]["persistentStateRoot"]
+        ["default"] = json!("/var/lib/leyline/guest-state");
+    let violations = fail_closed_violations(&baseline, Kind::ExecutionDaemon, &loosened);
     assert_eq!(violations.len(), 1, "{violations:?}");
     assert!(violations[0].contains("loosened"), "{violations:?}");
     let mut loosened: Value = serde_json::from_str(published_schema(Kind::SignHelper)).unwrap();

@@ -26,7 +26,6 @@ use tempfile::TempDir;
 #[path = "../../runtime/tests/common/mod.rs"]
 mod common;
 #[path = "../../runtime/tests/conformance/mod.rs"]
-#[allow(dead_code)]
 mod conformance;
 mod hypervisor;
 

@@ -414,8 +414,6 @@ fn phase2_contention(
     ContentionResult {
         n_writers,
         shape: shape.to_string(),
-        duration,
-        total_writes,
         write_throughput: total_writes as f64 / duration.as_secs_f64(),
         wait_p50: percentile(&mut all_waits, 0.5),
         wait_p99: percentile(&mut all_waits, 0.99),
@@ -430,8 +428,6 @@ fn phase2_contention(
 struct ContentionResult {
     n_writers: usize,
     shape: String,
-    duration: Duration,
-    total_writes: u64,
     write_throughput: f64,
     wait_p50: Duration,
     wait_p99: Duration,

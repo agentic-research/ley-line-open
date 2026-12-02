@@ -161,10 +161,10 @@ fn build_vectors_sha256(out_dir: &Path) -> std::io::Result<String> {
     for sub in ["canonical", "reference"] {
         for entry in fs::read_dir(out_dir.join(sub))? {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
-                if let Ok(name) = entry.file_name().into_string() {
-                    rel_paths.push(format!("{sub}/{name}"));
-                }
+            if entry.file_type()?.is_file()
+                && let Ok(name) = entry.file_name().into_string()
+            {
+                rel_paths.push(format!("{sub}/{name}"));
             }
         }
     }

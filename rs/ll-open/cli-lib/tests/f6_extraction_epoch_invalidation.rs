@@ -169,12 +169,11 @@ fn refs_snapshot(db_path: &Path) -> Vec<(String, i64)> {
     let mut stmt = conn
         .prepare("SELECT token, COUNT(*) FROM node_refs GROUP BY token ORDER BY token")
         .unwrap();
-    let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
         .map(|r| r.unwrap())
-        .collect();
-    rows
+        .collect()
 }
 
 fn stored_epoch(db_path: &Path) -> Option<String> {

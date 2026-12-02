@@ -2167,10 +2167,12 @@ fn a_service_with_no_share_provider_refuses_a_granted_workspace_before_the_backe
 fn the_service_opens_each_granted_workspace_and_hands_it_to_the_backend() {
     /// Records the grants it is handed and how many shares the provider had
     /// opened when it was called, then attaches them.
+    /// Each call's open-share count and the grants it was handed.
+    type Handed = std::sync::Arc<std::sync::Mutex<Vec<(usize, Vec<WorkspaceGrant>)>>>;
     #[derive(Clone)]
     struct Receiving {
         shares: std::sync::Arc<OpenShares>,
-        handed: std::sync::Arc<std::sync::Mutex<Vec<(usize, Vec<WorkspaceGrant>)>>>,
+        handed: Handed,
     }
     impl Backend for Receiving {
         fn capabilities(&self) -> BackendCapabilities {
@@ -3016,7 +3018,7 @@ fn run_grant_signing_vector_pins_the_signed_bytes() {
             "{name}: signing bytes drifted"
         );
         assert_eq!(
-            hex::encode(&signature),
+            hex::encode(signature),
             case["signatureHex"].as_str().expect("signatureHex"),
             "{name}: signature drifted"
         );

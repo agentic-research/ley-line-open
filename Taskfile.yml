@@ -1147,10 +1147,15 @@ tasks:
   # Quality
   # --------------------------------------------------------------------------
   clippy:
-    desc: Run clippy on all crates
+    desc: Run clippy on all crates, including tests, benches and examples
     dir: rs
     cmds:
-      - cargo clippy --workspace -- -D warnings
+      # --all-targets: test, bench and example code is code (bead
+      # ley-line-open-559d54). Without it, a lint in a test binary was caught
+      # by no gate, and Linux-only test code by none at all; task ci runs
+      # this on macOS locally and on Linux in ci.yml, so each platform's
+      # cfg-gated test code is linted where it compiles.
+      - cargo clippy --workspace --all-targets -- -D warnings
 
   check:
     desc: Fast type-check without codegen

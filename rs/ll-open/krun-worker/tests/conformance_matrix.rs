@@ -189,7 +189,7 @@ impl GraphStore {
         })
         .expect("cold-parse the store");
         let store_root = live
-            .with_read(|conn| leyline_cli_lib::store_root::DerivedFrom::read(conn))
+            .with_read(leyline_cli_lib::store_root::DerivedFrom::read)
             .expect("read the store's tree root")
             .expect("a cold parse stamps the tree root")
             .store_root

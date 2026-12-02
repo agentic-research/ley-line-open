@@ -75,12 +75,11 @@ fn assert_projection_holds(conn: &Connection, what: &str) {
                  HAVING MAX(nid & 16777215) + 1 <> COUNT(*)",
             )
             .unwrap();
-        let v = stmt
-            .query_map([], |r| r.get(0))
+
+        stmt.query_map([], |r| r.get(0))
             .unwrap()
             .map(|r| r.unwrap())
-            .collect();
-        v
+            .collect()
     };
     assert!(
         sparse_files.is_empty(),
@@ -120,12 +119,11 @@ fn assert_projection_holds(conn: &Connection, what: &str) {
     // 4. Display round-trip over every row.
     let nids: Vec<leyline_schema::Nid> = {
         let mut stmt = conn.prepare("SELECT nid FROM nodes").unwrap();
-        let v = stmt
-            .query_map([], |r| r.get(0))
+
+        stmt.query_map([], |r| r.get(0))
             .unwrap()
             .map(|r| r.unwrap())
-            .collect();
-        v
+            .collect()
     };
     for nid in nids {
         let path = ts_schema::node_path(conn, nid)

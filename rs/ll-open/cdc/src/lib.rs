@@ -1648,7 +1648,7 @@ mod tests {
     /// the lengths match — which no random case reliably produces.
     #[test]
     fn rechunk_equal_length_replacement_does_not_resync_inside_the_edit() {
-        let mut st = 0xC0FF_EEu64;
+        let mut st = 0x00C0_FFEE_u64;
         let old_data: Vec<u8> = (0..2_000_000)
             .map(|_| {
                 st ^= st << 13;

@@ -1051,11 +1051,15 @@ mod tests {
 
     /// Every row a cold parse writes for one file, with the arena-local
     /// `file_id` masked out of every nid (ADR-0040 F5).
+    type AstRow = (i64, String, i64, i64, i64, i64, i64, i64, Option<Vec<u8>>);
+    type ContentRow = (Vec<u8>, i64, String, Option<String>, Option<i64>);
+    type ChildRow = (Vec<u8>, i64, Vec<u8>, Option<String>);
+
     #[derive(Debug, PartialEq)]
     struct FileImage {
-        ast: Vec<(i64, String, i64, i64, i64, i64, i64, i64, Option<Vec<u8>>)>,
-        content: Vec<(Vec<u8>, i64, String, Option<String>, Option<i64>)>,
-        children: Vec<(Vec<u8>, i64, Vec<u8>, Option<String>)>,
+        ast: Vec<AstRow>,
+        content: Vec<ContentRow>,
+        children: Vec<ChildRow>,
         defs: Vec<(String, i64, Option<Vec<u8>>)>,
         refs: Vec<(String, i64, Option<Vec<u8>>)>,
     }

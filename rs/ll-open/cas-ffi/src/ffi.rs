@@ -679,14 +679,8 @@ mod tests {
             b: 6,
         };
         let (_, none) = partition_via_ffi(&spec, &encode_entries(&[]));
-        let (_, some) = partition_via_ffi(&spec, &encode_entries(&[one.clone()]));
-        let (_, reframed) = partition_via_ffi(
-            &spec,
-            &encode_entries(&[Entry {
-                b: 7,
-                ..one.clone()
-            }]),
-        );
+        let (_, some) = partition_via_ffi(&spec, &encode_entries(&[one]));
+        let (_, reframed) = partition_via_ffi(&spec, &encode_entries(&[Entry { b: 7, ..one }]));
         assert_ne!(none, some);
         assert_ne!(some, reframed);
     }

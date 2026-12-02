@@ -93,11 +93,6 @@ fn manifest_files(cas: &Path, rootfs: &DigestRef) -> BTreeMap<String, (u32, Stri
         .collect()
 }
 
-/// path → target from a published rootfs manifest.
-fn manifest_links(cas: &Path, rootfs: &DigestRef) -> BTreeMap<String, String> {
-    manifest_spec(cas, rootfs).symlinks
-}
-
 /// Whatever an import left in the CAS root, staging directories included.
 fn cas_entries(cas: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(cas)

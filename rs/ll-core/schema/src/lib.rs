@@ -1560,12 +1560,10 @@ mod tests {
         let (conn, _) = display_fixture();
         let nids: Vec<Nid> = {
             let mut stmt = conn.prepare("SELECT nid FROM nodes").unwrap();
-            let v = stmt
-                .query_map([], |r| r.get(0))
+            stmt.query_map([], |r| r.get(0))
                 .unwrap()
                 .map(|r| r.unwrap())
-                .collect();
-            v
+                .collect()
         };
         assert!(nids.len() >= 6, "fixture must produce rows");
         for nid in nids {

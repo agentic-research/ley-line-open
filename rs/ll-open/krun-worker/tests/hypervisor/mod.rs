@@ -92,6 +92,7 @@ pub fn entitled_copy(binary: &Path, dest: &Path) {
 /// `tools/sign_krun_worker.sh --check` proves it carries the hypervisor
 /// entitlement, so a pass is a statement about the artifact a user runs.
 /// Unset, the cargo-built `binary` is copied to `dest` and signed there.
+#[allow(dead_code)] // each test binary uses a subset of this module
 pub fn worker_under_test(binary: &Path, dest: &Path) -> PathBuf {
     let Some(installed) = std::env::var_os("LEYLINE_KRUN_WORKER") else {
         entitled_copy(binary, dest);

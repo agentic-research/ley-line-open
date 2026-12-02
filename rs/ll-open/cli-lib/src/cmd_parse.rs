@@ -5603,8 +5603,11 @@ mod tests {
         }
     }
 
+    /// One `node_child` edge: parent hash, ordinal, child hash, field name.
+    type EdgeRow = (Vec<u8>, i64, Vec<u8>, Option<String>);
+
     /// The `node_child` edge set of each subtree, rendered by hash.
-    fn edges_by_hash(conn: &Connection) -> Vec<(Vec<u8>, i64, Vec<u8>, Option<String>)> {
+    fn edges_by_hash(conn: &Connection) -> Vec<EdgeRow> {
         let mut stmt = conn
             .prepare(
                 "SELECT parent_hash, ordinal, child_hash, field FROM node_child \

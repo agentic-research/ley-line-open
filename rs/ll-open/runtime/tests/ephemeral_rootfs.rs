@@ -102,10 +102,13 @@ fn guest_writes_are_isolated_from_the_immutable_cas_root() {
     assert!(!source.canonical_path.join("guest-created").exists());
 }
 
+/// Rootfs-relative paths with their modes.
+type Modes = Vec<(String, u32)>;
+
 /// Every directory of a tree with its mode, rootfs-relative (`""` is the
 /// root), and every non-directory's path with its mode.
-fn tree_shape(root: &Path) -> (Vec<(String, u32)>, Vec<(String, u32)>) {
-    fn walk(root: &Path, dir: &Path, dirs: &mut Vec<(String, u32)>, rest: &mut Vec<(String, u32)>) {
+fn tree_shape(root: &Path) -> (Modes, Modes) {
+    fn walk(root: &Path, dir: &Path, dirs: &mut Modes, rest: &mut Modes) {
         let relative = dir
             .strip_prefix(root)
             .unwrap()

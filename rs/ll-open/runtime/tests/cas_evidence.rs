@@ -563,7 +563,6 @@ fn a_rejection_displays_as_its_stable_token() {
 fn a_small_order_trust_key_is_refused() {
     let identity = format!("01{}", "00".repeat(31));
     let error = leyline_runtime::cas_evidence::parse_trust_key(identity.as_bytes())
-        .err()
-        .expect("the identity point is refused");
+        .expect_err("the identity point is refused");
     assert!(error.contains("small-order"), "{error}");
 }

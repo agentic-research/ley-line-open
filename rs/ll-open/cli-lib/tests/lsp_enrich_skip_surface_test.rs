@@ -56,7 +56,7 @@ async fn lsp_enrich_no_server_surfaces_skip_reason() {
 
     let pass = LspEnrichmentPass::new();
     let stats = pass
-        .run(&conn, tmp.path(), Some(&[rel.clone()]))
+        .run(&conn, tmp.path(), Some(std::slice::from_ref(&rel)))
         .expect("pass should succeed even when no server is bundled for the language");
 
     // The pass attempted one file, wrote nothing, and recorded WHY.

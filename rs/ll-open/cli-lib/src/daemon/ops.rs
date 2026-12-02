@@ -4255,7 +4255,7 @@ mod tests {
         assert_eq!(r["content"], PROPOSE_A);
         assert_eq!(r["blob_hash"], hex_hash(PROPOSE_A));
         let stamped = ctx
-            .with_read(|conn| crate::store_root::DerivedFrom::read(conn))
+            .with_read(crate::store_root::DerivedFrom::read)
             .unwrap()
             .expect("a parse stamps derived_from");
         assert_eq!(r["store_root"], stamped.store_root.to_string());

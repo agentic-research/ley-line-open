@@ -148,12 +148,11 @@ fn defs(db_path: &Path) -> Vec<String> {
     let mut stmt = conn
         .prepare("SELECT token FROM node_defs ORDER BY token")
         .unwrap();
-    let v = stmt
-        .query_map([], |r| r.get(0))
+
+    stmt.query_map([], |r| r.get(0))
         .unwrap()
         .map(|r| r.unwrap())
-        .collect();
-    v
+        .collect()
 }
 
 fn meta(db_path: &Path, key: &str) -> Option<String> {

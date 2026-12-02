@@ -729,7 +729,7 @@ mod tests {
         // empty bytes (a tempting but wrong optimization).
         let (mut s, _td) = fs_store();
         let h = s.put(&[]).expect("put empty");
-        assert_eq!(h, (&[][..]).hash());
+        assert_eq!(h, [][..].hash());
         let got = s.get(h).expect("get").expect("present");
         assert_eq!(got, b"");
     }

@@ -275,18 +275,6 @@ pub const PROJECTION_SCHEMA_VERSION: &str = "projection-v13";
 /// `wire_format_major_is_pinned`.
 pub const WIRE_FORMAT_MAJOR: u32 = 3;
 
-#[cfg(test)]
-mod pin_tests {
-    /// ADR-0047 M1 retired `tree_root` from two responses (2), and bead
-    /// `ley-line-open-0a18bc` retyped `query` rows (3): each a change on the
-    /// wire, so the major moved. Bumping or reverting it is a deliberate
-    /// edit of this literal and of the history above.
-    #[test]
-    fn wire_format_major_is_pinned() {
-        assert_eq!(super::WIRE_FORMAT_MAJOR, 3);
-    }
-}
-
 /// Earliest schema-client version compatible with this daemon binary.
 /// Consumers compare their embedded schema-client version against this
 /// at handshake time and fail loudly if older.
@@ -307,3 +295,15 @@ pub const BUILD_DATE: &str = match option_env!("LLO_BUILD_DATE") {
     Some(d) => d,
     None => "unspecified",
 };
+
+#[cfg(test)]
+mod pin_tests {
+    /// ADR-0047 M1 retired `tree_root` from two responses (2), and bead
+    /// `ley-line-open-0a18bc` retyped `query` rows (3): each a change on the
+    /// wire, so the major moved. Bumping or reverting it is a deliberate
+    /// edit of this literal and of the history above.
+    #[test]
+    fn wire_format_major_is_pinned() {
+        assert_eq!(super::WIRE_FORMAT_MAJOR, 3);
+    }
+}

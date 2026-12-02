@@ -1534,7 +1534,7 @@ mod tests {
         }
 
         fn is_open(&mut self) -> bool {
-            self.waits % 2 == 0
+            self.waits.is_multiple_of(2)
         }
 
         fn is_tls(&self) -> bool {
@@ -1671,7 +1671,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(guard.admit(Some(registry.clone()), [public]), Ok(()));
         }
-        assert_eq!(guard.seen_public, [registry.clone()]);
+        assert_eq!(guard.seen_public, std::slice::from_ref(&registry));
         assert_eq!(
             guard.admit(Some(registry.clone()), [public, loopback]),
             Err(loopback)

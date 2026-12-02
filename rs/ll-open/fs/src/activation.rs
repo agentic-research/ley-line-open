@@ -454,7 +454,7 @@ mod tests {
     fn activation_counts_every_blob_exactly_on_both_runs() {
         let conn = Connection::open_in_memory().unwrap();
         leyline_ts::schema::create_source_blobs_table(&conn).unwrap();
-        for fill in [b'x', b'y', b'z'] {
+        for fill in *b"xyz" {
             let bytes = vec![fill; 9_000];
             conn.execute(
                 "INSERT INTO source_blobs (blob_hash, blob_bytes) VALUES (?1, ?2)",

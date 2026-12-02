@@ -155,7 +155,8 @@ fn worker_exit_is_observable_and_run_root_is_removed() {
         )
         .expect("worker readiness");
     let status = backend
-        .wait_for_completion("native-run-01")
+        .wait_outcome("native-run-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion");
     assert!(matches!(
         status,
@@ -180,7 +181,8 @@ fn failed_worker_is_reported_and_cleaned() {
         )
         .expect("worker readiness");
     let status = backend
-        .wait_for_completion("native-run-01")
+        .wait_outcome("native-run-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion");
     match status {
         leyline_runtime::BackendRunStatus::Failed(error) => {
@@ -223,7 +225,8 @@ fn a_cancel_after_observed_failure_is_a_no_op() {
             .expect("worker readiness");
         assert!(matches!(
             backend
-                .wait_for_completion("native-run-01")
+                .wait_outcome("native-run-01")
+                .map(|outcome| outcome.status)
                 .expect("worker completion"),
             leyline_runtime::BackendRunStatus::Failed(_)
         ));
@@ -318,7 +321,8 @@ fn native_cleanup_restores_guest_created_permissions() {
         )
         .expect("worker readiness");
     backend
-        .wait_for_completion("native-run-01")
+        .wait_outcome("native-run-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion");
     assert_eq!(fs::read_dir(runs).expect("runs").count(), 0);
 }

@@ -160,7 +160,10 @@ fn a_delegated_root_places_the_worker_in_a_run_cgroup_carrying_each_ceiling() {
         )
         .expect("start");
     assert!(matches!(
-        backend.wait_for_completion(run_id).expect("complete"),
+        backend
+            .wait_outcome(run_id)
+            .map(|outcome| outcome.status)
+            .expect("complete"),
         BackendRunStatus::Succeeded
     ));
 
@@ -218,7 +221,10 @@ fn a_delegated_root_enforces_pids_and_its_teardown_kills_what_left_the_group() {
             leyline_runtime::RunConnections::none(),
         )
         .expect("start");
-    let _ = backend.wait_for_completion(run_id).expect("complete");
+    let _ = backend
+        .wait_outcome(run_id)
+        .map(|outcome| outcome.status)
+        .expect("complete");
 
     let events = fs::read_to_string(&out).expect("pids.events");
     let refused: u64 = events

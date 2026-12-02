@@ -184,7 +184,8 @@ fn backend_removes_the_run_root_when_a_worker_exits() {
         .path();
     fs::write(run_root.join("control"), b"exit\n").expect("release worker");
     let completion = backend
-        .wait_for_completion("run-backend-01")
+        .wait_outcome("run-backend-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion");
     assert!(matches!(completion, BackendRunStatus::Succeeded));
 
@@ -208,7 +209,8 @@ fn backend_reports_a_nonzero_worker_exit_as_failed() {
         )
         .expect("ready worker");
     let completion = backend
-        .wait_for_completion("run-backend-01")
+        .wait_outcome("run-backend-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion");
     match completion {
         BackendRunStatus::Failed(error) => {
@@ -249,7 +251,7 @@ fn a_failed_run_reports_its_terminal_event_and_what_the_guest_printed() {
         )
         .expect("ready worker");
     let outcome = backend
-        .wait_for_outcome("run-backend-01")
+        .wait_outcome("run-backend-01")
         .expect("worker completion");
     let output = outcome.output.clone().expect("typed guest output");
     assert!(output.untrusted);
@@ -350,7 +352,8 @@ fn a_reported_event_cannot_carry_control_bytes() {
     assert_eq!(reported.detail, "\u{FFFD}[31mx");
     fs::write(&root, b"go\n").expect("release the worker");
     let BackendRunStatus::Failed(error) = backend
-        .wait_for_completion("run-backend-01")
+        .wait_outcome("run-backend-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion")
     else {
         panic!("expected a failed run");
@@ -386,7 +389,8 @@ fn a_failed_run_keeps_only_the_tail_of_a_large_output() {
         )
         .expect("ready worker");
     let BackendRunStatus::Failed(error) = backend
-        .wait_for_completion("run-backend-01")
+        .wait_outcome("run-backend-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion")
     else {
         panic!("expected a failed run");
@@ -495,7 +499,8 @@ fn a_cancel_after_observed_failure_is_a_no_op() {
             .expect("ready worker");
         assert!(matches!(
             backend
-                .wait_for_completion("run-backend-01")
+                .wait_outcome("run-backend-01")
+                .map(|outcome| outcome.status)
                 .expect("worker completion"),
             BackendRunStatus::Failed(_)
         ));
@@ -668,7 +673,8 @@ fn backend_enforces_the_wall_clock_limit_and_cleans_up() {
         )
         .expect("ready worker");
     let completion = backend
-        .wait_for_completion("run-backend-01")
+        .wait_outcome("run-backend-01")
+        .map(|outcome| outcome.status)
         .expect("worker completion");
 
     assert_eq!(run_root_count(&ephemeral_root), 0);
@@ -2077,4 +2083,103 @@ fn a_cancel_queued_while_a_start_fails_reports_its_unremovable_run_root() {
             .contains(&remaining.path().display().to_string()),
         "{error:?}"
     );
+}
+
+/// A wait on a cancelled run ends only once the cancel has signalled and
+/// reaped the worker (bead `ley-line-open-bd90b4`, re-review C2). The
+/// cancel is paused after it took the run and before the signal (a
+/// `test-support` hook): a wait already blocked and one begun during the
+/// pause both wait, with the worker alive; once the cancel goes on, each
+/// returns with the worker already reaped.
+#[test]
+fn a_wait_on_a_cancelled_run_ends_only_after_the_worker_is_reaped() {
+    use leyline_runtime::backends::libkrun::backend::StartPoint;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::mpsc;
+    let _serial = common::serial();
+    let fixture = TempDir::new().expect("fixture");
+    let pid_file = fixture.path().join("worker.pid");
+    let (backend, _runs) = backend_with_worker(
+        &fixture,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nIFS= read -r _\nprintf '%s\\n' '{{\"type\":\"ready\",\"run_id\":\"run-backend-01\"}}' >&2\nexec /usr/bin/tail -f /dev/null\n",
+            pid_file.display()
+        ),
+    );
+    let (claimed_tx, claimed) = mpsc::channel();
+    let (resume_tx, resume) = mpsc::channel::<()>();
+    let resume = StdMutex::new(resume);
+    let backend = Arc::new(backend.with_start_hook(move |point| {
+        if point == StartPoint::CancelClaimed {
+            let _ = claimed_tx.send(());
+            let _ = resume.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        }
+    }));
+    backend
+        .start(
+            &request(),
+            ServedWorkspaces::none(),
+            leyline_runtime::RunConnections::none(),
+        )
+        .expect("ready worker");
+    let worker: libc::pid_t = fs::read_to_string(&pid_file)
+        .expect("the worker's pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    let wait = |backend: &Arc<KrunWorkerBackend>| {
+        let backend = Arc::clone(backend);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Backend::wait_outcome(&*backend, "run-backend-01"));
+        });
+        rx
+    };
+    let first = wait(&backend);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while backend.blocked_waits() < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first wait never blocked"
+        );
+        std::thread::yield_now();
+    }
+    let canceller = Arc::clone(&backend);
+    let cancelled = std::thread::spawn(move || Backend::cancel(&*canceller, "run-backend-01"));
+    claimed
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the cancel took the run");
+    let late = wait(&backend);
+    // EVENT: both waits are blocked, or the late one returned early.
+    while backend.blocked_waits() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the late wait never blocked"
+        );
+        if let Ok(early) = late.try_recv() {
+            panic!("a wait begun during the cancel returned before the signal: {early:?}");
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(backend.blocked_waits(), 2);
+    assert!(matches!(first.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    // SAFETY: a liveness probe of the worker this test's backend spawned.
+    assert_eq!(unsafe { libc::kill(worker, 0) }, 0, "the worker is alive");
+    resume_tx.send(()).unwrap();
+
+    for wait in [first, late] {
+        let error = wait
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the wait ends with the cancel")
+            .expect_err("a cancelled run publishes no completion");
+        assert!(error.detail.contains("run-backend-01"), "{error}");
+        // Reaped before the wait returned.
+        // SAFETY: a liveness probe of the worker this test's backend spawned.
+        assert_ne!(
+            unsafe { libc::kill(worker, 0) },
+            0,
+            "the worker outlived the wait"
+        );
+    }
+    assert!(cancelled.join().unwrap().expect("cancel"));
 }

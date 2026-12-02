@@ -46,7 +46,7 @@ use conformance::{GrantSpec, GuestResolver, Observed, Waitable, alive, spec_and_
 
 impl Waitable for NativeWorkerBackend {
     fn wait(&self, run_id: &str) -> Result<BackendRunStatus, ExecutionError> {
-        self.wait_for_completion(run_id)
+        leyline_runtime::Backend::wait_outcome(self, run_id).map(|outcome| outcome.status)
     }
 }
 

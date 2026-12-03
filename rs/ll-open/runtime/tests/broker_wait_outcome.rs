@@ -1075,3 +1075,85 @@ fn a_wait_that_loses_a_normal_end_to_a_poll_is_not_told_cancelled() {
     assert_ne!(error.code, ErrorCode::Cancelled, "{error}");
     assert_eq!(error.code, ErrorCode::InvalidSpec, "{error}");
 }
+
+/// A start that fails after replacing the run id's record puts the
+/// previous record back (`RestoreInstance`): a fresh id that never started
+/// leaves nothing to await, and a run cancelled before a failed restart is
+/// still collectable, with its cancel (bead ley-line-open-b66529).
+#[test]
+fn a_failed_start_puts_the_previous_record_back() {
+    let gated = Gated::default();
+    let brokered = Brokered::without_broker(gated.clone());
+    let start = |run_id: &str| {
+        brokered.start(
+            &request(run_id, None),
+            ServedWorkspaces::none(),
+            RunConnections::none(),
+        )
+    };
+    let fail_next = || {
+        let (_entered, release) = gated.fail_next_start();
+        release.send(()).expect("the start is released at once");
+    };
+
+    // Nothing before: nothing after. The wait is refused by this layer, not
+    // passed on to a backend that never heard of the run.
+    fail_next();
+    start("run-never").expect_err("the start fails");
+    let refused = brokered.wait_outcome("run-never").unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidSpec, "{refused}");
+    assert!(refused.detail.contains("not awaitable here"), "{refused}");
+
+    // A cancelled run, then a failed restart of its id: the cancelled
+    // record is back, so a wait still collects the cancel.
+    start("run-cancelled").expect("first start");
+    assert!(brokered.cancel("run-cancelled").expect("cancel"));
+    fail_next();
+    start("run-cancelled").expect_err("the restart fails");
+    let outcome = brokered
+        .wait_outcome("run-cancelled")
+        .expect("the cancelled run is still collectable");
+    let BackendRunStatus::Failed(error) = &outcome.status else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(error.code, ErrorCode::Cancelled, "{error}");
+}
+
+/// `take_connections` collects a finished run: its record goes, so a later
+/// wait is refused by this layer. A record a waiter holds is kept, so the id
+/// cannot start again under the waiter (bead ley-line-open-b66529).
+#[test]
+fn collecting_a_run_drops_its_record_unless_a_waiter_holds_it() {
+    let gated = Gated::default();
+    let brokered = Arc::new(Brokered::without_broker(gated.clone()));
+    let start = |run_id: &str| {
+        brokered.start(
+            &request(run_id, None),
+            ServedWorkspaces::none(),
+            RunConnections::none(),
+        )
+    };
+
+    start("run-collected").expect("start");
+    gated.end("run-collected", BackendRunStatus::Succeeded);
+    assert_eq!(brokered.take_connections("run-collected"), None);
+    let refused = brokered.wait_outcome("run-collected").unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidSpec, "{refused}");
+    assert!(refused.detail.contains("not awaitable here"), "{refused}");
+
+    start("run-held").expect("start");
+    let blocked = gated.on_block();
+    let waiter = Arc::clone(&brokered);
+    let (tx, waited) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(waiter.wait_outcome("run-held"));
+    });
+    blocked.recv_timeout(BOUND).expect("the wait blocks");
+    assert_eq!(brokered.take_connections("run-held"), None);
+    let refused = start("run-held").unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ResourceConflict, "{refused}");
+    assert!(refused.detail.contains("still awaited"), "{refused}");
+    gated.end("run-held", BackendRunStatus::Succeeded);
+    let outcome = waited.recv_timeout(BOUND).unwrap().expect("its outcome");
+    assert_eq!(outcome.status, BackendRunStatus::Succeeded);
+}

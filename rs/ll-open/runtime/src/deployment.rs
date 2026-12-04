@@ -119,6 +119,11 @@ pub enum BackendDeployment {
         config: KrunWorkerConfig,
         /// ADR-0044 read freshness of a workspace share.
         workspace: WorkspaceFreshness,
+        /// The directory of provisioned guestState namespaces, given to
+        /// `KrunWorkerBackend::with_persistent_state_root` and to the
+        /// connection broker's config, as `--persistent-state-root` is.
+        /// `None` grants no persistent state.
+        persistent_state_root: Option<PathBuf>,
     },
 }
 
@@ -219,6 +224,7 @@ fn deployment(
         },
         BackendSettings::MicroVm {
             devices,
+            persistent_state_root,
             tsi_hijack_inet,
             workspace,
         } => BackendDeployment::MicroVm {
@@ -236,6 +242,7 @@ fn deployment(
                 changed: Duration::from_millis(workspace.changed_ttl_ms),
                 window: Duration::from_millis(workspace.change_window_ms),
             },
+            persistent_state_root: persistent_state_root.as_ref().map(PathBuf::from),
         },
     };
     let cas = match &doc.cas {
@@ -346,7 +353,42 @@ pub fn check_execution_host(deployment: &ExecutionDeployment) -> HostCheck {
             }
         }
         BackendDeployment::Native { .. } => {}
-        BackendDeployment::MicroVm { config, .. } => {
+        BackendDeployment::MicroVm {
+            config,
+            persistent_state_root,
+            ..
+        } => {
+            // The rule every run's guestState admission applies to the
+            // root, checked here once so a bad root fails the deployment
+            // rather than each run (bead ley-line-open-94af9f).
+            if let Some(root) = persistent_state_root {
+                if let Err(refusal) = crate::backends::libkrun::confinement::check_state_root(root)
+                {
+                    refuse(host_refusal(
+                        "backend.microVm.persistentStateRoot",
+                        format!(
+                            "{}: {refusal} (checked as uid {}; run --check-config as the \
+                             daemon's user)",
+                            root.display(),
+                            // SAFETY: geteuid reads the calling process's effective user ID.
+                            unsafe { libc::geteuid() }
+                        ),
+                    ));
+                }
+                if let Some((name, other)) =
+                    state_root_conflict(root, &deployment.state_root_neighbours())
+                {
+                    refuse(ConfigRefusal::new(
+                        "backend.microVm.persistentStateRoot",
+                        Reason::StateRootOverlaps,
+                        format!(
+                            "the persistent state root {} and {name} {} overlap on this host",
+                            root.display(),
+                            other.display()
+                        ),
+                    ));
+                }
+            }
             for device in &config.devices {
                 if !device.exists() {
                     refuse(host_refusal(
@@ -487,6 +529,114 @@ fn host_spelling(path: &Path) -> String {
         text.nfc().collect::<String>().to_lowercase()
     } else {
         text
+    }
+}
+
+/// How a persistent state root must stand to another directory the daemon
+/// owns (bead ley-line-open-94af9f).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateRootRelation {
+    /// Disjoint: neither equal to, beneath, nor above the other. A namespace
+    /// under the state root is mounted writable at a guest's `/data`, so a
+    /// shared directory would let a signed `guestState` name reach CAS
+    /// objects, another run's rootfs or the served tree.
+    Disjoint,
+    /// Not equal to and not above the other (the state root may lie beneath
+    /// it): the state directory, beneath which LLO keeps its own state and,
+    /// under `cas.volume`, the CAS volume.
+    NotContaining,
+}
+
+/// The first of `others` the state root `root` stands wrongly to, once
+/// every path is named as the host names it (symlinks resolved, and on macOS
+/// case and Unicode normalization folded), as `(name, path)`. One rule for
+/// `backend.microVm.persistentStateRoot` (the host check) and for
+/// `--persistent-state-root` (daemon start).
+pub fn state_root_conflict<'a>(
+    root: &Path,
+    others: &[(&'a str, &'a Path, StateRootRelation)],
+) -> Option<(&'a str, &'a Path)> {
+    let root_spelling = host_spelling(root);
+    let beneath = |x: &str, y: &str| x.strip_prefix(y).is_some_and(|r| r.starts_with('/'));
+    others.iter().find_map(|(name, other, relation)| {
+        let other_spelling = host_spelling(other);
+        let contains = root_spelling == other_spelling || beneath(&other_spelling, &root_spelling);
+        let conflict = match relation {
+            StateRootRelation::Disjoint => contains || beneath(&root_spelling, &other_spelling),
+            StateRootRelation::NotContaining => contains,
+        };
+        conflict.then_some((*name, *other))
+    })
+}
+
+/// Give the microVM backend and the connection broker the one persistent
+/// state root: the backend mounts its namespaces, and the broker refuses an
+/// endpoint beneath it. Both or neither, so a daemon cannot grant `/data`
+/// while its broker stops refusing endpoints under it (bead
+/// ley-line-open-94af9f).
+pub fn with_persistent_state_root(
+    backend: crate::backends::libkrun::backend::KrunWorkerBackend,
+    broker: Option<crate::BrokerConfig>,
+    root: Option<&Path>,
+) -> (
+    crate::backends::libkrun::backend::KrunWorkerBackend,
+    Option<crate::BrokerConfig>,
+) {
+    match root {
+        Some(root) => (
+            backend.with_persistent_state_root(root.to_path_buf()),
+            broker.map(|config| config.with_persistent_state_root(root)),
+        ),
+        None => (backend, broker),
+    }
+}
+
+impl ExecutionDeployment {
+    /// The other directories a persistent state root must stand apart from,
+    /// as the host check and daemon start compare them.
+    pub fn state_root_neighbours(&self) -> Vec<(&str, &Path, StateRootRelation)> {
+        let mut out = vec![
+            ("the CAS root", self.cas_root(), StateRootRelation::Disjoint),
+            ("the run root", self.run_root(), StateRootRelation::Disjoint),
+            (
+                "the state directory",
+                self.state_dir.as_path(),
+                StateRootRelation::NotContaining,
+            ),
+        ];
+        if let Some(source) = &self.source {
+            out.push((
+                "the source tree",
+                source.path.as_path(),
+                StateRootRelation::Disjoint,
+            ));
+        }
+        out
+    }
+
+    /// The microVM backend this deployment names, and `broker`, both given
+    /// the deployment's persistent state root (see
+    /// [`with_persistent_state_root`]). `None` for a native deployment.
+    pub fn microvm_backend(
+        &self,
+        broker: Option<crate::BrokerConfig>,
+    ) -> Option<(
+        crate::backends::libkrun::backend::KrunWorkerBackend,
+        Option<crate::BrokerConfig>,
+    )> {
+        let BackendDeployment::MicroVm {
+            config,
+            persistent_state_root,
+            ..
+        } = &self.backend
+        else {
+            return None;
+        };
+        Some(with_persistent_state_root(
+            crate::backends::libkrun::backend::KrunWorkerBackend::new(config.clone()),
+            broker,
+            persistent_state_root.as_deref(),
+        ))
     }
 }
 
@@ -760,6 +910,167 @@ mod tests {
                 check.refusals
             );
         }
+    }
+
+    /// `backend.microVm.persistentStateRoot` meets the rule a run's
+    /// guestState admission applies (`check_state_root`), checked once at
+    /// the host check: a missing root and one another user could write are
+    /// refused by field; a private directory passes (bead
+    /// ley-line-open-94af9f).
+    #[test]
+    fn the_persistent_state_root_meets_the_admission_rule() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let check_with = |root: &Path| {
+            let doc = format!(
+                r#"{{"apiVersion": "config.leyline/v1", "kind": "ExecutionDaemonConfig",
+                "cas": {{"directory": {{"root": "/cas", "runRoot": "/runs"}}}},
+                "worker": {{"path": "/worker"}}, "catalog": "/catalog.json",
+                "evidence": {{"unverified": {{}}}},
+                "backend": {{"microVm": {{"persistentStateRoot": "{}"}}}}}}"#,
+                root.display()
+            );
+            let d = resolve_execution_deployment(doc.as_bytes(), Syntax::Json, &host(Os::MacOs))
+                .unwrap();
+            let BackendDeployment::MicroVm {
+                persistent_state_root,
+                ..
+            } = &d.backend
+            else {
+                panic!("a microVm document resolves to the microVm backend");
+            };
+            assert_eq!(persistent_state_root.as_deref(), Some(root));
+            check_execution_host(&d)
+                .refusals
+                .into_iter()
+                .filter(|r| r.field == "backend.microVm.persistentStateRoot")
+                .map(|r| r.message)
+                .collect::<Vec<_>>()
+        };
+
+        let missing = check_with(&state);
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(
+            missing[0].contains("cannot resolve the state root"),
+            "{missing:?}"
+        );
+
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let shared = check_with(&state);
+        assert_eq!(shared.len(), 1, "{shared:?}");
+        assert!(shared[0].contains("writable by no one else"), "{shared:?}");
+
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(check_with(&state), Vec::<String>::new());
+
+        // A file is not a root.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let not_dir = check_with(&file);
+        assert!(not_dir[0].contains("must be a directory"), "{not_dir:?}");
+    }
+
+    /// The state root stands apart from the CAS root and the run root as
+    /// the host names them: equal, beneath and above, each through a
+    /// symlinked spelling the resolver's spelling check accepts, are
+    /// refused by field (bead ley-line-open-94af9f).
+    #[test]
+    fn the_persistent_state_root_is_apart_from_the_cas_and_run_roots_on_the_host() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let cas = top.join("srv/cas");
+        let runs = top.join("srv/runs");
+        for d in [&cas, &runs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for d in [&top.join("srv"), &cas, &runs] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::os::unix::fs::symlink(top.join("srv"), top.join("alias")).unwrap();
+        let overlap = |root: &Path| {
+            let doc = format!(
+                r#"{{"apiVersion": "config.leyline/v1", "kind": "ExecutionDaemonConfig",
+                "cas": {{"directory": {{"root": "{}", "runRoot": "{}"}}}},
+                "worker": {{"path": "/w"}}, "catalog": "/c", "evidence": {{"unverified": {{}}}},
+                "backend": {{"microVm": {{"persistentStateRoot": "{}"}}}}}}"#,
+                cas.display(),
+                runs.display(),
+                root.display()
+            );
+            let d = resolve_execution_deployment(doc.as_bytes(), Syntax::Json, &host(Os::Linux))
+                .unwrap_or_else(|e| {
+                    panic!("{}: the spelling check accepts it: {e}", root.display())
+                });
+            check_execution_host(&d)
+                .refusals
+                .into_iter()
+                .filter(|r| r.reason == Reason::StateRootOverlaps)
+                .map(|r| r.message)
+                .collect::<Vec<_>>()
+        };
+        let alias = top.join("alias");
+        for (root, what) in [
+            (alias.join("cas"), "the CAS root"),
+            (alias.join("cas/guest"), "the CAS root"),
+            (alias.clone(), "the CAS root"),
+            (alias.join("runs"), "the run root"),
+            (alias.join("runs/guest"), "the run root"),
+        ] {
+            if let Some(parent) = root.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let _ = std::fs::create_dir(&root);
+            let refused = overlap(&root);
+            assert_eq!(refused.len(), 1, "{}: {refused:?}", root.display());
+            assert!(refused[0].contains(what), "{}: {refused:?}", root.display());
+        }
+        let apart = top.join("guest-state");
+        std::fs::create_dir(&apart).unwrap();
+        assert_eq!(overlap(&apart), Vec::<String>::new());
+    }
+
+    /// The deployment gives the backend and the broker the one root: the
+    /// backend mounts its namespaces, the broker refuses endpoints beneath
+    /// it (bead ley-line-open-94af9f).
+    #[test]
+    fn the_backend_and_the_broker_both_carry_the_state_root() {
+        let doc = |root: &str| {
+            format!(
+                r#"{{"apiVersion": "config.leyline/v1", "kind": "ExecutionDaemonConfig",
+                "cas": {{"directory": {{"root": "/srv/cas", "runRoot": "/srv/runs"}}}},
+                "worker": {{"path": "/w"}}, "catalog": "/c", "evidence": {{"unverified": {{}}}},
+                "backend": {{"microVm": {{"persistentStateRoot": {root}}}}}}}"#
+            )
+        };
+        let broker = crate::BrokerConfig::new("/b");
+        let d = resolve_execution_deployment(
+            doc(r#""/var/guest""#).as_bytes(),
+            Syntax::Json,
+            &host(Os::Linux),
+        )
+        .unwrap();
+        let (backend, broker_out) = d.microvm_backend(Some(broker.clone())).unwrap();
+        assert_eq!(
+            backend.persistent_state_root(),
+            Some(Path::new("/var/guest"))
+        );
+        assert_eq!(
+            broker_out,
+            Some(broker.clone().with_persistent_state_root("/var/guest"))
+        );
+
+        let d =
+            resolve_execution_deployment(doc("null").as_bytes(), Syntax::Json, &host(Os::Linux))
+                .unwrap();
+        let (backend, broker_out) = d.microvm_backend(Some(broker.clone())).unwrap();
+        assert_eq!(backend.persistent_state_root(), None);
+        assert_eq!(broker_out, Some(broker));
     }
 
     #[test]

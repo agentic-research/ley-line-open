@@ -1,6 +1,6 @@
 {
   "version": "cloister/confinement/v1",
-  "description": "confinement/v1 README §6 `guestPort`: a §6 grant presented to a guest workload as TCP on the guest's loopback (ADR-0046 Q7, ley-line-open-be3711). `cases` pin canonicalization and confinementDigest; every `rejects` input is refused by the parser, and by the schema where `schemaRefuses` is true.",
+  "description": "confinement/v1 README §6 `guestPort` and `guestPath`: a §6 grant presented to a guest workload as TCP on the guest's loopback (ADR-0046 Q7, ley-line-open-be3711) or as a UNIX socket at a guest path (ley-line-open-db2172). `cases` pin canonicalization and confinementDigest; every `rejects` input is refused by the parser, and by the schema where `schemaRefuses` is true.",
   "cases": [
     {
       "name": "connect-guest-port",
@@ -78,6 +78,101 @@
       },
       "canonical": "{\n  \"unixSocket\": {\n    \"allow\": [\n      \"/run/llo/conn/db.sock\",\n      {\n        \"mode\": \"bind\",\n        \"path\": \"/run/llo/conn/api.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
       "confinementDigest": "blake3-256:993bedb680ea912c51f8b29c4269f482af465e3341f9b7b028c6e54eba3a309f"
+    },
+    {
+      "name": "connect-guest-path",
+      "description": "A dial presented as a UNIX socket: the workload connects to guestPath and reaches whatever listens at path. The object form, mode connect.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/db.sock"
+            }
+          ]
+        }
+      },
+      "canonical": "{\n  \"unixSocket\": {\n    \"allow\": [\n      {\n        \"guestPath\": \"/run/db.sock\",\n        \"mode\": \"connect\",\n        \"path\": \"/run/llo/conn/db.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:04e93d61626386bfc9051a0f5e1a1e430a1090065bc0c3bdaab61cf2f60486f9"
+    },
+    {
+      "name": "bind-guest-path",
+      "description": "A serve presented as a UNIX socket: a host peer connecting to path reaches the workload's listener at guestPath.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/api.sock",
+              "mode": "bind",
+              "guestPath": "/tmp/api.sock"
+            }
+          ]
+        }
+      },
+      "canonical": "{\n  \"unixSocket\": {\n    \"allow\": [\n      {\n        \"guestPath\": \"/tmp/api.sock\",\n        \"mode\": \"bind\",\n        \"path\": \"/run/llo/conn/api.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:3d235c2c700b884800abfd0a9aa6cc1eba20b189d85db0269f7e467eec2045c7"
+    },
+    {
+      "name": "guest-port-and-guest-path-keep-document-order",
+      "description": "One grant of each presentation. §6 grants are not sorted: their order is part of the document, as the microVM tier's vsock ports derive from it.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/db.sock"
+            },
+            {
+              "path": "/run/llo/conn/api.sock",
+              "mode": "bind",
+              "guestPort": 8080
+            }
+          ]
+        }
+      },
+      "canonical": "{\n  \"unixSocket\": {\n    \"allow\": [\n      {\n        \"guestPath\": \"/run/db.sock\",\n        \"mode\": \"connect\",\n        \"path\": \"/run/llo/conn/db.sock\"\n      },\n      {\n        \"guestPort\": 8080,\n        \"mode\": \"bind\",\n        \"path\": \"/run/llo/conn/api.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:6370e9f1069ce9492354ec57796c785c81ddebe91bd44c64e83313672d446586"
+    },
+    {
+      "name": "guest-path-at-107-bytes",
+      "description": "The longest guestPath: 107 bytes, a Linux sun_path less its NUL. One byte more is the reject guest-path-too-long.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      },
+      "canonical": "{\n  \"unixSocket\": {\n    \"allow\": [\n      {\n        \"guestPath\": \"/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n        \"mode\": \"connect\",\n        \"path\": \"/run/llo/conn/db.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:aca24d647e04f2be5145719b9ab6d0aaf9a35262490ea39448c48dfe9c6a1a4b"
+    },
+    {
+      "name": "guest-path-dot-prefixed-components",
+      "description": "Components that start with dots are names, not `.` or `..`.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/.x/...sock"
+            }
+          ]
+        }
+      },
+      "canonical": "{\n  \"unixSocket\": {\n    \"allow\": [\n      {\n        \"guestPath\": \"/run/.x/...sock\",\n        \"mode\": \"connect\",\n        \"path\": \"/run/llo/conn/db.sock\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:3fb9c44989a2feb4f24160cb82529b4197cce0512a7226ccc88e41a685af68cd"
     }
   ],
   "rejects": [
@@ -217,6 +312,216 @@
               "path": "/run/llo/conn/api.sock",
               "mode": "bind",
               "guestPort": 13306
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "guest-port-and-guest-path",
+      "description": "A grant carries one guest address, never both.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/db.sock",
+              "guestPort": 13306
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "connect-bind-with-guest-path",
+      "description": "One guest socket cannot be both the presentation's listener and the workload's.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect-bind",
+              "guestPath": "/run/db.sock"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "guest-path-relative",
+      "description": "guestPath is absolute.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "run/db.sock"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "guest-path-dot-dot",
+      "description": "guestPath has no `.` or `..` component.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/../db.sock"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "guest-path-dot",
+      "description": "guestPath has no `.` or `..` component.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/./db.sock"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "guest-path-empty-component",
+      "description": "guestPath has no empty component.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run//db.sock"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "guest-path-trailing-slash",
+      "description": "guestPath names one socket, not a directory.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "guest-path-outside-the-portable-set",
+      "description": "guestPath components use the POSIX portable filename characters only.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/db:1.sock"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "guest-path-too-long",
+      "description": "guestPath fits a Linux sun_path: at most 107 bytes.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "guest-path-not-a-string",
+      "description": "guestPath is text.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "socket-path-leading-dot-dot",
+      "description": "A §6 path whose first component is `..`. The parser always refused it; the schema's AbsolutePath pattern refuses it too since its RE2 rewrite (the lookahead it replaced did not see a leading `..`).",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/../run/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/db.sock"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "one-guest-path-twice",
+      "description": "Two grants presenting one guest path. The schema cannot relate two array items.",
+      "schemaRefuses": false,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run/llo/conn/db.sock",
+              "mode": "connect",
+              "guestPath": "/run/db.sock"
+            },
+            {
+              "path": "/run/llo/conn/api.sock",
+              "mode": "bind",
+              "guestPath": "/run/db.sock"
             }
           ]
         }

@@ -113,9 +113,12 @@ impl ComplexSink for RecordingSink {
 /// shape. Also forwards to a real `CoChangeTracker` so we can assert
 /// the tracker's `edge_count() > 0` post-condition (math-friend §4
 /// mitigation for the `all_edges = &[]` silent-failure mode).
+/// The regions and region pairs of each recorded call.
+type Calls = Vec<(Vec<RegionId>, Vec<(RegionId, RegionId)>)>;
+
 struct RecordingTracker {
     inner: RealTracker,
-    calls: Vec<(Vec<RegionId>, Vec<(RegionId, RegionId)>)>,
+    calls: Calls,
 }
 
 impl RecordingTracker {

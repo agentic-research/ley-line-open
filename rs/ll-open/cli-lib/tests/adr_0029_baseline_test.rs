@@ -494,7 +494,7 @@ fn format_baseline_json(
   "leyline_version": "{version}",
   "measurements": {{
     "f1w_worktree_startup": {{ "p50_ms": {p50}, "p99_ms": {p99}, "iterations": {iters}, "repo_size_mb": {repo_mb} }},
-    "f2w_worktree_storage_per_agent_mb": {f2},
+    "f2w_worktree_storage_per_agent_mb": {f2_mb:.2},
     "f3w_worktree_out_of_scope_readable": {f3},
     "f4w_worktree_bytes_loaded_per_3_subtree_bead": {f4},
     "f5w_worktree_diff_blake3": "{f5_hash}"
@@ -509,7 +509,6 @@ fn format_baseline_json(
         p99 = f1.p99_ms,
         iters = f1.iterations,
         repo_mb = f1.repo_size_mb,
-        f2 = format!("{:.2}", f2_mb),
         f3 = f3_readable,
         f4 = f4_bytes,
         f5_hash = f5.diff_blake3_hex,

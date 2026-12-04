@@ -474,7 +474,7 @@ mod tests {
         let hvs_a = &hvs_by_group["tight_clones"];
         let unique_a: std::collections::HashSet<&Hypervector> = hvs_a.iter().collect();
         assert!(
-            unique_a.len() >= 1,
+            !unique_a.is_empty(),
             "tight_clones must produce at least 1 unique HV",
         );
         // Cluster cohesion: every pair of tight clones has distance much
@@ -495,7 +495,7 @@ mod tests {
         let hvs_b = &hvs_by_group["type3_one_extra_stmt"];
         let unique_b: std::collections::HashSet<&Hypervector> = hvs_b.iter().collect();
         assert!(
-            unique_b.len() >= 1,
+            !unique_b.is_empty(),
             "type3 family must produce at least 1 unique HV: got {}",
             unique_b.len(),
         );

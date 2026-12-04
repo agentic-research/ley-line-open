@@ -5,8 +5,8 @@ each line here names the bead that owns it, and a bead's acceptance criteria are
 the definition of done. When a bead closes or the plan changes, update this file
 in the same pull request.
 
-Last updated: 2026-11-27, for the v0.32.0 release (cut from the
-`integration` commit `3b1f06a1`).
+Last updated: 2026-12-03, for the v0.33.0 release (cut from the
+`integration` commit `cf4db5ad`).
 
 ## v1.0: single host, portable
 
@@ -35,7 +35,7 @@ Out of v1: the remote or multi-host store (`a7b9d9`), blob-mapped guest reads
 ## Order of work
 
 **Now**
-v0.33.0 is the next release. Its work:
+v0.34.0 is the next release. Its work:
 
 - ADR-0046 Slice 1, the remainder (epic `e2c5ce`): the broker's path in the
   deployment configuration document, with `52c177`. Shipped in v0.32.0:
@@ -72,7 +72,7 @@ v0.33.0 is the next release. Its work:
   conflict rule, wire payload, fallback). v0.31.0's line merge refuses
   touching edits (ADR-0045 T5 amendment); a construct merge is the intended
   successor that lets two edits to different functions on adjacent lines
-  merge. Design only in v0.33.0; the implementation follows the ADR.
+  merge. Design only in v0.34.0; the implementation follows the ADR.
 - Gap queue group C: `e6b1bb` (a service run with no wall-time ceiling),
   `ee5747` (cleanup checks `Cleaned` under the write lock), `73b3de` (the
   native tier refuses an argument holding NUL before spawn) and C3.
@@ -88,13 +88,13 @@ v0.33.0 is the next release. Its work:
     (#558, #563, #564; see below).
   - **C (execution service).** Shipped in v0.30.0: `7a3109` (#566),
     `1022a8` and `483134` (#569), `9c6a8f` (#578), `9d75c9` (#580). Open for
-    v0.33.0: `e6b1bb`, `ee5747`, `73b3de` and C3 (above), then `e32a50`
+    v0.34.0: `e6b1bb`, `ee5747`, `73b3de` and C3 (above), then `e32a50`
     (duplicate `workspaceInputs`), `e592ef` (cancel of a finished run),
     `f7bcb3` (a worker-event channel the guest cannot write) and `eea8e1` (a
     run's `GuestOutput` on the execution-daemon socket).
   - **D (image import and storage).** Shipped in v0.30.0: `38ff59` (#562),
     D1 (#568), `741388` (#571) and rootfs manifest v2 (#575: `4f08ea`,
-    `faba8f`, `18a7a2`). Open for v0.33.0: `dab663`, `dac894`, `b1418f`.
+    `faba8f`, `18a7a2`). Open for v0.34.0: `dab663`, `dac894`, `b1418f`.
   - **B (guest and libkrun).** Shipped in v0.30.0 (#577): `7410ec`,
     `d4b07f` and `f7f862`, argv and the environment reach the guest init in an
     exec config file (libkrun patch `0013`); `2594af`, init mounts only over a
@@ -225,6 +225,25 @@ an ordinary repository to git, CI, review, editors and build tools.
   still break the build; the gate is the owner's design decision.
 - **Upstream libkrun** (`10feaa`): submit LLO's twelve patches to
   containers/libkrun, on the owner's go-ahead.
+
+## Shipped in v0.33.0 (2026-12-03)
+
+A microVM service keeps state at `/data` and reaches its channels as guest
+UNIX sockets; an embedder blocks on a run's end through `Brokered`; an issuer
+authors and checks execution/v1 messages from JSON. The daemon wire stays
+`wire_format_major` 3; `SCHEMA_VERSION` moves to 0.33.0 with the Go module
+`clients/go/leyline-schema/v0.33.0`. `Backend::wait_outcome` replaces the
+backends' inherent waits, and every resolved microVm `configDigest` changes.
+
+| PR | Change | Bead |
+|---|---|---|
+| #617 | `execution-author` CLI (`spec`, `evidence`, `grant`, `catalog`); workspace runs after one daemon start; CLI traits in tool definitions; DSSE from detached signatures; small-order Ed25519 keys refused; credential-isolation v1 vectors reconciled; the CAS Wasm asset exports `leyline_cas_alloc`, `leyline_cas_free` and `leyline_partition_address`; curve25519-dalek 5.1.0 | `d820db`, `d13576`, `d7d914`, `cb98b9`, `7bc811`, `ce6da0`, `dbacd2`, `caa5d8` |
+| #618 | confinement/v1 `guestState` (one operator-provisioned namespace at `/data`, one VM at a time) and §6 `guestPath` (a channel as a guest UNIX socket); libkrun patches `0017` and `0018`; nono's network fallback refused unless complete | `e0e595`, `db2172`, `416b14` |
+| #619 | `execution-author grant` checks a grant's connections before signing | `bdb202` |
+| #620 | `Backend::wait_outcome`: a blocking wait that ends a run through `Brokered` (broker drained, endpoint released, connections returned) | `bd90b4` |
+| #621 | `backend.microVm.persistentStateRoot` in the execution deployment configuration | `94af9f` |
+| #623 | Every `broker_control` test holds the shared serial lock, ending its Linux `Text file busy` flake | `fb9dc6` |
+| #622 | `task clippy` lints test, bench and example code (`--all-targets`), so `task ci` lints every target on macOS and Linux | `559d54` |
 
 ## Shipped in v0.32.0 (2026-11-27)
 

@@ -95,7 +95,7 @@ pub trait Waitable: Backend {
 /// A backend wrapped so a row can wait for completion by EVENT and the
 /// service still projects it through its ordinary `poll`.
 ///
-/// The backends' own `wait_for_completion` consumes the terminal status the
+/// The backends' own `Backend::wait_outcome` consumes the terminal status the
 /// service's `poll` would read, so calling it directly would leave the run
 /// `Running` forever. [`Observed::settle`] waits, keeps the status, and hands
 /// it to the next `poll` — the service's projection runs unchanged.

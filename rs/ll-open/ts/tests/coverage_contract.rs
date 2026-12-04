@@ -72,10 +72,10 @@ const NOT_YET_COVERED: &[&str] = &[
 ];
 
 fn contracts() -> Vec<Contract> {
-    let mut out: Vec<Contract> = Vec::new();
-    out.push(Contract {
-        lang_name: "go",
-        fixture: r#"package main
+    vec![
+        Contract {
+            lang_name: "go",
+            fixture: r#"package main
 
 import "fmt"
 
@@ -93,23 +93,23 @@ func caller() {
     Publish(TopicFoo)
 }
 "#,
-        expect_def: &[
-            ("function declaration", "Publish"),
-            ("method declaration (bare)", "Render"),
-            ("method declaration (qualified dual-emit)", "Widget.Render"),
-            ("type declaration", "Widget"),
-        ],
-        ledgered_absent: &[
-            ("package-level const", "TopicFoo", "ley-line-open-651909"),
-            ("package-level var", "packageVar", "ley-line-open-651909"),
-        ],
-    });
-    out.push(Contract {
-        // HCL's contracted algebra is ref-only: typed cross-language
-        // locators for Terraform variables and module sources. The
-        // dedicated test below pins the exact ref set and negative cases.
-        lang_name: "hcl",
-        fixture: r#"variable "DATABASE_URL" {
+            expect_def: &[
+                ("function declaration", "Publish"),
+                ("method declaration (bare)", "Render"),
+                ("method declaration (qualified dual-emit)", "Widget.Render"),
+                ("type declaration", "Widget"),
+            ],
+            ledgered_absent: &[
+                ("package-level const", "TopicFoo", "ley-line-open-651909"),
+                ("package-level var", "packageVar", "ley-line-open-651909"),
+            ],
+        },
+        Contract {
+            // HCL's contracted algebra is ref-only: typed cross-language
+            // locators for Terraform variables and module sources. The
+            // dedicated test below pins the exact ref set and negative cases.
+            lang_name: "hcl",
+            fixture: r#"variable "DATABASE_URL" {
   default = "postgres://localhost/app"
 }
 
@@ -126,12 +126,12 @@ resource "aws_instance" "web" {
   source = "resource-source-must-not-emit"
 }
 "#,
-        expect_def: &[],
-        ledgered_absent: &[],
-    });
-    out.push(Contract {
-        lang_name: "typescript",
-        fixture: r#"import { z } from "zod";
+            expect_def: &[],
+            ledgered_absent: &[],
+        },
+        Contract {
+            lang_name: "typescript",
+            fixture: r#"import { z } from "zod";
 
 export function plainFn(): void {}
 
@@ -151,38 +151,38 @@ export type Alias = Shape;
 
 export enum Mode { A, B }
 "#,
-        expect_def: &[
-            ("function declaration", "plainFn"),
-            ("const arrow-function binding", "arrowFn"),
-            ("class declaration", "Widget"),
-            ("method definition", "render"),
-            ("interface declaration", "Shape"),
-            ("type alias", "Alias"),
-            ("enum declaration", "Mode"),
-        ],
-        ledgered_absent: &[
-            (
-                "const non-function binding (object/schema)",
-                "schema",
-                "ley-line-open-06aebb (measured immaterial on 0day; reopen if a consumer hits it)",
-            ),
-            (
-                "const non-function binding (scalar)",
-                "LIMIT",
-                "ley-line-open-06aebb (measured immaterial on 0day; reopen if a consumer hits it)",
-            ),
-        ],
-    });
-    out.push(Contract {
-        // Reached only via injection from the Markdown block grammar
-        // (ea1e42); contracted here directly against INLINE_LANGUAGE
-        // because the extractor arm is per-node and pure.
-        lang_name: "markdown-inline",
-        fixture: "Calls `PartitionSpec::address` and plain *emphasis* and [a link](https://x).\n",
-        expect_def: &[],
-        ledgered_absent: &[],
-    });
-    out
+            expect_def: &[
+                ("function declaration", "plainFn"),
+                ("const arrow-function binding", "arrowFn"),
+                ("class declaration", "Widget"),
+                ("method definition", "render"),
+                ("interface declaration", "Shape"),
+                ("type alias", "Alias"),
+                ("enum declaration", "Mode"),
+            ],
+            ledgered_absent: &[
+                (
+                    "const non-function binding (object/schema)",
+                    "schema",
+                    "ley-line-open-06aebb (measured immaterial on 0day; reopen if a consumer hits it)",
+                ),
+                (
+                    "const non-function binding (scalar)",
+                    "LIMIT",
+                    "ley-line-open-06aebb (measured immaterial on 0day; reopen if a consumer hits it)",
+                ),
+            ],
+        },
+        Contract {
+            // Reached only via injection from the Markdown block grammar
+            // (ea1e42); contracted here directly against INLINE_LANGUAGE
+            // because the extractor arm is per-node and pure.
+            lang_name: "markdown-inline",
+            fixture: "Calls `PartitionSpec::address` and plain *emphasis* and [a link](https://x).\n",
+            expect_def: &[],
+            ledgered_absent: &[],
+        },
+    ]
 }
 
 /// Parse `fixture` under `lang` and run the real extractor over every

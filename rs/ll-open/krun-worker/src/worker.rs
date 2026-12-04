@@ -45,6 +45,11 @@ pub fn execute_with_ready(
     let run = prepare(options, request)?;
     let vm: PreparedVm<'_> = prepare_vm(&LinkedKrunApi, &run.config)?;
     let ready = run.ready();
+    // Retain the exclusive lease in this process until the VM exits.
+    let guest_state = run.guest_state;
+    if let Some(state) = &guest_state {
+        vm.add_guest_state(state.path())?;
+    }
     if let Some(stream) = run.share {
         vm.add_virtiofs_backend(
             WORKSPACE_TAG,

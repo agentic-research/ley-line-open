@@ -749,7 +749,11 @@ fn the_lifecycle_backend_runs_the_guest_under_the_same_confinement() {
         }
         Err(error) => panic!("native backend did not start the confined guest: {error:?}"),
     }
-    match backend.wait_for_completion(RUN_ID).expect("completion") {
+    match backend
+        .wait_outcome(RUN_ID)
+        .map(|outcome| outcome.status)
+        .expect("completion")
+    {
         BackendRunStatus::Succeeded => {}
         other => panic!(
             "the confined guest reported a violation (or could not run) through the \

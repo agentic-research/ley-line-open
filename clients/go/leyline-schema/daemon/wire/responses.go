@@ -65,6 +65,12 @@ type StatusResponse struct {
 	// are relative to. Nil when the daemon runs without `--source`, which
 	// leaves a client no tree to propose into. Bead ley-line-open-246526.
 	SourceRoot *string `json:"source_root,omitempty"`
+	// StoreRoot is the directory Merkle address of the live store
+	// (Head.storeRoot, leyline/store-tree/v1) as 64 lowercase hex digits.
+	// Nil whenever the daemon cannot read it: before the store's first
+	// derivation stamp, and also when the stamp is unparseable or the read
+	// fails. Nil is never an address.
+	StoreRoot *string `json:"store_root,omitempty"`
 	// RootPublished says whether the controller names a published arena
 	// root, and is always present. The root absence rule (daemon.capnp,
 	// StatusResponse.rootPublished; bead ley-line-open-80f037): CurrentRoot

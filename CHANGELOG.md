@@ -14,6 +14,245 @@ Pending entries live in [`changes/`](changes/README.md), one file per
 change. Do not add entries here: `tools/bump_release_version.sh` assembles
 the fragments into the next release's section.
 
+## [0.33.0] — 2026-12-03
+
+**A microVM services and issuer-tooling release: a service run keeps state at
+`/data` and reaches its channels as guest UNIX sockets, an embedder can block on
+a run's end through the broker layer, and an issuer can author and check
+execution/v1 messages from JSON.** The daemon wire is unchanged:
+`wire_format_major` stays 3 and the projection stays `projection-v13`.
+`SCHEMA_VERSION` moves to 0.33.0, and the Go module publishes as
+`clients/go/leyline-schema/v0.33.0`; no `v0.32.0` schema tag exists, since
+v0.32.0 was a binary-only release.
+
+Upgrade steps:
+- **Embedders that waited on a backend: use `Backend::wait_outcome`
+  (`bd90b4`).** `KrunWorkerBackend::wait_for_outcome`,
+  `KrunWorkerBackend::wait_for_completion` and
+  `NativeWorkerBackend::wait_for_completion` are removed. On a `Brokered`
+  backend, call `brokered.wait_outcome(run_id)` rather than waiting through
+  `brokered.inner()`, and read `.status` where `wait_for_completion` was read.
+- **Launchers that pin a microVm `configDigest`: re-pin (`94af9f`).** Every
+  resolved `backend.microVm` document now carries `persistentStateRoot`, so
+  its canonical bytes and `configDigest` change even when the key is unset.
+  Re-pin from this release's `--print-config`; the deployment-config/v1
+  vector `cloister-host-runtime-shape` moves to `blake3-256:33909242…`.
+- **Consumers of vendored spec files: re-vendor.** The credential-isolation v1
+  vectors (`ce6da0`), the confinement/v1 vectors (`manifest-guest-port.json`
+  extended, `manifest-guest-state.json` new), the deployment-config/v1
+  published schema and vectors (`94af9f`), and `execution.tools.json`
+  (`OpInfo.tags`, `d7d914`) all change, each with its `VECTORS.sha256` or
+  digest pin.
+- **confinement/v1 issuers: two additive keys.** `guestState` (a namespace
+  mounted at `/data`, granted only with the daemon's
+  `--persistent-state-root` or `backend.microVm.persistentStateRoot`) and the
+  §6 object `{guestPath, mode, path}`. A runner without them refuses both by
+  name, so a document carrying either fails closed on an older runner.
+
+### Security
+
+- **Refuse small-order Ed25519 keys** (bead `ley-line-open-7bc811`). A
+  small-order key, such as the identity point, accepts a forged signature
+  over any message under non-strict verification. `--trust-key` now refuses
+  one at daemon start, and envelope and RunGrant verification treat a
+  signature under one as invalid.
+
+- **curve25519-dalek 5.1.0** (RUSTSEC-2026-0620, bead `ley-line-open-caa5d8`).
+  The lockfile moves curve25519-dalek, which ed25519-dalek 3.0.0 pulls in,
+  from 5.0.0 to 5.1.0, fixing a scalar multiplication arithmetic bug in the
+  AVX-512 backend. No source change.
+
+### Breaking
+
+- **Every resolved microVm `ExecutionDaemonConfig` has a new `configDigest`,
+  and `BackendDeployment::MicroVm` has a new field** (bead
+  `ley-line-open-94af9f`).
+  - The resolved document now always carries
+    `backend.microVm.persistentStateRoot` (`null` when unset), so the
+    canonical bytes and `configDigest` of every `backend.microVm` document
+    change, even one that does not set the field. A launcher that pins a
+    digest (`--expect-config-digest`, or a stored `configDigest`) re-pins it
+    from this release's `--print-config`. Native documents are unchanged.
+  - The deployment-config/v1 vectors `microvm-every-field` and
+    `cloister-host-runtime-shape` (`execution-daemon-config-cases.json`) and
+    `cloister-host-runtime-shape` (`toml-equivalence.json`) are re-pinned,
+    with `VECTORS.sha256`; `cloister-host-runtime-shape` moves to
+    `blake3-256:33909242…`.
+  - Rust API: `leyline_runtime::deployment::BackendDeployment::MicroVm`
+    gains `persistent_state_root: Option<PathBuf>`, and
+    `leyline_schema_spec::deployment_config::BackendSettings::MicroVm` gains
+    `persistent_state_root: Option<String>`. An embedder that destructures
+    either variant without `..` adds the field. The new reason
+    `state-root-overlaps` is a new `Reason` variant.
+
+- **`KrunWorkerBackend::wait_for_outcome`, `KrunWorkerBackend::wait_for_completion`
+  and `NativeWorkerBackend::wait_for_completion` are removed** (bead
+  `ley-line-open-bd90b4`). Use `Backend::wait_outcome(run_id)`, which returns
+  the `RunOutcome` (`.status` for what `wait_for_completion` returned). Waiting
+  on a backend inside `Brokered` through `Brokered::inner()` consumed the
+  completion before the broker layer saw it, leaving the broker running and
+  the endpoint registered; wait on the `Brokered` itself.
+
+### Added
+
+- **`backend.microVm.persistentStateRoot` in execution deployment config**
+  (bead `ley-line-open-94af9f`). An `ExecutionDaemonConfig` document can name
+  the directory of provisioned guestState namespaces, which until now only
+  `--persistent-state-root` could set. It defaults to `null` (no persistent
+  state) and is fail-closed. A relative path is refused like every path. A
+  root that shares a directory with the CAS root, the run root or the source
+  tree, or contains the state directory, is refused (`state-root-overlaps`),
+  on the spelling and again on the host. The host check also refuses a root
+  that is missing, not a directory, or writable by anyone but the daemon
+  user: the rule each run's guestState admission already applied. The
+  resolved microVm document always carries the key, which changes its
+  `configDigest` (see Breaking).
+
+- **`Backend::wait_outcome`: a blocking wait for a run's end, through
+  `Brokered` too** (bead `ley-line-open-bd90b4`, for cloister-f40a86). An
+  embedder with no `ExecutionService` can now block until a run ends and get
+  its `RunOutcome`. Called on `Brokered`, the run's broker is drained and
+  stopped, its endpoints released and its connections carried in the outcome
+  before the call returns. A broker that ends under the live run ends the
+  wait with the run failed; a `cancel`, from another thread during the wait
+  or before it began, ends it with the run cancelled (`cancelled`) and its
+  connections. One wait per run: a second is refused (`resourceConflict`),
+  and the id does not restart until the wait has collected the run. A
+  `cancel` on either backend now wakes a blocked wait itself, so a wait
+  cannot outlive a supervisor that never publishes. The libkrun and native
+  backends implement it; a backend that does not refuses by name
+  (`unsupportedBackend`).
+
+- **Construct DSSE envelopes from detached Ed25519 signatures** (bead
+  `ley-line-open-cb98b9`, #603). Verify the signature against the statement's
+  signing bytes before constructing the envelope.
+
+- **Issue workspace runs after one daemon start** (bead
+  `ley-line-open-d13576`, #602). A trusted execution catalog can admit a named
+  source-backed workspace. Read the live store address from daemon `status`
+  and use it in the signed grant.
+
+- **Project CLI argument, placeholder, and operation tag annotations into
+  tooldefs** (bead `ley-line-open-d7d914`, #599). Align optional TypeScript
+  properties with Zod validators and name unsupported legal Cap'n Proto
+  union constructs in diagnostics. `OpInfo` gains `tags @4`, so the
+  published `execution.tools.json` bytes change (`OpInfo.tags` is required
+  in its JSON Schema); a consumer that pins that file by digest, such as
+  Cloister's `llo-execution-contract.lock.json`, moves its digest.
+
+- **Author execution/v1 messages from JSON through the CLI** (bead
+  `ley-line-open-d820db`, #606). Derive run identities, prepare and
+  verify detached signatures for grants and evidence, and validate the
+  catalog without a Rust caller.
+
+- **A declared channel can reach a guest workload as a UNIX socket**
+  (bead `ley-line-open-db2172`, GitHub #601). A confinement/v1 §6
+  `connect` or `bind` grant may carry `guestPath` in place of `guestPort`:
+  the guest init binds the dial socket at that path (mode 0600) before the
+  workload starts, or joins a host peer to the workload's listener there,
+  never through a symbolic link. A grant carries one guest address; the
+  path is absolute, at most 107 bytes, in POSIX portable filename
+  characters. A broker connection's endpoint may be presented either way
+  (ADR-0046 cross-document rule, otherwise unchanged). LLO libkrun patch
+  `0017`; the init now reads the channel list from a file the worker
+  writes, so long paths do not overflow the guest kernel command line.
+  Refused by name on the native tier, under `/work` or `/data`, and off
+  macOS.
+
+- **Expose allocation and partition addresses in the CAS Wasm release
+  asset** (bead `ley-line-open-dbacd2`, #605). The release gate runs the
+  substrate's blob and partition vectors against the staged binary.
+
+- **A microVM service can keep state across runs** (bead
+  `ley-line-open-e0e595`, GitHub #600). confinement/v1 §2 `guestState`
+  names one namespace in the signed document; the operator provisions
+  `<dir>/<name>` under the execution daemon's new `--persistent-state-root`,
+  and the workload sees it read-write at `/data` on every run granted it,
+  one VM at a time (a second is refused `resourceConflict`, retryable).
+  Without the flag, with an unprovisioned or linked namespace, or with a
+  root another user can write, the run is refused by name before its
+  rootfs is copied. On a daemon with a state root, every run's §6 socket
+  and every broker endpoint beneath the root is refused, before the
+  broker binds it. Every virtio-fs share (`/data`, `/work`) is now mounted
+  nosuid and nodev (LLO libkrun patch `0018`). The native tier and
+  non-macOS hosts refuse the grant. Vectors in
+  `confinement/v1/test-vectors/manifest-guest-state.json`.
+
+### Changed
+
+- **Public schema version 0.33.0** (beads `ley-line-open-caa5d8`,
+  `ley-line-open-42f303`). `SCHEMA_VERSION` moves to 0.33.0 for the schema
+  surface changed since `clients/go/leyline-schema/v0.31.0`:
+  `StatusResponse.storeRoot`, the `_traits.capnp` annotations `position` and
+  `valueName` and `OpInfo.tags`, the credential-isolation v1 vectors, the
+  confinement/v1 `guestState` and `guestPath` vectors and patterns, and the
+  deployment-config `persistentStateRoot` schema and vectors. The Go module
+  publishes as `clients/go/leyline-schema/v0.33.0`, with this release; no
+  `v0.32.0` schema tag exists.
+
+- **confinement/v1's JSON Schema refuses a path whose first component is
+  `..`** (bead `ley-line-open-db2172`). The `AbsolutePath` pattern's
+  lookahead missed a leading `..` (`/..`, `/../x`), which every LLO parser
+  already refused; its RE2-compatible rewrite, which Go validators can
+  compile, refuses it too. `GuestPath` is RE2-compatible as well. A
+  document the parser accepted is unaffected; an independent validator
+  using the schema now agrees with the parser here. Pinned by the reject
+  vector `socket-path-leading-dot-dot` in `manifest-guest-port.json`.
+
+### Fixed
+
+- **A process whose network confinement nono could not complete is refused,
+  not run** (bead `ley-line-open-416b14`). On Linux, nono reports how it
+  enforced the network clause when Landlock alone could not. The native
+  worker, the libkrun worker's VMM and the connection broker discarded that
+  report, so a seccomp proxy fallback (`ProxyOnly`), whose filter must be
+  installed after a fork that none of them performs, ran with TCP
+  unenforced. All three now confine through one helper that accepts only
+  `None` and `BlockAll` and refuses `ProxyOnly` by name.
+
+- **`task clippy` lints test, bench and example code** (bead
+  `ley-line-open-559d54`). It runs `cargo clippy --workspace --all-targets`,
+  so `task ci` lints every target on macOS locally and on Linux in `ci.yml`,
+  where Linux-only test code compiles. The lints already present in tests,
+  benches and examples on both platforms are fixed.
+
+- **`--persistent-state-root` refuses a root that overlaps the CAS, the run
+  root or the source tree** (bead `ley-line-open-94af9f`). A guestState
+  namespace beneath the root is mounted writable at a guest's `/data`, so a
+  root equal to, inside or above the CAS root let a signed namespace name
+  reach CAS objects, and one sharing the run root reached other runs'
+  rootfs. The execution daemon now refuses such a root at start, along with
+  one that is missing or writable by another user, with the rules the
+  deployment-config host check applies. The backend and the connection
+  broker are given the root together.
+
+- **`execution-author grant` checks a grant's connections before signing**
+  (bead `ley-line-open-bdb202`). A grant's `connectionsDigest`,
+  `connectionsDocument` and `credentialBrokerRefs` marker
+  `cloister/connections/v1` must follow ADR-0046 S3, as the daemon checks
+  after the signature. `grant` now refuses a grant that breaks the rule by
+  name, before it emits signing bytes. `leyline_runtime::authorization::check_grant_connections`
+  exposes the daemon's own check over unsigned grant bytes.
+
+- **Reconcile credential-isolation v1 prose and vectors** (bead
+  `ley-line-open-ce6da0`, #604). The prose now specifies the query append,
+  the key-sorted JSON body and the ten-field LF receipt commitment the
+  vectors already pinned. The Shape R error body and the lease envelope
+  vectors now follow `wire/error-responses.md` and Interlace 0.1.0
+  (`Authorization: Signet`, `X-Signet-*`, the full request URL signed).
+  `bodyField` emits numbers in ECMAScript Number form and refuses an integer
+  literal outside ±(2^53 − 1), pinned by the new `body-field-numbers.json`.
+  Six draft vector files change, one is added, and `VECTORS.sha256` is
+  re-pinned, so an implementation that vendors the vectors re-vendors
+  them.
+
+- **`broker_control` tests no longer fail with ETXTBSY on Linux** (bead
+  `ley-line-open-fb9dc6`). Every test in the binary now holds
+  `common::serial()`, as every other runtime test binary that writes an
+  executable fixture does: a stand-in broker script written on one test
+  thread could be inherited, open for writing, by another thread's fork, and
+  its exec then failed with "Text file busy". Test-only.
+
 ## [0.32.0] — 2026-11-27
 
 **A connections release: the execution service serves a grant's declared

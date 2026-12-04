@@ -8,7 +8,7 @@
 //! `BackendRunStatus::Failed` carries them, and an active run's tail is
 //! readable through `Backend::output` and `wait_for_output`.
 //!
-//! Synchronization is by event: completion is `wait_for_completion`, and
+//! Synchronization is by event: completion is `Backend::wait_outcome`, and
 //! the serving case waits on `wait_for_output`. Durations below only bound
 //! a failure.
 
@@ -26,7 +26,6 @@ use tempfile::TempDir;
 #[path = "../../runtime/tests/common/mod.rs"]
 mod common;
 #[path = "../../runtime/tests/conformance/mod.rs"]
-#[allow(dead_code)]
 mod conformance;
 mod hypervisor;
 
@@ -135,7 +134,7 @@ fn a_failed_guest_reports_what_it_printed() {
         )
         .expect("the guest starts");
     let outcome = backend
-        .wait_for_outcome(&request.run_id)
+        .wait_outcome(&request.run_id)
         .expect("the run completes");
     let BackendRunStatus::Failed(error) = &outcome.status else {
         panic!("a guest exiting 3 must fail the run, got {outcome:?}");
@@ -189,7 +188,7 @@ fn a_finished_guest_reports_what_it_printed() {
         )
         .expect("the guest starts");
     let outcome = backend
-        .wait_for_outcome(&request.run_id)
+        .wait_outcome(&request.run_id)
         .expect("the run completes");
     assert_eq!(outcome.status, BackendRunStatus::Succeeded);
     let output = outcome.output.expect("the run's guest output");
@@ -236,7 +235,8 @@ fn a_guest_cannot_classify_its_own_failure() {
         )
         .expect("the guest starts");
     let status = backend
-        .wait_for_completion(&request.run_id)
+        .wait_outcome(&request.run_id)
+        .map(|outcome| outcome.status)
         .expect("the run completes");
     let BackendRunStatus::Failed(error) = status else {
         panic!("a guest exiting 3 must fail the run, got {status:?}");

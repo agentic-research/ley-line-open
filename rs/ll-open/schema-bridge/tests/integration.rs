@@ -3355,7 +3355,7 @@ fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(object) => {
             let mut entries: Vec<_> = object.iter().collect();
-            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            entries.sort_by_key(|(left, _)| *left);
             let mut canonical = serde_json::Map::new();
             for (key, value) in entries {
                 canonical.insert(key.clone(), canonical_json(value));

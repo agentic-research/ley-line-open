@@ -177,8 +177,11 @@ pub fn tool_result_error_with_text() -> (Vec<u8>, Vec<u8>) {
 
 /// All 12 vectors, in the canonical listing order used by the generator,
 /// the drift tests, and `digests.json`.
+/// A vector's constructor: its input bytes and expected bytes.
+type VectorFn = fn() -> (Vec<u8>, Vec<u8>);
+
 pub fn all_vectors() -> Vec<Vector> {
-    let items: [(&'static str, fn() -> (Vec<u8>, Vec<u8>)); 12] = [
+    let items: [(&'static str, VectorFn); 12] = [
         ("manifest-canonical", manifest_canonical),
         ("manifest-zero-sequence", manifest_zero_sequence),
         ("tool-call-basic", tool_call_basic),

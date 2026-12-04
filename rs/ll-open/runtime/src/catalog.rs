@@ -26,7 +26,7 @@ struct ArtifactKey {
 struct CatalogEntry {
     rootfs: DigestRef,
     executable: String,
-    workspace_inputs: Vec<WorkspaceInput>,
+    workspace_inputs: Vec<CatalogWorkspace>,
 }
 
 /// Builder for a trusted execution catalog.
@@ -52,7 +52,13 @@ impl CatalogBuilder {
             CatalogEntry {
                 rootfs,
                 executable: executable.into(),
-                workspace_inputs,
+                workspace_inputs: workspace_inputs
+                    .into_iter()
+                    .map(|input| CatalogWorkspace::Pinned {
+                        name: input.name,
+                        graph_root: input.graph_root,
+                    })
+                    .collect(),
             },
         ));
         self
@@ -91,25 +97,42 @@ impl CatalogResolver {
     /// first-party execution daemon. This document is configuration, not a
     /// replacement for the signed execution/v1 wire schema.
     pub fn from_json(bytes: &[u8]) -> Result<Self, ExecutionError> {
+        Self::load(bytes, false)
+    }
+
+    /// Load a catalog for a daemon that serves its own source-backed workspace.
+    /// The daemon must verify the signed workspace grant's tree address when it
+    /// opens the share, as it does for catalogs with pinned workspace inputs.
+    pub fn from_json_with_served_workspace(bytes: &[u8]) -> Result<Self, ExecutionError> {
+        Self::load(bytes, true)
+    }
+
+    fn load(bytes: &[u8], serves_workspace: bool) -> Result<Self, ExecutionError> {
         let document: CatalogDocument = serde_json::from_slice(bytes).map_err(|error| {
             ExecutionError::invalid(format!("invalid execution catalog: {error}"))
         })?;
         let mut builder = CatalogBuilder::default();
         for entry in document.entries {
-            builder = builder.entry(
-                entry.artifact_digest,
-                entry.media_type,
-                entry.rootfs,
-                entry.executable,
-                entry
-                    .workspace_inputs
-                    .into_iter()
-                    .map(|workspace| WorkspaceInput {
-                        name: workspace.name,
-                        graph_root: workspace.graph_root,
-                    })
-                    .collect(),
-            );
+            for input in &entry.workspace_inputs {
+                if let CatalogWorkspace::Served { served, .. } = input
+                    && !(*served && serves_workspace)
+                {
+                    return Err(ExecutionError::invalid(
+                        "a served catalog workspace requires served: true and a source-backed workspace provider",
+                    ));
+                }
+            }
+            builder.entries.push((
+                ArtifactKey {
+                    digest: entry.artifact_digest,
+                    media_type: entry.media_type,
+                },
+                CatalogEntry {
+                    rootfs: entry.rootfs,
+                    executable: entry.executable,
+                    workspace_inputs: entry.workspace_inputs,
+                },
+            ));
         }
         builder.build()
     }
@@ -131,15 +154,32 @@ struct CatalogEntryDocument {
     rootfs: DigestRef,
     executable: String,
     #[serde(rename = "workspaceInputs")]
-    workspace_inputs: Vec<WorkspaceInputDocument>,
+    workspace_inputs: Vec<CatalogWorkspace>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkspaceInputDocument {
-    name: String,
-    #[serde(rename = "graphRoot")]
-    graph_root: String,
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum CatalogWorkspace {
+    Pinned {
+        name: String,
+        #[serde(rename = "graphRoot")]
+        graph_root: String,
+    },
+    Served {
+        name: String,
+        served: bool,
+    },
+}
+
+impl CatalogWorkspace {
+    fn admits(&self, input: &WorkspaceInput) -> bool {
+        match self {
+            Self::Pinned { name, graph_root } => {
+                name == &input.name && graph_root == &input.graph_root
+            }
+            Self::Served { name, .. } => name == &input.name,
+        }
+    }
 }
 
 impl ExecutionResolver for CatalogResolver {
@@ -156,7 +196,14 @@ impl ExecutionResolver for CatalogResolver {
                 "execution artifact is not present in the trusted catalog",
             )
         })?;
-        if entry.workspace_inputs != authorized.intent.workspace_inputs {
+        let inputs = &authorized.intent.workspace_inputs;
+        if entry.workspace_inputs.len() != inputs.len()
+            || !entry
+                .workspace_inputs
+                .iter()
+                .zip(inputs)
+                .all(|(catalog, requested)| catalog.admits(requested))
+        {
             return Err(ExecutionError::identity_mismatch(
                 "execution workspace identity is not present in the trusted catalog",
             ));
@@ -219,8 +266,7 @@ mod tests {
     use crate::authorization::{ArtifactIdentity, SchemaIntent};
     use crate::{MemoryLimits, ResourceLimits};
 
-    #[test]
-    fn json_catalog_is_used_to_resolve_a_guest_entrypoint() {
+    fn catalog_fixture() -> (serde_json::Value, AuthorizedExecution) {
         let artifact = "blake3-256:artifact";
         let json = format!(
             r#"{{"entries":[{{
@@ -232,7 +278,6 @@ mod tests {
             }}]}}"#,
             "a".repeat(64)
         );
-        let resolver = CatalogResolver::from_json(json.as_bytes()).expect("catalog JSON");
         let authorized = AuthorizedExecution {
             run_id: "run-1".into(),
             grant_id: "grant-1".into(),
@@ -270,6 +315,41 @@ mod tests {
             },
             workspaces: Vec::new(),
         };
+        (serde_json::from_str(&json).unwrap(), authorized)
+    }
+
+    #[test]
+    fn served_workspace_selects_only_the_named_workspace_on_a_source_daemon() {
+        let (mut json, mut authorized) = catalog_fixture();
+        json["entries"][0]["workspaceInputs"] = serde_json::json!([
+            {"name": "repo", "served": true}
+        ]);
+        let bytes = serde_json::to_vec(&json).unwrap();
+        assert!(CatalogResolver::from_json(&bytes).is_err());
+        let resolver = CatalogResolver::from_json_with_served_workspace(&bytes).unwrap();
+        assert!(resolver.resolve(&authorized).is_err());
+
+        authorized.intent.workspace_inputs.push(WorkspaceInput {
+            name: "other".into(),
+            graph_root: format!("blake3-256:{}", "b".repeat(64)),
+        });
+        assert!(resolver.resolve(&authorized).is_err());
+        authorized.intent.workspace_inputs[0].name = "repo".into();
+        assert!(resolver.resolve(&authorized).is_ok());
+
+        json["entries"][0]["workspaceInputs"][0]["graphRoot"] =
+            serde_json::json!(authorized.intent.workspace_inputs[0].graph_root);
+        assert!(
+            CatalogResolver::from_json_with_served_workspace(&serde_json::to_vec(&json).unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn json_catalog_is_used_to_resolve_a_guest_entrypoint() {
+        let (json, authorized) = catalog_fixture();
+        let resolver =
+            CatalogResolver::from_json(&serde_json::to_vec(&json).unwrap()).expect("catalog JSON");
         let request = resolver.resolve(&authorized).expect("resolve catalog");
         assert_eq!(request.executable, "bin/agent");
         // The run is held to the grant, not to the caller's request: the

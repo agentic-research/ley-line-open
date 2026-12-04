@@ -1,13 +1,16 @@
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use nono::{AccessMode, CapabilitySet, Sandbox, UnixSocketMode};
 
 use crate::ExecutionError;
 use crate::confinement::{
-    CommittedConfinement, ConfinementManifest, Dimensions, FsGrant, UnixSocketGrant,
+    CommittedConfinement, ConfinementManifest, Dimensions, FsGrant, GuestSocketEndpoint,
+    UnixSocketGrant,
 };
 
-use super::plan::KrunConfig;
+use super::plan::{KRUN_TSI_HIJACK_INET, KrunConfig};
 
 /// Host resources required after the worker irreversibly drops ambient
 /// authority. Runtime files are read-only; device nodes require read/write
@@ -174,6 +177,9 @@ pub fn confinement_manifest(
         for grant in authorized.dimensions().unix_sockets {
             manifest = manifest.with_unix_socket(grant.clone())?;
         }
+        if let Some(namespace) = authorized.dimensions().guest_state {
+            manifest = manifest.with_guest_state(namespace)?;
+        }
     }
     // §3 `connectLocal` — the third dimension a grant may originate, and the
     // first with no platform split between the native tiers: Landlock scopes
@@ -232,6 +238,7 @@ fn differing_dimensions(a: &ConfinementManifest, b: &ConfinementManifest) -> Vec
         ports: a_port,
         credential_source: a_cred,
         unix_sockets: a_sockets,
+        guest_state: a_state,
         connect_local: a_connect,
     } = a.dimensions();
     let Dimensions {
@@ -240,6 +247,7 @@ fn differing_dimensions(a: &ConfinementManifest, b: &ConfinementManifest) -> Vec
         ports: b_port,
         credential_source: b_cred,
         unix_sockets: b_sockets,
+        guest_state: b_state,
         connect_local: b_connect,
     } = b.dimensions();
     let mut differing = Vec::new();
@@ -257,6 +265,9 @@ fn differing_dimensions(a: &ConfinementManifest, b: &ConfinementManifest) -> Vec
     }
     if a_sockets != b_sockets {
         differing.push("§6 unixSocket.allow");
+    }
+    if a_state != b_state {
+        differing.push("§2 guestState");
     }
     if a_connect != b_connect {
         differing.push("§3 network.connectLocal");
@@ -303,6 +314,15 @@ pub fn capabilities_from_manifest(
     run_rootfs: &Path,
     tier: Tier,
 ) -> Result<CapabilitySet, ExecutionError> {
+    compile_capabilities(committed, run_rootfs, tier, None)
+}
+
+fn compile_capabilities(
+    committed: &CommittedConfinement,
+    run_rootfs: &Path,
+    tier: Tier,
+    state: Option<&GuestState>,
+) -> Result<CapabilitySet, ExecutionError> {
     let manifest = committed.manifest();
     // Exhaustive by construction: no `..`, so a fifth dimension is a compile
     // error here rather than a clause this function silently ignores. §5 is in
@@ -316,9 +336,26 @@ pub fn capabilities_from_manifest(
         credential_source,
         unix_sockets,
         connect_local,
+        guest_state,
     } = manifest.dimensions();
 
     let mut capabilities = CapabilitySet::new();
+    if let Some(namespace) = guest_state {
+        // §2 `guestState` is a guest mount: the native tier has no guest to
+        // mount it in, and the microVM tier grants the VMM only the directory
+        // the worker leased for exactly this namespace (§9 condition 6).
+        let state = state
+            .filter(|state| tier == Tier::MicroVm && state.namespace == namespace)
+            .ok_or_else(|| {
+                ExecutionError::invalid(format!(
+                    "confinement/v1 guestState {namespace:?} is a microVM guest mount at \
+                     /data; this {tier:?} tier has no leased state directory for it"
+                ))
+            })?;
+        capabilities = capabilities
+            .allow_path(state.path(), AccessMode::ReadWrite)
+            .map_err(nono_error)?;
+    }
     for grant in fs_allow {
         let (path, mode) = match grant {
             FsGrant::ReadOnly(path) => (path.as_str(), AccessMode::Read),
@@ -394,7 +431,7 @@ pub fn capabilities_from_manifest(
 
     for grant in unix_sockets {
         let path = grant.path();
-        refuse_guest_port_off_the_guest_tier(tier, grant)?;
+        refuse_guest_endpoint_off_the_guest_tier(tier, grant)?;
         let mode = match tier {
             Tier::Native => unix_socket_mode(grant)?,
             Tier::MicroVm => vmm_unix_socket_mode(grant),
@@ -800,6 +837,202 @@ pub fn committed_confinement(
     confinement_manifest(runtime_files, devices, authorized.as_ref())?.commit(committed)
 }
 
+/// The directory a README §2 `guestState` grant names, held exclusively for
+/// as long as the value lives (bead `ley-line-open-e0e595`).
+///
+/// The worker opens it before it confines itself and keeps the value until
+/// the VMM exits, so the lease is the VM's: a second VM granted the same
+/// namespace is refused while this one runs, and admitted once it is gone,
+/// however it ended (the kernel drops the lock with the last descriptor).
+#[derive(Debug)]
+pub struct GuestState {
+    namespace: String,
+    path: PathBuf,
+    _lease: File,
+}
+
+impl GuestState {
+    /// The namespace's directory, canonical.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Open and lease `namespace` under the operator's state root.
+    ///
+    /// Refused by name, before anything is mounted, when the operator
+    /// configured no state root,
+    /// when the root is not a directory only the daemon user can write (a
+    /// directory another user could write is one where they could swap a
+    /// namespace for a link to elsewhere), when the namespace was not
+    /// provisioned or is a link, and when another VM holds it.
+    pub fn open(root: Option<&Path>, namespace: &str) -> Result<Self, ExecutionError> {
+        let not_provisioned = |detail: String| ExecutionError {
+            code: crate::ErrorCode::NotProvisioned,
+            retryable: false,
+            detail,
+        };
+        let root = root.ok_or_else(|| {
+            not_provisioned(format!(
+                "confinement/v1 guestState {namespace:?} needs a state directory, and the \
+                 daemon has none (--persistent-state-root, or deployment-config \
+                 backend.microVm.persistentStateRoot)"
+            ))
+        })?;
+        let failure = |what: &str, error: std::io::Error| {
+            not_provisioned(format!(
+                "confinement/v1 guestState {namespace:?}: {what} under the state root {}: \
+                 {error}",
+                root.display()
+            ))
+        };
+        let root = match check_state_root(root) {
+            Ok(root) => root,
+            Err(StateRootRefusal::Io(what, error)) => return Err(failure(what, error)),
+            Err(refusal @ StateRootRefusal::NotPrivate { .. }) => {
+                return Err(not_provisioned(refusal.to_string()));
+            }
+        };
+        let path = root.join(namespace);
+        // O_NOFOLLOW: a link at the namespace is refused, never mounted
+        // through. The root above admits no other writer, so the directory
+        // opened here is the one the VMM later shares.
+        let lease = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|error| failure("the namespace is not a provisioned directory", error))?;
+        // Lock the directory's inode itself: no lock file inside the share,
+        // which the guest could remove, decides admission.
+        match rustix::fs::flock(&lease, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                return Err(ExecutionError {
+                    code: crate::ErrorCode::ResourceConflict,
+                    retryable: true,
+                    detail: format!(
+                        "confinement/v1 guestState {namespace:?} is already in use by \
+                         another running VM; one VM holds a namespace at a time"
+                    ),
+                });
+            }
+            Err(error) => return Err(failure("cannot lease the namespace", error.into())),
+        }
+        Ok(Self {
+            namespace: namespace.into(),
+            path,
+            _lease: lease,
+        })
+    }
+}
+
+/// Why a persistent state root is refused.
+#[derive(Debug)]
+pub enum StateRootRefusal {
+    /// The root cannot be resolved or read: missing, or unreadable.
+    Io(&'static str, std::io::Error),
+    /// The root is not a directory owned by the daemon user and writable by
+    /// no one else.
+    NotPrivate {
+        /// The resolved root.
+        root: PathBuf,
+        /// The daemon's effective user ID.
+        uid: u32,
+    },
+}
+
+impl std::fmt::Display for StateRootRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(what, error) => write!(f, "{what}: {error}"),
+            Self::NotPrivate { root, uid } => write!(
+                f,
+                "the persistent state root {} must be a directory owned by the daemon user \
+                 (uid {uid}) and writable by no one else",
+                root.display()
+            ),
+        }
+    }
+}
+
+/// The one rule a persistent state root must meet, wherever it is named
+/// (`--persistent-state-root`, or deployment-config
+/// `backend.microVm.persistentStateRoot`, bead ley-line-open-94af9f): it
+/// resolves, and the directory it resolves to is owned by the daemon's
+/// effective user with no group or other write bit. A directory another
+/// user could write is one where they could swap a namespace for a link to
+/// elsewhere. Returns the resolved root.
+pub fn check_state_root(root: &Path) -> Result<PathBuf, StateRootRefusal> {
+    let root = root
+        .canonicalize()
+        .map_err(|error| StateRootRefusal::Io("cannot resolve the state root", error))?;
+    let metadata = fs::metadata(&root)
+        .map_err(|error| StateRootRefusal::Io("cannot read the state root", error))?;
+    // SAFETY: geteuid reads the calling process's effective user ID.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+        return Err(StateRootRefusal::NotPrivate { root, uid });
+    }
+    Ok(root)
+}
+
+/// Refuse every §6 grant whose host socket lies beneath `root`, the
+/// operator's `--persistent-state-root`, for every run on a daemon that has
+/// one, with or without `guestState` (bead `ley-line-open-e0e595`). A guest
+/// granted any namespace there writes its directory through `/data`, so it
+/// could unlink a socket another run, or this run's broker, binds there and
+/// bind its own in its place: what the ADR-0046 cross-document rule refuses
+/// for a §2 write grant over an endpoint.
+pub fn refuse_sockets_under_state_root(
+    root: &Path,
+    unix_sockets: &[UnixSocketGrant],
+) -> Result<(), ExecutionError> {
+    for grant in unix_sockets {
+        if crate::broker::registry::lies_under(Path::new(grant.path()), root) {
+            return Err(ExecutionError::invalid(format!(
+                "confinement/v1 §6 socket {:?} lies under the guest state root {}, where a \
+                 guest granted guestState could replace it through /data",
+                grant.path(),
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What the operator's state root means for one run, decided before its
+/// rootfs is copied or any file is written into it: every §6 socket is
+/// refused beneath the root, and a `guestState` grant is opened and leased
+/// ([`GuestState::open`]). The caller holds the lease until the VMM exits.
+pub fn admit_guest_state(
+    manifest: &ConfinementManifest,
+    state_root: Option<&Path>,
+) -> Result<Option<GuestState>, ExecutionError> {
+    let dimensions = manifest.dimensions();
+    if let Some(root) = state_root {
+        refuse_sockets_under_state_root(root, dimensions.unix_sockets)?;
+    }
+    dimensions
+        .guest_state
+        .map(|namespace| {
+            refuse_guest_state_off(std::env::consts::OS, namespace)?;
+            GuestState::open(state_root, namespace)
+        })
+        .transpose()
+}
+
+/// The `/data` mount has run live on macOS/HVF only; elsewhere a
+/// `guestState` grant is refused by name rather than attested unproven.
+fn refuse_guest_state_off(os: &str, namespace: &str) -> Result<(), ExecutionError> {
+    if os == "macos" {
+        return Ok(());
+    }
+    Err(ExecutionError::invalid(format!(
+        "confinement/v1 guestState {namespace:?} is not deliverable on {os}: the /data \
+         mount has run live on macOS/HVF only, and this tier refuses it elsewhere (bead \
+         ley-line-open-e0e595)"
+    )))
+}
+
 /// Apply exactly the committed policy to the current worker process. This is
 /// irreversible and must be called only after the worker has loaded libkrun
 /// and resolved its rootfs.
@@ -816,6 +1049,17 @@ pub fn apply_manifest(
     committed: &CommittedConfinement,
     run_rootfs: &Path,
 ) -> Result<(), ExecutionError> {
+    apply_manifest_with_state(committed, run_rootfs, None)
+}
+
+/// [`apply_manifest`] for a run that may hold a README §2 `guestState`
+/// grant: `state` is the lease [`admit_guest_state`] took, and the VMM is
+/// granted exactly that directory.
+pub(crate) fn apply_manifest_with_state(
+    committed: &CommittedConfinement,
+    run_rootfs: &Path,
+    state: Option<&GuestState>,
+) -> Result<(), ExecutionError> {
     let support = Sandbox::support_info();
     if !support.is_supported {
         return Err(ExecutionError::backend(format!(
@@ -823,10 +1067,11 @@ pub fn apply_manifest(
             support.platform, support.details
         )));
     }
-    let capabilities = capabilities_from_manifest(committed, run_rootfs, Tier::MicroVm)?;
-    Sandbox::apply_auto(&capabilities)
-        .map(|_| ())
-        .map_err(nono_error)
+    let capabilities = compile_capabilities(committed, run_rootfs, Tier::MicroVm, state)?;
+    crate::backends::sandbox::apply(&capabilities).map_err(|failure| match failure {
+        crate::backends::sandbox::SandboxFailure::Nono(error) => nono_error(error),
+        incomplete => ExecutionError::backend(format!("apply nono VMM confinement: {incomplete}")),
+    })
 }
 
 /// The VMM-side [`UnixSocketMode`] for one §6 grant — the HOST half of the
@@ -1068,16 +1313,26 @@ pub fn vsock_unix_mappings(
 /// less its terminating NUL (104 bytes on macOS and the BSDs, 108 on Linux).
 pub const SUN_PATH_MAX: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
 
-/// Refuse a §6 `guestPort` on a tier whose workload is not in a guest.
+/// Refuse a §6 guest endpoint on a tier whose workload is not in a guest.
 ///
 /// On the native tier the workload is the confined process and dials the
 /// socket itself; there is no guest loopback to present the channel on, so
 /// the clause would compile to nothing while the digest committed to it
 /// (§9 condition 6).
-fn refuse_guest_port_off_the_guest_tier(
+fn refuse_guest_endpoint_off_the_guest_tier(
     tier: Tier,
     grant: &UnixSocketGrant,
 ) -> Result<(), ExecutionError> {
+    if tier == Tier::Native
+        && let Some(GuestSocketEndpoint::Unix(path)) = grant.guest_endpoint()
+    {
+        return Err(ExecutionError::invalid(format!(
+            "confinement/v1 §6 guestPath {path:?} on {:?} is a guest UNIX-socket \
+             presentation, and the native tier's workload is not in a guest: it \
+             dials the socket itself. Drop guestPath, or run on the microVM tier.",
+            grant.path()
+        )));
+    }
     match (tier, grant.guest_port()) {
         (Tier::Native, Some(port)) => Err(ExecutionError::invalid(format!(
             "confinement/v1 §6 guestPort {port} on {:?} is a guest-loopback \
@@ -1101,36 +1356,48 @@ pub enum LoopbackDirection {
     Serve,
 }
 
-/// One §6 grant presented to the guest workload as TCP on its loopback
+/// One §6 grant presented as TCP on guest loopback or as a guest Unix socket
 /// (ADR-0046 Q7, bead `ley-line-open-be3711`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopbackChannel {
     pub direction: LoopbackDirection,
-    pub guest_port: u16,
+    pub endpoint: GuestSocketEndpoint,
     pub vsock_port: u32,
 }
+
+/// The guest directories the worker mounts from the host: the workspace share
+/// and the `guestState` directory. A `guestPath` beneath one is refused.
+pub const RESERVED_GUEST_DIRS: [&str; 2] =
+    [super::worker::WORKSPACE_DIR, super::worker::GUEST_STATE_DIR];
 
 /// The most channels the guest init presents (`LOOPBACK_CHANNELS_MAX` in
 /// LLO libkrun patch 0010).
 pub const LOOPBACK_CHANNELS_MAX: usize = 64;
 
-/// The guest init's channel list (LLO libkrun patch 0010). The worker sets it
+/// The guest init's channel list (LLO libkrun patches 0010 and 0017): the
+/// path of the file holding [`loopback_channels_config`]. The worker sets it
 /// from [`guest_loopback_channels`], and a workload may not.
 pub const LOOPBACK_CHANNELS_ENV: &str = "KRUN_LOOPBACK_CHANNELS";
 
-/// Every channel the guest sees on its loopback, as a pure function of the
-/// attested document: grant `i` with a `guestPort` is presented on that port,
+/// Every channel the guest sees, as a pure function of the attested document:
+/// grant `i` carrying a guest endpoint is presented at that address,
 /// joined to the vsock port [`vsock_unix_mappings`] gives the same grant
 /// (`BASE + 2i` to dial, `BASE + 2i + 1` to serve). Nothing here is chosen:
-/// the guest port is the issuer's and the vsock port is the document's order,
+/// the guest endpoint is the issuer's and the vsock port is the document's order,
 /// so the issuer computes the whole guest-visible set from what it signed.
 ///
 /// Refused when it cannot be delivered as declared:
 ///
-/// - with socket hijacking on (`tsi_features != 0`), the guest's `AF_INET`
-///   sockets are carried to the host, so the guest loopback is no longer the
-///   guest's alone and the init's listener would be published or refused by
-///   the port map instead of serving the workload;
+/// - a `guestPort` with socket hijacking on (`tsi_features != 0`): the
+///   guest's `AF_INET` sockets are carried to the host, so the guest loopback
+///   is no longer the guest's alone and the init's listener would be
+///   published or refused by the port map instead of serving the workload.
+///   A `guestPath` is a guest `AF_UNIX` socket, which `AF_INET` hijacking
+///   does not carry, so it is delivered under it; any other TSI feature
+///   refuses every presentation;
+/// - a `guestPath` under a directory the worker mounts from the host
+///   ([`RESERVED_GUEST_DIRS`]), where the socket would be a node in that
+///   host directory;
 /// - on a platform where the presentation has not been run live (`os` is
 ///   `std::env::consts::OS`; macOS only, bead `ley-line-open-be3711`);
 /// - beyond [`LOOPBACK_CHANNELS_MAX`] channels, which the init refuses.
@@ -1141,7 +1408,7 @@ pub fn guest_loopback_channels(
 ) -> Result<Vec<LoopbackChannel>, ExecutionError> {
     let mut channels = Vec::new();
     for (index, grant) in manifest.dimensions().unix_sockets.iter().enumerate() {
-        let Some(guest_port) = grant.guest_port() else {
+        let Some(endpoint) = grant.guest_endpoint() else {
             continue;
         };
         let base = VSOCK_UNIX_BASE_PORT + 2 * index as u32;
@@ -1150,22 +1417,52 @@ pub fn guest_loopback_channels(
             UnixSocketGrant::Bind { .. } => (LoopbackDirection::Serve, base + 1),
             UnixSocketGrant::ConnectBind { path } => {
                 return Err(ExecutionError::invalid(format!(
-                    "confinement/v1 §6 connect-bind grant {path:?} carries a guestPort, \
+                    "confinement/v1 §6 connect-bind grant {path:?} carries a guest endpoint, \
                      which the manifest builder refuses"
                 )));
             }
         };
         channels.push(LoopbackChannel {
             direction,
-            guest_port,
+            endpoint: endpoint.clone(),
             vsock_port,
         });
     }
     if channels.is_empty() {
         return Ok(channels);
     }
-    let ports: Vec<u16> = channels.iter().map(|channel| channel.guest_port).collect();
-    if tsi_features != 0 {
+    let ports: Vec<u16> = channels
+        .iter()
+        .filter_map(|channel| match channel.endpoint {
+            GuestSocketEndpoint::Tcp(port) => Some(port),
+            GuestSocketEndpoint::Unix(_) => None,
+        })
+        .collect();
+    if let Some(path) = channels.iter().find_map(|channel| match &channel.endpoint {
+        GuestSocketEndpoint::Unix(path) => RESERVED_GUEST_DIRS
+            .iter()
+            .any(|dir| {
+                path.strip_prefix(dir)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+            .then_some(path),
+        GuestSocketEndpoint::Tcp(_) => None,
+    }) {
+        return Err(ExecutionError::invalid(format!(
+            "confinement/v1 §6 guestPath {path:?} is under a share the worker mounts \
+             ({RESERVED_GUEST_DIRS:?}): a socket bound there would be a node in the \
+             host directory behind it. Present it on the guest's own root, under /tmp \
+             or /run for example."
+        )));
+    }
+    if tsi_features & !KRUN_TSI_HIJACK_INET != 0 {
+        return Err(ExecutionError::invalid(format!(
+            "confinement/v1 §6 guest presentation is not deliverable with TSI features \
+             {tsi_features:#x}: only AF_INET hijacking is an operator choice here, and \
+             any other would carry the guest's own sockets out of it"
+        )));
+    }
+    if tsi_features != 0 && !ports.is_empty() {
         return Err(ExecutionError::invalid(format!(
             "confinement/v1 §6 guestPort {ports:?} is not deliverable with socket \
              hijacking (--tsi-hijack-inet): hijacking carries the guest's AF_INET \
@@ -1175,11 +1472,12 @@ pub fn guest_loopback_channels(
         )));
     }
     if os != "macos" {
+        let names: Vec<_> = channels.iter().map(|channel| &channel.endpoint).collect();
         return Err(ExecutionError::invalid(format!(
-            "confinement/v1 §6 guestPort {ports:?} is not deliverable on {os}: the \
-             guest-loopback presentation has run live on macOS/HVF only, and this \
-             tier refuses it elsewhere rather than attest a channel no run has \
-             shown (bead ley-line-open-be3711)."
+            "confinement/v1 §6 guest presentations {names:?} are not deliverable on \
+             {os}: guestPort and guestPath have run live on macOS/HVF only, and this \
+             tier refuses them elsewhere rather than attest a channel no run has \
+             shown (beads ley-line-open-be3711, ley-line-open-db2172)."
         )));
     }
     if channels.len() > LOOPBACK_CHANNELS_MAX {
@@ -1192,10 +1490,14 @@ pub fn guest_loopback_channels(
     Ok(channels)
 }
 
-/// The guest init's `KRUN_LOOPBACK_CHANNELS` entry for `channels`, or `None`
-/// when there are none: `dial:<guest port>:<vsock port>` and
-/// `serve:<guest port>:<vsock port>`, comma-separated, in document order.
-pub fn loopback_channels_env(channels: &[LoopbackChannel]) -> Option<std::ffi::CString> {
+/// The guest init's channel list for `channels`, or `None` when there are
+/// none: `dial:<address>:<vsock port>` and `serve:<address>:<vsock port>`,
+/// comma-separated, in document order. The address is the guest TCP port, or
+/// the `guestPath` itself, which starts with `/` and whose portable
+/// characters (README §6) hold no `,` or `:`. The worker writes the list to
+/// a file in the run's root, since sixty-four 107-byte paths do not fit on
+/// the guest kernel command line (LLO libkrun patch 0017).
+pub fn loopback_channels_config(channels: &[LoopbackChannel]) -> Option<String> {
     if channels.is_empty() {
         return None;
     }
@@ -1206,13 +1508,14 @@ pub fn loopback_channels_env(channels: &[LoopbackChannel]) -> Option<std::ffi::C
                 LoopbackDirection::Dial => "dial",
                 LoopbackDirection::Serve => "serve",
             };
-            format!("{direction}:{}:{}", channel.guest_port, channel.vsock_port)
+            let endpoint = match &channel.endpoint {
+                GuestSocketEndpoint::Tcp(port) => port.to_string(),
+                GuestSocketEndpoint::Unix(path) => path.clone(),
+            };
+            format!("{direction}:{endpoint}:{}", channel.vsock_port)
         })
         .collect();
-    Some(
-        std::ffi::CString::new(format!("{LOOPBACK_CHANNELS_ENV}={}", list.join(",")))
-            .expect("ports and fixed words have no NUL"),
-    )
+    Some(list.join(","))
 }
 
 /// Check that every channel's host end can exist before the VMM is asked to
@@ -1729,19 +2032,19 @@ mod tests {
             vec![
                 LoopbackChannel {
                     direction: LoopbackDirection::Dial,
-                    guest_port: 13306,
+                    endpoint: GuestSocketEndpoint::Tcp(13306),
                     vsock_port: VSOCK_UNIX_BASE_PORT,
                 },
                 LoopbackChannel {
                     direction: LoopbackDirection::Serve,
-                    guest_port: 8080,
+                    endpoint: GuestSocketEndpoint::Tcp(8080),
                     vsock_port: VSOCK_UNIX_BASE_PORT + 2 * 2 + 1,
                 },
             ]
         );
         assert_eq!(
-            loopback_channels_env(&channels).unwrap().to_str().unwrap(),
-            "KRUN_LOOPBACK_CHANNELS=dial:13306:65536,serve:8080:65541"
+            loopback_channels_config(&channels).unwrap(),
+            "dial:13306:65536,serve:8080:65541"
         );
         // Each channel names a vsock port the same document maps, in the
         // direction it is presented.
@@ -1773,7 +2076,7 @@ mod tests {
         for (tsi, os) in [(0, "macos"), (1, "macos"), (0, "linux")] {
             let channels = guest_loopback_channels(&manifest, tsi, os).unwrap();
             assert!(channels.is_empty());
-            assert!(loopback_channels_env(&channels).is_none());
+            assert!(loopback_channels_config(&channels).is_none());
         }
         assert!(
             guest_loopback_channels(&ConfinementManifest::new(), 0, "macos")
@@ -1790,6 +2093,257 @@ mod tests {
                 .unwrap_err();
         assert!(error.detail.contains("hijack"), "{error}");
         assert!(error.detail.contains("13306"), "{error}");
+    }
+
+    fn unix_dial(path: &str, guest: &str) -> UnixSocketGrant {
+        UnixSocketGrant::connect(path)
+            .with_guest_path(guest)
+            .unwrap()
+    }
+
+    fn unix_serve(path: &str, guest: &str) -> UnixSocketGrant {
+        UnixSocketGrant::bind(path).with_guest_path(guest).unwrap()
+    }
+
+    /// #601: a `guestPath` is presented at that path, keeps its grant's vsock
+    /// port, and reaches the init as the path itself beside the TCP entries.
+    #[test]
+    fn a_guest_path_is_presented_at_its_path_in_document_order() {
+        let manifest = presented(vec![
+            unix_dial("/run/c/db.sock", "/run/db.sock"),
+            serve("/run/c/api.sock", 8080),
+            unix_serve("/run/c/rpc.sock", "/tmp/rpc.sock"),
+        ]);
+        let channels = guest_loopback_channels(&manifest, 0, "macos").unwrap();
+        assert_eq!(
+            channels,
+            vec![
+                LoopbackChannel {
+                    direction: LoopbackDirection::Dial,
+                    endpoint: GuestSocketEndpoint::Unix("/run/db.sock".into()),
+                    vsock_port: VSOCK_UNIX_BASE_PORT,
+                },
+                LoopbackChannel {
+                    direction: LoopbackDirection::Serve,
+                    endpoint: GuestSocketEndpoint::Tcp(8080),
+                    vsock_port: VSOCK_UNIX_BASE_PORT + 3,
+                },
+                LoopbackChannel {
+                    direction: LoopbackDirection::Serve,
+                    endpoint: GuestSocketEndpoint::Unix("/tmp/rpc.sock".into()),
+                    vsock_port: VSOCK_UNIX_BASE_PORT + 5,
+                },
+            ]
+        );
+        assert_eq!(
+            loopback_channels_config(&channels).unwrap(),
+            "dial:/run/db.sock:65536,serve:8080:65539,serve:/tmp/rpc.sock:65541"
+        );
+    }
+
+    /// A guest UNIX socket is not an `AF_INET` socket, so `AF_INET` hijacking
+    /// does not take it from the guest and it is delivered; a TSI feature
+    /// beyond `AF_INET` refuses every presentation.
+    #[test]
+    fn a_guest_path_survives_inet_hijacking_and_nothing_wider() {
+        let manifest = presented(vec![unix_dial("/run/c/db.sock", "/run/db.sock")]);
+        assert_eq!(
+            guest_loopback_channels(&manifest, KRUN_TSI_HIJACK_INET, "macos")
+                .unwrap()
+                .len(),
+            1
+        );
+        let error =
+            guest_loopback_channels(&manifest, KRUN_TSI_HIJACK_INET | 1 << 1, "macos").unwrap_err();
+        assert!(error.detail.contains("TSI features 0x3"), "{error}");
+        let linux = guest_loopback_channels(&manifest, 0, "linux").unwrap_err();
+        assert!(
+            linux.detail.contains("linux") && linux.detail.contains("guestPath"),
+            "{linux}"
+        );
+    }
+
+    /// A guest socket under a share the worker mounts would be a node in the
+    /// host directory behind it, so it is refused by name.
+    #[test]
+    fn a_guest_path_under_a_host_share_is_refused_by_name() {
+        for guest in ["/work/db.sock", "/data/db.sock", "/data", "/work/a/b.sock"] {
+            let manifest = presented(vec![unix_dial("/run/c/db.sock", guest)]);
+            let error = guest_loopback_channels(&manifest, 0, "macos").unwrap_err();
+            assert!(error.detail.contains(guest), "{guest}: {error}");
+        }
+        for guest in ["/workspace.sock", "/database/db.sock", "/tmp/data/db.sock"] {
+            let manifest = presented(vec![unix_dial("/run/c/db.sock", guest)]);
+            assert!(
+                guest_loopback_channels(&manifest, 0, "macos").is_ok(),
+                "{guest}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_native_tier_refuses_a_guest_path_by_name() {
+        let error = refuse_guest_endpoint_off_the_guest_tier(
+            Tier::Native,
+            &unix_dial("/run/c/db.sock", "/run/db.sock"),
+        )
+        .unwrap_err();
+        assert!(
+            error.detail.contains("/run/db.sock") && error.detail.contains("native"),
+            "{error}"
+        );
+    }
+
+    /// §2 `guestState` compiles only on the microVM tier and only with the
+    /// worker's lease for exactly that namespace.
+    #[test]
+    fn guest_state_compiles_only_with_its_lease_on_the_microvm_tier() {
+        let committed = ConfinementManifest::new()
+            .with_guest_state("service")
+            .unwrap()
+            .commit(None)
+            .unwrap();
+        for tier in [Tier::Native, Tier::MicroVm] {
+            let error =
+                capabilities_from_manifest(&committed, &std::env::temp_dir(), tier).unwrap_err();
+            assert!(error.detail.contains("guestState"), "{tier:?}: {error}");
+        }
+    }
+
+    /// An owner-only state root with the namespace `service`, a link
+    /// `linked` to it, and a regular file `file`.
+    fn state_root() -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(root.join("service")).unwrap();
+        std::os::unix::fs::symlink(root.join("service"), root.join("linked")).unwrap();
+        fs::write(root.join("file"), b"").unwrap();
+        (fixture, root)
+    }
+
+    /// Every refusal `GuestState::open` makes, and the lease a second open
+    /// meets while the first is held. Releasing a lease is asserted in
+    /// `tests/guest_state_admission.rs`, a binary nothing forks in: here a
+    /// sibling test's forked child can hold the descriptor until it execs.
+    #[test]
+    fn guest_state_open_refuses_by_name_and_admits_one_holder() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_fixture, root) = state_root();
+        let error = GuestState::open(None, "service").unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::NotProvisioned);
+        assert!(error.detail.contains("--persistent-state-root"), "{error}");
+        for (namespace, what) in [
+            ("absent", "not a provisioned directory"),
+            ("linked", "not a provisioned directory"),
+            ("file", "not a provisioned directory"),
+        ] {
+            let error = GuestState::open(Some(&root), namespace).unwrap_err();
+            assert_eq!(error.code, crate::ErrorCode::NotProvisioned, "{namespace}");
+            assert!(error.detail.contains(what), "{namespace}: {error}");
+        }
+        let held = GuestState::open(Some(&root), "service").unwrap();
+        assert_eq!(held.path(), root.join("service"));
+        let busy = GuestState::open(Some(&root), "service").unwrap_err();
+        assert_eq!(busy.code, crate::ErrorCode::ResourceConflict);
+        assert!(
+            busy.retryable && busy.detail.contains("already in use"),
+            "{busy}"
+        );
+        drop(held);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
+        let error = GuestState::open(Some(&root), "service").unwrap_err();
+        assert!(error.detail.contains("writable by no one else"), "{error}");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// The VMM is granted the leased directory only on the microVM tier and
+    /// only for the namespace the document names.
+    #[test]
+    fn guest_state_compiles_with_its_own_lease_and_no_other() {
+        let (_fixture, root) = state_root();
+        fs::create_dir(root.join("other")).unwrap();
+        let committed = ConfinementManifest::new()
+            .with_guest_state("service")
+            .unwrap()
+            .commit(None)
+            .unwrap();
+        let service = GuestState::open(Some(&root), "service").unwrap();
+        let other = GuestState::open(Some(&root), "other").unwrap();
+        let run_rootfs = std::env::temp_dir();
+        compile_capabilities(&committed, &run_rootfs, Tier::MicroVm, Some(&service))
+            .expect("its own lease on the microVM tier");
+        for (tier, lease) in [(Tier::MicroVm, &other), (Tier::Native, &service)] {
+            let error =
+                compile_capabilities(&committed, &run_rootfs, tier, Some(lease)).unwrap_err();
+            assert!(error.detail.contains("guestState"), "{tier:?}: {error}");
+        }
+    }
+
+    /// The state root's rules for one run: a socket beneath it is refused
+    /// with or without `guestState`; a run granted a namespace leaves with
+    /// its lease; without a root nothing is checked or leased. The lease is
+    /// macOS's alone: elsewhere the grant is refused by name.
+    #[test]
+    fn admission_refuses_sockets_beneath_the_root_and_leases_the_namespace() {
+        let (_fixture, root) = state_root();
+        let beneath = format!("{}/service/db.sock", root.display());
+        let elsewhere = "/run/c/db.sock";
+        for guest_state in [false, true] {
+            let base = if guest_state {
+                ConfinementManifest::new()
+                    .with_guest_state("service")
+                    .unwrap()
+            } else {
+                ConfinementManifest::new()
+            };
+            let refused = base
+                .clone()
+                .with_unix_socket(UnixSocketGrant::connect(beneath.as_str()))
+                .unwrap();
+            let error = admit_guest_state(&refused, Some(&root)).unwrap_err();
+            assert!(error.detail.contains(&beneath), "{error}");
+            let fine = base
+                .with_unix_socket(UnixSocketGrant::connect(elsewhere))
+                .unwrap();
+            match admit_guest_state(&fine, Some(&root)) {
+                Ok(lease) => {
+                    assert!(cfg!(target_os = "macos") || !guest_state);
+                    assert_eq!(
+                        lease.map(|lease| lease.path().to_path_buf()),
+                        guest_state.then(|| root.join("service"))
+                    );
+                }
+                Err(error) => {
+                    assert!(!cfg!(target_os = "macos") && guest_state, "{error}");
+                    assert!(error.detail.contains(std::env::consts::OS), "{error}");
+                }
+            }
+        }
+        for os in ["linux", "freebsd"] {
+            let error = refuse_guest_state_off(os, "service").unwrap_err();
+            assert!(
+                error.detail.contains(os) && error.detail.contains("service"),
+                "{error}"
+            );
+        }
+        refuse_guest_state_off("macos", "service").unwrap();
+        let unrooted = ConfinementManifest::new()
+            .with_unix_socket(UnixSocketGrant::connect(beneath.as_str()))
+            .unwrap();
+        assert!(admit_guest_state(&unrooted, None).unwrap().is_none());
+        let error = refuse_sockets_under_state_root(
+            &root,
+            &[
+                UnixSocketGrant::connect(elsewhere),
+                UnixSocketGrant::bind(beneath.as_str()),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.detail.contains(&beneath), "{error}");
+        refuse_sockets_under_state_root(&root, &[UnixSocketGrant::connect(elsewhere)]).unwrap();
     }
 
     /// Acceptance test 8: off macOS the presentation is refused by name.
@@ -1826,15 +2380,15 @@ mod tests {
     #[test]
     fn the_native_tier_refuses_a_guest_port_by_name() {
         let error =
-            refuse_guest_port_off_the_guest_tier(Tier::Native, &dial("/run/c/db.sock", 13306))
+            refuse_guest_endpoint_off_the_guest_tier(Tier::Native, &dial("/run/c/db.sock", 13306))
                 .unwrap_err();
         assert!(error.detail.contains("13306") && error.detail.contains("native"));
         assert!(
-            refuse_guest_port_off_the_guest_tier(Tier::MicroVm, &dial("/run/c/db.sock", 13306))
+            refuse_guest_endpoint_off_the_guest_tier(Tier::MicroVm, &dial("/run/c/db.sock", 13306))
                 .is_ok()
         );
         assert!(
-            refuse_guest_port_off_the_guest_tier(
+            refuse_guest_endpoint_off_the_guest_tier(
                 Tier::Native,
                 &UnixSocketGrant::connect("/run/c/db.sock")
             )

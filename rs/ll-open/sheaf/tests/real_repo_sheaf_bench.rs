@@ -150,9 +150,7 @@ fn extract_crate_imports(content: &str) -> Vec<String> {
             Some(r) => r,
             None => continue,
         };
-        let end = rest
-            .find(|c: char| matches!(c, ':' | ';' | ' ' | '{' | ','))
-            .unwrap_or(rest.len());
+        let end = rest.find([':', ';', ' ', '{', ',']).unwrap_or(rest.len());
         let module = &rest[..end];
         if !module.is_empty() {
             out.push(module.to_string());
@@ -249,8 +247,7 @@ fn seed_topology() -> (
         !edges.is_empty(),
         "parser must derive at least one import edge from this crate's sources"
     );
-    let mut edge_id_seq = 100u32;
-    for &(a, b) in &edges {
+    for (edge_id_seq, &(a, b)) in (100u32..).zip(&edges) {
         complex.add_edge(
             edge_id_seq,
             a,
@@ -261,7 +258,6 @@ fn seed_topology() -> (
             identifier_projection(),
             false,
         );
-        edge_id_seq += 1;
     }
 
     let mut cache: SheafCache<FileStalk, &'static str> = SheafCache::new().with_complex(complex);

@@ -12,6 +12,14 @@ Byte-compatible hoist of rosary's `src/dsse.rs` (bead `ley-line-open-319a08`): i
 - **`sign_payload` / `verify_payload`** — sign/verify over an `Ed25519RootSigner` from `leyline-sign`.
 - **`ParseError` / `VerifyError`** — typed failure modes for malformed envelopes and signature mismatches.
 
+## Signing with an external key
+
+Create an `UnsignedStatement` and send `pae(PAYLOAD_TYPE, &unsigned.to_json_vec())`
+to the external signer, such as `leyline-sign-helper`. Pass its raw 64-byte Ed25519
+signature and the signer's public key to `unsigned.with_signature(&signature, &key)`.
+The method verifies the signature and returns the envelope with the key's
+canonical identifier.
+
 ## Wire format
 
 ```json

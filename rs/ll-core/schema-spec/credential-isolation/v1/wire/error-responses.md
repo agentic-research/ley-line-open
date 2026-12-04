@@ -102,7 +102,7 @@ genuinely needs (e.g. an OpenAI rate-limit body that documents
 which model + which limit hit).
 
 The collapse therefore applies ONLY to statuses the proxy itself
-emits: 401/403/404/429/502/503. Any other status the proxy returns
+emits: 401/404/429/502/503 (403 is reserved and never emitted; see the table above). Any other status the proxy returns
 came from upstream verbatim.
 
 ## What error responses MUST NOT include

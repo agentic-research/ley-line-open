@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: James Gardner <jamestexasgardner@gmail.com>
+Date: Sun, 29 Nov 2026 12:00:00 -0600
+Subject: [PATCH 1/2] init: present declared connections as guest UNIX sockets
+
+Patch 0010 presents each connection the embedder declares as TCP on the
+guest's loopback. A workload whose transport is a UNIX socket by design
+cannot be given its channel that way without changing the workload.
+
+A KRUN_LOOPBACK_CHANNELS entry may now carry an absolute guest path in
+place of the TCP port (the embedder keeps it free of ',' and ':'):
+
+  dial:<path>:<vsock port>   init binds a UNIX stream socket at <path>,
+                             mode 0600, before the workload starts; each
+                             connection the workload makes there is joined
+                             to the host's <vsock port>. The path's parent
+                             directories must be real directories, and a
+                             path already taken stops the guest.
+  serve:<path>:<vsock port>  each connection the host makes on <vsock port>
+                             is joined to the workload's listener at
+                             <path>, held under the same bound as a TCP
+                             serve channel. The relay connects only when
+                             the path itself is a socket under real
+                             directories, never through a symbolic link.
+
+A list of long paths does not fit on the kernel command line (2048 bytes
+on arm64), so KRUN_LOOPBACK_CHANNELS may instead name a regular file of
+at most 16 KiB holding the list: a value starting with '/' is read from
+that file, not followed through a link. A TCP-only list given inline
+behaves as before. Init removes the file once it has read it, as it
+removes the exec config.
+
+Signed-off-by: James Gardner <jamestexasgardner@gmail.com>
+Signed-off-by: jamestexas <18285880+jamestexas@users.noreply.github.com>
+---
+ src/init_blob/init/init.c | 167 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 155 insertions(+), 12 deletions(-)
+
+diff --git a/src/init_blob/init/init.c b/src/init_blob/init/init.c
+--- a/src/init_blob/init/init.c
++++ b/src/init_blob/init/init.c
+@@ -19,6 +19,7 @@
+ #include <sys/resource.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
++#include <sys/un.h>
+ #if __FreeBSD__
+ #include <kenv.h>
+ #include <libutil.h>
+@@ -1819,8 +1820,11 @@ static int deny_datagram_sockets(void)
+ 
+ /*
+  * The connections the VMM's embedder declared for this guest, presented to
+- * an unmodified workload as TCP on the guest's loopback interface.
+- * KRUN_LOOPBACK_CHANNELS lists them, comma-separated:
++ * an unmodified workload as TCP on the guest's loopback interface or as a
++ * UNIX socket at a guest path. KRUN_LOOPBACK_CHANNELS lists them,
++ * comma-separated, or names (when it starts with '/') a regular file of at
++ * most LOOPBACK_CONFIG_MAX bytes holding that list, since a list of long
++ * paths does not fit on the kernel command line:
+  *
+  *   dial:<tcp port>:<vsock port>   init listens on 127.0.0.1:<tcp port>;
+  *                                  each connection the workload makes there
+@@ -1834,6 +1838,13 @@ static int deny_datagram_sockets(void)
+  *                                  workload listens is held until it does,
+  *                                  within SERVE_HOLD_MS.
+  *
++ * In place of <tcp port>, an absolute path (it starts with '/', and holds no
++ * ',' or ':') presents the channel as a UNIX stream socket there: a dial
++ * channel's socket is bound by init, mode 0600, before the workload starts,
++ * and its parent directories must be real directories; a serve channel
++ * connects to the workload's socket at the path only when the path itself is
++ * a socket under real directories, never through a symbolic link.
++ *
+  * The embedder computes the list; init derives nothing. Every listener is
+  * bound before the workload starts, so the workload can neither take a dial
+  * port first nor find one missing, and a vsock port is reachable only if
+@@ -1850,6 +1861,8 @@ static int deny_datagram_sockets(void)
+ struct loopback_channel {
+     bool serve;
+     unsigned int tcp_port;
++    /* The guest path of a UNIX-socket channel, or "" for a TCP one. */
++    char unix_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+     unsigned int vsock_port;
+     int listener;
+ };
+@@ -1901,16 +1914,30 @@ static int parse_loopback_channels(char *list, struct loopback_channel *channels
+             printf("KRUN_LOOPBACK_CHANNELS: unknown direction '%s'\n", entry);
+             return -1;
+         }
+-        if (parse_port(tcp, 65535, &channels[*count].tcp_port) < 0 ||
+-            parse_port(vsock, 0xffffffffUL, &channels[*count].vsock_port) < 0) {
++        channels[*count].tcp_port = 0;
++        channels[*count].unix_path[0] = '\0';
++        if (tcp[0] == '/') {
++            if (strlen(tcp) >= sizeof(channels[*count].unix_path)) {
++                printf("KRUN_LOOPBACK_CHANNELS: path too long in '%s'\n", entry);
++                return -1;
++            }
++            strcpy(channels[*count].unix_path, tcp);
++        } else if (parse_port(tcp, 65535, &channels[*count].tcp_port) < 0) {
++            printf("KRUN_LOOPBACK_CHANNELS: malformed port in '%s'\n", entry);
++            return -1;
++        }
++        if (parse_port(vsock, 0xffffffffUL, &channels[*count].vsock_port) < 0) {
+             printf("KRUN_LOOPBACK_CHANNELS: malformed port in '%s'\n", entry);
+             return -1;
+         }
+         for (i = 0; i < *count; i++) {
+-            if (channels[i].tcp_port == channels[*count].tcp_port ||
+-                channels[i].vsock_port == channels[*count].vsock_port) {
+-                printf("KRUN_LOOPBACK_CHANNELS: port %u or %u listed twice\n",
+-                       channels[*count].tcp_port, channels[*count].vsock_port);
++            if (channels[i].vsock_port == channels[*count].vsock_port ||
++                (channels[i].tcp_port != 0 &&
++                 channels[i].tcp_port == channels[*count].tcp_port) ||
++                (channels[i].unix_path[0] != '\0' &&
++                 strcmp(channels[i].unix_path, channels[*count].unix_path) == 0)) {
++                printf("KRUN_LOOPBACK_CHANNELS: '%s' or vsock port %u listed twice\n",
++                       tcp, channels[*count].vsock_port);
+                 return -1;
+             }
+         }
+@@ -1928,6 +1955,26 @@ static void loopback_address(struct sockaddr_in *address, unsigned int port)
+     address->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+ }
+ 
++static void unix_address(struct sockaddr_un *address, const char *path)
++{
++    memset(address, 0, sizeof(*address));
++    address->sun_family = AF_UNIX;
++    strcpy(address->sun_path, path);
++}
++
++/*
++ * True when `path` is a socket itself (lstat, so a link is not one) whose
++ * parent directories are real directories. A serve relay connects only to
++ * such a path: nothing at the declared path redirects it elsewhere.
++ */
++static bool real_socket_path(const char *path)
++{
++    struct stat existing;
++
++    return real_directory_path(path, false) && lstat(path, &existing) == 0 &&
++           S_ISSOCK(existing.st_mode);
++}
++
+ static void vsock_address(struct sockaddr_vm *address, unsigned int cid,
+                           unsigned int port)
+ {
+@@ -1940,8 +1987,10 @@ static void vsock_address(struct sockaddr_vm *address, unsigned int cid,
+ static int open_loopback_listener(struct loopback_channel *channel)
+ {
+     struct sockaddr_in inet;
++    struct sockaddr_un local;
+     struct sockaddr_vm vm;
+-    int fd;
++    mode_t mask;
++    int fd, bound;
+ 
+     if (channel->serve) {
+         fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+@@ -1951,6 +2000,22 @@ static int open_loopback_listener(struct loopback_channel *channel)
+             perror("KRUN_LOOPBACK_CHANNELS: serve listener");
+             return -1;
+         }
++    } else if (channel->unix_path[0] != '\0') {
++        if (!real_directory_path(channel->unix_path, false)) {
++            printf("KRUN_LOOPBACK_CHANNELS: %s is not under real directories\n",
++                   channel->unix_path);
++            return -1;
++        }
++        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++        unix_address(&local, channel->unix_path);
++        /* Mode 0600: the socket is init's, offered to the workload alone. */
++        mask = umask(0177);
++        bound = fd >= 0 ? bind(fd, (struct sockaddr *)&local, sizeof(local)) : -1;
++        umask(mask);
++        if (bound < 0 || listen(fd, 128) < 0) {
++            perror(channel->unix_path);
++            return -1;
++        }
+     } else {
+         fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+         loopback_address(&inet, channel->tcp_port);
+@@ -2042,22 +2107,41 @@ static int poll_until(struct pollfd *fds, nfds_t count, long deadline)
+ static int connect_workload(const struct loopback_channel *channel, int host)
+ {
+     struct sockaddr_in inet;
++    struct sockaddr_un local;
++    struct sockaddr *address = (struct sockaddr *)&inet;
++    socklen_t address_length = sizeof(inet);
+     struct pollfd fds[2];
+     long deadline = monotonic_ms() + SERVE_HOLD_MS, wait;
+     int delay = SERVE_RETRY_FIRST_MS, error, fd, flags, ready;
++    int family = channel->unix_path[0] != '\0' ? AF_UNIX : AF_INET;
+     bool last = false;
+     socklen_t length;
+ 
+-    loopback_address(&inet, channel->tcp_port);
++    if (family == AF_UNIX) {
++        unix_address(&local, channel->unix_path);
++        address = (struct sockaddr *)&local;
++        address_length = sizeof(local);
++    } else {
++        loopback_address(&inet, channel->tcp_port);
++    }
+     for (;;) {
+-        fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++        fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+         if (fd < 0) {
+             return -1;
+         }
+         error = 0;
+-        if (connect(fd, (struct sockaddr *)&inet, sizeof(inet)) < 0) {
++        if (family == AF_UNIX && !real_socket_path(channel->unix_path)) {
++            /* Nothing listens there yet, or what is there is not a socket. */
++            error = errno == ENOENT ? ECONNREFUSED : ENOTSOCK;
++        } else if (connect(fd, address, address_length) < 0) {
+             error = errno;
+         }
++        /* A UNIX socket whose backlog is full refuses a non-blocking connect
++         * with EAGAIN where TCP would leave it in progress: wait as for a
++         * listener that is not up yet. */
++        if (family == AF_UNIX && error == EAGAIN) {
++            error = ECONNREFUSED;
++        }
+         if (error == EINPROGRESS) {
+             /*
+              * Something listens, and its handshake has not completed (a full
+@@ -2248,6 +2332,52 @@ static void run_loopback_relay(struct loopback_channel *channels, int count)
+     }
+ }
+ 
++/*
++ * The channel list from the file KRUN_LOOPBACK_CHANNELS names: a regular
++ * file, not a link, of 1 to LOOPBACK_CONFIG_MAX bytes with no NUL, read
++ * until all of it is in. 16 KiB holds LOOPBACK_CHANNELS_MAX entries at the
++ * longest path. Returns the list, or NULL.
++ */
++#define LOOPBACK_CONFIG_MAX (16 * 1024)
++static char *read_loopback_config(const char *path)
++{
++    struct stat st;
++    char *list = NULL;
++    ssize_t n;
++    off_t got = 0;
++    int fd;
++
++    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    if (fd < 0 || fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
++        st.st_size <= 0 || st.st_size > LOOPBACK_CONFIG_MAX ||
++        (list = malloc(st.st_size + 1)) == NULL) {
++        goto fail;
++    }
++    while (got < st.st_size) {
++        n = read(fd, list + got, st.st_size - got);
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n <= 0) {
++            goto fail;
++        }
++        got += n;
++    }
++    close(fd);
++    list[got] = '\0';
++    if (strlen(list) != (size_t)got) {
++        free(list);
++        return NULL;
++    }
++    return list;
++fail:
++    if (fd >= 0) {
++        close(fd);
++    }
++    free(list);
++    return NULL;
++}
++
+ /*
+  * Bind every channel KRUN_LOOPBACK_CHANNELS lists and start the relay that
+  * serves them. Returns 0 with nothing to do, 0 once the relay runs, and -1
+@@ -2265,6 +2395,19 @@ static int start_loopback_channels(void)
+     if (list == NULL) {
+         return 0;
+     }
++    if (list[0] == '/') {
++        char *contents = read_loopback_config(list);
++
++        if (contents == NULL) {
++            printf("KRUN_LOOPBACK_CHANNELS: cannot read the list at %s\n", list);
++            free(list);
++            return -1;
++        }
++        /* Read once, as the exec config is: the workload does not see it. */
++        unlink(list);
++        free(list);
++        list = contents;
++    }
+     if (parse_loopback_channels(list, channels, &count) < 0) {
+         free(list);
+         return -1;
+-- 
+2.54.0 (Apple Git-157)
+

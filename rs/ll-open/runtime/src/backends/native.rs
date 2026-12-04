@@ -262,8 +262,8 @@ pub fn execute_with_ready(
     } else {
         None
     };
-    nono::Sandbox::apply_auto(&capabilities).map_err(|error| {
-        ExecutionError::backend(format!("apply native nono confinement: {error}"))
+    crate::backends::sandbox::apply(&capabilities).map_err(|failure| {
+        ExecutionError::backend(format!("apply native nono confinement: {failure}"))
     })?;
 
     // Reported *after* the policy is irreversibly applied, so the digest

@@ -47,12 +47,24 @@ docstring for full semantics.
 | `$Doc(text)` | field, struct, enum, enumerant | documentation text | Descriptions that must survive into a generated schema (capnp drops `#` comments); MCP tool/property descriptions |
 | `$Optional` | field | (no value — flag only) | Curated required-subsets — the field drops out of JSON Schema `required` |
 | `$Default(json)` | field | JSON-encoded default value (`2`, `false`, `"task"`, `""`) | JSON Schema `default`; MCP tool argument defaults |
-| `$Op(name, input, output, errors)` | struct, interface | operation name + triple | Tool calls, vault-proxy calls, sign-helper RPCs |
+| `$Map` | field (`List(Entry)`) | (no value — flag only) | A string-keyed dictionary carried as a list of `{key, value}` entries |
+| `$Position(n)` | field | zero-based position (`UInt16`) | A positional CLI argument rather than a flag (`cloister runtime plan <bundle>`) |
+| `$ValueName(text)` | field | help placeholder, without brackets | `--terraform <file>`, `--env <name>` |
+| `$Op(name, input, output, errors, tags)` | struct, interface | operation name + triple + opaque consumer tags | Tool calls, vault-proxy calls, sign-helper RPCs; `tags` marks a command for its consumer (`standalone`) |
 
-`$Doc` / `$Optional` / `$Default` are lowered by the schema-bridge
-JSON-Schema (`jsonschema`) and tool-definitions (`tooldefs`) emitters —
-`$Doc`→`description`, `$Optional`→dropped-from-`required`,
-`$Default`→`default`. zod/Go do NOT express them today (explicit no-op).
+What each schema-bridge emitter does with the field and op traits:
+
+| Trait | `jsonschema` | `tooldefs` | `zod` (validator and TS interface) | `go` |
+|-------|--------------|------------|------------------------------------|------|
+| `$Doc` | `description` | `description` | JSDoc comment | `//` doc comment |
+| `$Optional` | dropped from `required` | dropped from `required` | `.optional()` and `name?: T \| undefined` | ignored: the struct field is a plain value, and an absent key decodes as the zero value |
+| `$Default` | `default` | `default` | `.default(value)` | ignored |
+| `$Map` | object with `additionalProperties` | object with `additionalProperties` | `z.record(...)`, `Readonly<Record<string, T>>` | `map[string]T` |
+| `$Position` | dropped | `"x-leyline-cli-position": n` on the input property | dropped | dropped |
+| `$ValueName` | dropped | `"x-leyline-cli-value-name": "text"` on the input property | dropped | dropped |
+| `OpInfo.tags` | — | `_meta["leyline.dev/cliTags"]` on the tool, omitted when empty | — | — |
+
+Two fields of one struct claiming the same `$Position` are refused.
 The `tooldefs` emitter turns each `$Op` struct into an MCP `tools/list`
 entry `{name, description, inputSchema}`, using `$Op.name` as the tool
 name and the struct's `$Doc` as the tool description
@@ -126,7 +138,40 @@ pub trait VaultProxyCall {
 }
 ```
 
-### §3.4 Version-staging a new field
+### §3.4 Declaring a CLI command
+
+A consumer that generates its command line from `tooldefs` declares each
+command as an op whose input struct is its arguments:
+
+```capnp
+struct RuntimePlan $Traits.doc("Plan a bundle.")
+    $Traits.op((name = "runtime_plan", tags = ["standalone"])) {
+  bundle    @0 :Text $Traits.position(0);
+  terraform @1 :Text $Traits.optional $Traits.valueName("file");
+}
+```
+
+`tooldefs` emits:
+
+```json
+{
+  "name": "runtime_plan",
+  "description": "Plan a bundle.",
+  "_meta": {"leyline.dev/cliTags": ["standalone"]},
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "bundle": {"type": "string", "x-leyline-cli-position": 0},
+      "terraform": {"type": "string", "x-leyline-cli-value-name": "file"}
+    },
+    "required": ["bundle"]
+  }
+}
+```
+
+LLO does not interpret `tags`; the consumer gives them meaning.
+
+### §3.5 Version-staging a new field
 
 ```capnp
 struct ProxyCallReceipt {
@@ -141,7 +186,7 @@ field's absence." `$Unstable` signals "we may change this field's
 shape inside 0.2.0; don't pin." Remove `$Unstable` when the shape
 locks; keep `$Since` permanently.
 
-### §3.5 Deprecating a field
+### §3.6 Deprecating a field
 
 ```capnp
 struct ProxyCallReceipt {

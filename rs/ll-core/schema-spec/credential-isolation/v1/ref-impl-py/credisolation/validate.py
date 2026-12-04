@@ -8,28 +8,27 @@ from __future__ import annotations
 
 import re
 
-# Per wire/proxy-envelope.md §"Request":
-#   Interlace-Nonce: <22-byte-nonce-base64url-no-pad>
-#   Interlace-Ts:    <unix-ms-decimal>
-#   Interlace-Sig:   <ed25519-sig-base64url-no-pad>
-#   Interlace-Cert:  <der-base64url-no-pad>
+from .envelope import b64url_decode, b64url_encode
 
-# 22 base64url chars decode to 16 bytes; spec says "22-byte-nonce" which is
-# a 16-byte raw nonce in base64url no-padding (22 b64 chars = 16 bytes).
-NONCE_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]{22}$")
-TS_MS_RE = re.compile(r"^[1-9][0-9]+$")
-# Ed25519 sig is 64 raw bytes → 86 b64url no-pad chars (88 with padding).
-SIG_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]{86}$")
-# DER cert is variable length; just bound it loosely + check char class.
-CERT_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]{16,8192}$")
+# Interlace 0.1.0 lease envelope. The certificate and cryptographic
+# signature are verified by the recipient after this structural check.
+B64URL_RE = re.compile(r"[A-Za-z0-9_-]+")
+TS_MS_RE = re.compile(r"[1-9][0-9]*")
+CERT_RE = re.compile(r"Signet ([A-Za-z0-9_-]+)")
 
-REQUIRED_REQUEST_HEADERS: tuple[str, ...] = (
-    "Interlace-Cert",
-    "Interlace-Cert-Chain",
-    "Interlace-Sig",
-    "Interlace-Nonce",
-    "Interlace-Ts",
+REQUIRED_REQUEST_HEADERS = (
+    "Authorization",
+    "X-Signet-Sig",
+    "X-Signet-Nonce",
+    "X-Signet-Ts",
 )
+
+
+def decode_canonical_base64url(value: str) -> bytes:
+    if not B64URL_RE.fullmatch(value) or len(value) % 4 == 1:
+        return b""
+    decoded = b64url_decode(value)
+    return decoded if b64url_encode(decoded) == value else b""
 
 
 class EnvelopeReject(ValueError):
@@ -57,23 +56,15 @@ def validate_request_envelope(headers: dict[str, str]) -> None:
         if required.lower() not in norm:
             raise EnvelopeReject("missing_required_header", required)
 
-    if not NONCE_B64URL_RE.match(norm["interlace-nonce"]):
-        raise EnvelopeReject(
-            "malformed_nonce",
-            f"expected 22 base64url chars, got {norm['interlace-nonce']!r}",
-        )
-    if not TS_MS_RE.match(norm["interlace-ts"]):
-        raise EnvelopeReject(
-            "malformed_ts",
-            f"expected decimal unix-ms, got {norm['interlace-ts']!r}",
-        )
-    if not SIG_B64URL_RE.match(norm["interlace-sig"]):
-        raise EnvelopeReject(
-            "malformed_sig",
-            f"expected 86 base64url chars (Ed25519 sig), got {len(norm['interlace-sig'])} chars",
-        )
-    if not CERT_B64URL_RE.match(norm["interlace-cert"]):
-        raise EnvelopeReject("malformed_cert", "cert is not valid base64url")
+    if len(decode_canonical_base64url(norm["x-signet-nonce"])) < 16:
+        raise EnvelopeReject("malformed_nonce", "requires at least 16 nonce bytes")
+    if not TS_MS_RE.fullmatch(norm["x-signet-ts"]):
+        raise EnvelopeReject("malformed_ts", "requires a decimal Unix timestamp")
+    if len(decode_canonical_base64url(norm["x-signet-sig"])) != 64:
+        raise EnvelopeReject("malformed_sig", "requires a 64-byte signature")
+    cert = CERT_RE.fullmatch(norm["authorization"])
+    if cert is None or not decode_canonical_base64url(cert[1]):
+        raise EnvelopeReject("malformed_cert", "requires Signet and a base64url certificate")
 
 
 # ── service / path parsing ──────────────────────────────────────────────

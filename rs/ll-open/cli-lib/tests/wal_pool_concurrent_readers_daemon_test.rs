@@ -76,7 +76,7 @@ fn seeded_live_db(dir: &TempDir, n_rows: usize, pool_size: u32) -> LiveDb {
     LiveDb::new(writer, &path, pool_size).unwrap()
 }
 
-fn percentile(samples: &mut Vec<Duration>, p: f64) -> Duration {
+fn percentile(samples: &mut [Duration], p: f64) -> Duration {
     if samples.is_empty() {
         return Duration::ZERO;
     }

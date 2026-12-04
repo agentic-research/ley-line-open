@@ -295,7 +295,7 @@ async fn update_topology_over_uds_returns_affected_subset_not_whole_graph() {
         }
         restrictions.push_str(&format!(
             r#"{{"a":0,"b":{leaf},"boundary_hash":"{:02x}00000000000000000000000000000000000000000000000000000000000000","co_change_rate":0.5,"weights":[1.0],"agreement_dim":2}}"#,
-            0u8 ^ (leaf as u8)
+            (leaf as u8)
         ));
     }
     restrictions.push(']');
@@ -467,9 +467,8 @@ async fn sheaf_reap_observes_drift_over_uds() {
         r#"{"op":"sheaf_invalidate","regions":[0],"stalks":[{"id":0,"hash":"ee00000000000000000000000000000000000000000000000000000000000000","data":[99.0,0.5,42.0,7.0]}]}"#,
     )
     .await;
-    assert_eq!(
+    assert!(
         invalidate["count"].as_u64().unwrap_or(0) > 0,
-        true,
         "invalidate must produce a cascade (validates the d03e7d fix is still live); full: {invalidate}"
     );
 

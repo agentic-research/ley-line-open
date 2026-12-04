@@ -183,8 +183,6 @@ fn run_parallel(
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n);
         for wid in 0..n {
-            let root = root;
-            let prefix = prefix;
             let total = &total;
             handles.push(scope.spawn(move || {
                 let done = writer_loop(root, wid, per_writer, prefix);

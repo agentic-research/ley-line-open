@@ -111,14 +111,6 @@ fn percentile(samples: &mut [Duration], p: f64) -> Duration {
     samples[idx]
 }
 
-fn mean(samples: &[Duration]) -> Duration {
-    if samples.is_empty() {
-        return Duration::ZERO;
-    }
-    let sum: u128 = samples.iter().map(|d| d.as_nanos()).sum();
-    Duration::from_nanos((sum / samples.len() as u128) as u64)
-}
-
 // ── Phase A: solo-writer baseline (no readers) ─────────────────────────
 
 fn solo_writer_throughput(path: &Path, duration: Duration) -> f64 {
@@ -143,9 +135,7 @@ fn solo_writer_throughput(path: &Path, duration: Duration) -> f64 {
 struct ConcurrencyResult {
     journal_mode: &'static str,
     n_readers: usize,
-    duration: Duration,
     write_throughput: f64,
-    total_reads: u64,
     read_throughput: f64,
     read_p50: Duration,
     read_p99: Duration,
@@ -261,9 +251,7 @@ fn run_concurrency(
     ConcurrencyResult {
         journal_mode,
         n_readers,
-        duration,
         write_throughput: total_writes as f64 / secs,
-        total_reads,
         read_throughput: total_reads as f64 / secs,
         read_p50,
         read_p99,

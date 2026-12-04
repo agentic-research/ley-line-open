@@ -26,7 +26,6 @@ use wait_timeout::ChildExt;
 #[path = "../../runtime/tests/common/mod.rs"]
 mod common;
 #[path = "../../runtime/tests/conformance/mod.rs"]
-#[allow(dead_code)]
 mod conformance;
 mod hypervisor;
 
@@ -287,9 +286,7 @@ fn a_run_init_refuses_ends_failed_with_the_reason_in_its_output() {
             leyline_runtime::RunConnections::none(),
         )
         .expect("the worker starts the VM");
-    let outcome = backend
-        .wait_for_outcome("refused-tmp")
-        .expect("the run ends");
+    let outcome = backend.wait_outcome("refused-tmp").expect("the run ends");
     let output = outcome.output.expect("the run's output");
     let BackendRunStatus::Failed(error) = &outcome.status else {
         panic!(

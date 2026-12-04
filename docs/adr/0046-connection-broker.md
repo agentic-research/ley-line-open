@@ -44,7 +44,7 @@ What LLO has today:
 
 | Piece | State |
 |---|---|
-| confinement/v1 §6 `unixSocket.allow` | Shipped. Seatbelt per-path on native macOS; vsock↔UNIX mappings on the microVM tier (ADR-0036 O2), and a grant carrying `guestPort` is presented to the workload as TCP on the guest's loopback (Q7, libkrun patch 0010; macOS only); refused on native Linux (Landlock ≤ ABI 7 has no AF_UNIX right). |
+| confinement/v1 §6 `unixSocket.allow` | Shipped. Seatbelt per-path on native macOS; vsock↔UNIX mappings on the microVM tier (ADR-0036 O2), and a grant carrying `guestPort` is presented to the workload as TCP on the guest's loopback (Q7, libkrun patch 0010; macOS only), one carrying `guestPath` as a UNIX socket in the guest (`ley-line-open-db2172`, libkrun patch 0017; macOS only); refused on native Linux (Landlock ≤ ABI 7 has no AF_UNIX right). |
 | confinement/v1 §3 `network.connectLocal` | Shipped, list-valued since #494. Landlock `ConnectTcp` on Linux, `network-outbound (remote tcp "localhost:N")` on macOS; refused on the microVM tier. |
 | confinement/v1 §3 `network.allowHosts` | Refused on the native tiers ("route host-scoped egress through the proxy"). |
 | A proxy that §3 and §5 point at | None. |
@@ -532,6 +532,14 @@ mismatch refuses the run naming the connection and the grant:
 
 The guest address stays where Q7 put it: `guestPort` in the confinement manifest, committed
 by `confinementDigest`. The connections document does not repeat it.
+
+*Amended 2026-11-29 (`ley-line-open-db2172`, GitHub #601):* confinement/v1 §6 `guestPath`
+presents a grant as a UNIX socket at a guest path in place of `guestPort`. On the microVM
+tier an endpoint's one connect grant may carry either guest address; the rest of the rule
+is unchanged: exactly one connect grant on the endpoint, no `bind` or `connect-bind` grant
+on it or over it, whichever guest address any of them carries, and no §2 write grant over
+its directory. A confinement/v1 §2 `guestState` directory holding a §6 host socket is
+refused by the worker for the same reason (`ley-line-open-e0e595`).
 
 *Decided 2026-11-13 (owner, with cloister's review; recorded on `ley-line-open-5308b7`):*
 the rule is one-way, document ⊆ grants. Cloister emits §6 connect grants with `guestPort`

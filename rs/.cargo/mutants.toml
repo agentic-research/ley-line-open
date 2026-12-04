@@ -34,6 +34,19 @@ exclude_re = [
     # has no semantic target here.
     'process\.rs.*replace \| with \^ in observe_exit',
 
+    # `GuestState::open` opens a guestState namespace with
+    # `custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)`, mutated `| -> ^`
+    # (bead ley-line-open-b66529).
+    #
+    # The two are distinct single-bit open(2) flags — macOS 0x100000 and
+    # 0x100, Linux x86_64 0x10000 and 0x20000, Linux aarch64 0x4000 and
+    # 0x8000 — so `a | b` and `a ^ b` are the same integer and the same
+    # syscall argument, exactly as for `observe_exit` above. That both flags
+    # are honoured is asserted by the namespace refusals in
+    # `guest_state_admission` (a link at the namespace is refused); this entry
+    # only excludes the operator swap that cannot change the value.
+    'confinement\.rs.*replace \| with \^ in GuestState::open',
+
     # `KRUN_TSI_HIJACK_INET = 1 << 0`, mutated to `1 >> 0`.
     #
     # Shifting by zero is the identity in both directions, so `1 << 0` and

@@ -185,6 +185,12 @@ pub fn verify_payload(
     sig: &[u8; 64],
     key: &VerifyingKey,
 ) -> bool {
+    // A small-order key verifies a forged signature over any message under
+    // non-strict verification, so it authenticates nothing (bead
+    // ley-line-open-7bc811).
+    if key.is_weak() {
+        return false;
+    }
     let sig = ed25519_dalek::Signature::from_bytes(sig);
     key.verify(&pae(payload_type, payload), &sig).is_ok()
 }
@@ -400,6 +406,23 @@ impl UnsignedStatement {
         &self.0
     }
 
+    /// Construct an envelope from a detached Ed25519 signature.
+    ///
+    /// Send `pae(PAYLOAD_TYPE, &self.to_json_vec())` to the external signer.
+    /// The signature must verify with `key`, whose canonical identifier is
+    /// emitted as the envelope's key hint.
+    pub fn with_signature(
+        &self,
+        sig: &[u8; 64],
+        key: &VerifyingKey,
+    ) -> Result<Envelope, VerifyError> {
+        let payload = self.to_json_vec();
+        if !verify_payload(PAYLOAD_TYPE, &payload, sig, key) {
+            return Err(VerifyError::SignatureInvalid);
+        }
+        Ok(Envelope::from_signature(payload, *sig, key))
+    }
+
     /// The forensic record's bytes: exactly the raw statement JSON.
     pub fn to_json_vec(&self) -> Vec<u8> {
         self.0.to_json_vec()
@@ -439,10 +462,14 @@ impl Envelope {
     pub fn sign(statement: &Statement, signer: &Ed25519RootSigner) -> Self {
         let payload = statement.to_json_vec();
         let sig = sign_payload(PAYLOAD_TYPE, &payload, signer);
+        Self::from_signature(payload, sig, &signer.verifying_key())
+    }
+
+    fn from_signature(payload: Vec<u8>, sig: [u8; 64], key: &VerifyingKey) -> Self {
         Self {
             payload,
             signatures: vec![SignatureEntry {
-                keyid: leyline_sign::kid::canonical_kid(&signer.verifying_key()),
+                keyid: leyline_sign::kid::canonical_kid(key),
                 sig,
             }],
         }
@@ -947,6 +974,54 @@ mod tests {
         assert_eq!(value["_type"], STATEMENT_TYPE);
         assert!(value.get("signatures").is_none());
         assert!(value.get("payload").is_none());
+    }
+
+    #[test]
+    fn external_signature_produces_the_same_envelope_as_local_signing() {
+        let statement = vector_statement();
+        let unsigned = UnsignedStatement::from(statement.clone());
+        let signer = vector_signer();
+        let signature = signer
+            .sign_message(&pae(PAYLOAD_TYPE, &unsigned.to_json_vec()))
+            .to_bytes();
+        let key = signer.verifying_key();
+
+        let envelope = unsigned.with_signature(&signature, &key).unwrap();
+        assert_eq!(
+            envelope.to_json_vec(),
+            Envelope::sign(&statement, &signer).to_json_vec()
+        );
+        assert_eq!(envelope.verify(&key).unwrap(), statement);
+    }
+
+    /// A small-order key and the vacuous signature (R = identity, s = 0)
+    /// verify under non-strict Ed25519 for every message; the envelope
+    /// refuses them (bead ley-line-open-7bc811).
+    #[test]
+    fn external_signature_under_a_small_order_key_is_refused() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let key = VerifyingKey::from_bytes(&identity).expect("a valid encoding");
+        let mut vacuous = [0u8; 64];
+        vacuous[0] = 1;
+        let unsigned = UnsignedStatement::from(vector_statement());
+        assert!(matches!(
+            unsigned.with_signature(&vacuous, &key),
+            Err(VerifyError::SignatureInvalid)
+        ));
+    }
+
+    #[test]
+    fn external_signature_for_other_bytes_is_refused() {
+        let signer = vector_signer();
+        let signature = signer
+            .sign_message(&pae(PAYLOAD_TYPE, b"other bytes"))
+            .to_bytes();
+        let unsigned = UnsignedStatement::from(vector_statement());
+        assert!(matches!(
+            unsigned.with_signature(&signature, &signer.verifying_key()),
+            Err(VerifyError::SignatureInvalid)
+        ));
     }
 
     // ── shape invariants (parse, don't validate) ──────────────────────

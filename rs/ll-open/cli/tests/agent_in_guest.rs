@@ -226,20 +226,10 @@ fn an_agent_in_a_microvm_works_through_the_store_backed_filesystem() {
     .expect("libkrunfw was found a moment ago");
     let (rootfs, agent_digest) = guest_rootfs(&host, &tools);
 
-    // Lifetime 1: learn the tree root the grant authorizes, with an empty
-    // catalog.
-    let graph_root = host.graph_root("a.go");
-    host.write_catalog(&rootfs, &agent_digest, &graph_root);
-
-    // Lifetime 2: the run.
+    host.write_catalog(&rootfs, &agent_digest);
     let mut results = Results::default();
     let daemon = host.daemon("run");
-    let (_, root_now) = guest_harness::read_source(&daemon.sock, "a.go").expect("a.go");
-    assert_eq!(
-        format!("blake3-256:{root_now}"),
-        graph_root,
-        "a restart keeps the tree root"
-    );
+    let graph_root = host.graph_root(&daemon);
     let run_id = host.start_run(
         &daemon,
         "run",

@@ -104,7 +104,25 @@ fn every_execution_vector_builds_the_pinned_backend() {
                     "{name}"
                 );
             }
-            (BackendDeployment::MicroVm { config, workspace }, "microVm") => {
+            (
+                BackendDeployment::MicroVm {
+                    config,
+                    workspace,
+                    persistent_state_root,
+                },
+                "microVm",
+            ) => {
+                // Pinned as a path or as null, never left out: an absent
+                // key would read as null and hide a dropped field.
+                assert!(
+                    b.get("persistentStateRoot").is_some(),
+                    "{name}: the pinned microVm backend states persistentStateRoot"
+                );
+                assert_eq!(
+                    persistent_state_root.as_deref(),
+                    b["persistentStateRoot"].as_str().map(Path::new),
+                    "{name}"
+                );
                 assert_eq!(
                     config.worker,
                     PathBuf::from(b["worker"].as_str().unwrap()),

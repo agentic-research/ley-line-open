@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::io::Read;
 use std::os::fd::{BorrowedFd, FromRawFd};
 use std::os::unix::net::UnixStream;
@@ -12,8 +12,9 @@ use crate::{ExecutionError, ExecutionRequest, WorkerChannel};
 use serde::{Deserialize, Serialize};
 
 use super::confinement::{
-    LOOPBACK_CHANNELS_ENV, apply_manifest, check_channel_host_ends, committed_confinement,
-    guest_loopback_channels, guest_port_map, loopback_channels_env, vsock_unix_mappings,
+    GuestState, LOOPBACK_CHANNELS_ENV, admit_guest_state, apply_manifest_with_state,
+    check_channel_host_ends, committed_confinement, guest_loopback_channels, guest_port_map,
+    loopback_channels_config, vsock_unix_mappings,
 };
 use super::plan::{DirectoryRootfsResolver, KRUN_TSI_HIJACK_INET, KrunConfig, compile_plan};
 use super::volume::{materialize_ephemeral_rootfs, verify_ephemeral_rootfs};
@@ -40,6 +41,22 @@ pub const WORKSPACE_TAG: &str = "work";
 
 /// Where the guest sees its workspace, and its working directory.
 pub const WORKSPACE_DIR: &str = "/work";
+
+/// The operator's directory of provisioned confinement/v1 §2 `guestState`
+/// namespaces (bead `ley-line-open-e0e595`). Without it, a run granted one is
+/// refused by name.
+pub const PERSISTENT_STATE_ROOT_ARG: &str = "--persistent-state-root";
+
+/// The virtio-fs tag of a run's `guestState` directory.
+pub const GUEST_STATE_TAG: &str = "state";
+
+/// Where the guest sees its `guestState` directory.
+pub const GUEST_STATE_DIR: &str = "/data";
+
+/// Where the worker writes the guest init's channel list in the run's root
+/// (LLO libkrun patch 0017), as it writes [`EXEC_CONFIG_PATH`]: created
+/// exclusively, never through a link, read-only.
+pub const CHANNELS_CONFIG_PATH: &str = "/.leyline-channels";
 
 /// The guest init's mount list (LLO libkrun patch 0005): comma-separated
 /// `tag:directory` pairs init mounts as virtio-fs before the workload runs.
@@ -221,9 +238,17 @@ pub fn write_exec_config(
     rootfs: &std::path::Path,
     config: &ExecConfig,
 ) -> Result<(), ExecutionError> {
+    write_private_config(rootfs, EXEC_CONFIG_PATH, config.to_json().as_bytes())
+}
+
+fn write_private_config(
+    rootfs: &std::path::Path,
+    guest_path: &str,
+    bytes: &[u8],
+) -> Result<(), ExecutionError> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
-    let path = rootfs.join(EXEC_CONFIG_PATH.trim_start_matches('/'));
+    let path = rootfs.join(guest_path.trim_start_matches('/'));
     // `create_new` is O_CREAT|O_EXCL, which fails on any existing entry and
     // does not follow a symbolic link at the final component (POSIX), so a
     // link the rootfs placed there is refused rather than written through.
@@ -238,21 +263,21 @@ pub fn write_exec_config(
             // EIO and the like are the host's, and are not the spec's.
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 ExecutionError::invalid(format!(
-                    "write the workload's exec config at {EXEC_CONFIG_PATH} in the run's \
+                    "write worker configuration at {guest_path} in the run's \
                      root: {error}; the path is the worker's, and a rootfs may not hold it"
                 ))
             } else {
                 ExecutionError::backend(format!(
-                    "write the workload's exec config at {EXEC_CONFIG_PATH} in the run's \
+                    "write worker configuration at {guest_path} in the run's \
                      root: {error}"
                 ))
             }
         })?;
-    file.write_all(config.to_json().as_bytes())
+    file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|error| {
             ExecutionError::backend(format!(
-                "write the workload's exec config at {EXEC_CONFIG_PATH}: {error}"
+                "write worker configuration at {guest_path}: {error}"
             ))
         })
 }
@@ -303,20 +328,28 @@ fn workspace_share(
 /// start the workload there. The executable stays the rootfs's: the plan
 /// already anchors it at `/` (`guest_executable`), so it does not resolve
 /// against the share.
-fn mount_workspace(config: &mut KrunConfig) {
-    config.environment.push(
-        std::ffi::CString::new(format!(
-            "{VIRTIOFS_MOUNTS_ENV}={WORKSPACE_TAG}:{WORKSPACE_DIR}"
-        ))
-        .expect("static mount entry has no NUL"),
-    );
-    config.workdir = std::ffi::CString::new(WORKSPACE_DIR).expect("static workdir has no NUL");
+fn mount_guest_filesystems(config: &mut KrunConfig, workspace: bool, state: bool) {
+    let mut mounts = Vec::new();
+    if workspace {
+        mounts.push(format!("{WORKSPACE_TAG}:{WORKSPACE_DIR}"));
+        config.workdir = CString::new(WORKSPACE_DIR).expect("static workdir has no NUL");
+    }
+    if state {
+        mounts.push(format!("{GUEST_STATE_TAG}:{GUEST_STATE_DIR}"));
+    }
+    if !mounts.is_empty() {
+        config.environment.push(
+            CString::new(format!("{VIRTIOFS_MOUNTS_ENV}={}", mounts.join(",")))
+                .expect("static mount entries have no NUL"),
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerOptions {
     pub cas_root: PathBuf,
     pub run_root: PathBuf,
+    pub persistent_state_root: Option<PathBuf>,
     pub runtime_files: Vec<PathBuf>,
     pub devices: Vec<PathBuf>,
     /// Carry the guest's `AF_INET` sockets over vsock (`KRUN_TSI_HIJACK_INET`).
@@ -583,6 +616,7 @@ impl WorkerOptions {
         let mut arguments = arguments.into_iter();
         let mut cas_root = None;
         let mut run_root = None;
+        let mut persistent_state_root = None;
         let mut runtime_files = Vec::new();
         let mut devices = Vec::new();
 
@@ -606,6 +640,9 @@ impl WorkerOptions {
             match argument.to_str() {
                 Some("--cas-root") if cas_root.is_none() => cas_root = Some(value.into()),
                 Some("--run-root") if run_root.is_none() => run_root = Some(value.into()),
+                Some(PERSISTENT_STATE_ROOT_ARG) if persistent_state_root.is_none() => {
+                    persistent_state_root = Some(value.into());
+                }
                 Some("--runtime-file") => runtime_files.push(value.into()),
                 Some("--device") => devices.push(value.into()),
                 Some(WORKSPACE_SHARE_FD_ARG) if workspace_share_fd.is_none() => {
@@ -645,6 +682,7 @@ impl WorkerOptions {
                 .ok_or_else(|| ExecutionError::invalid("missing --cas-root option"))?,
             run_root: run_root
                 .ok_or_else(|| ExecutionError::invalid("missing --run-root option"))?,
+            persistent_state_root,
             runtime_files,
             devices,
             tsi_hijack_inet,
@@ -671,6 +709,8 @@ pub struct PreparedRun {
     /// The VM to build: the compiled plan with the workspace mount, the
     /// operator's socket hijacking, the port map and the vsock mappings.
     pub config: KrunConfig,
+    /// The confinement/v1 §2 `guestState` lease, held until the VMM exits.
+    pub guest_state: Option<GuestState>,
     /// The run's workspace share, when the run is granted a workspace: the
     /// socket the guest's `/work` device forwards its FUSE requests over.
     pub share: Option<UnixStream>,
@@ -716,6 +756,15 @@ pub fn prepare(
     // process holds is its standard streams and the declared share.
     let inherited = declared_descriptors(request, options.workspace_share_fd);
     refuse_undeclared_descriptors(&inherited, options.lifeline_fd)?;
+    // The operator's state root: decided after the inherited descriptors
+    // are audited, since the lease is this process's own descriptor, and
+    // before the rootfs is copied or a file is written into it, so a refusal
+    // (a socket beneath the root, a namespace another VM holds) leaves no
+    // run root behind. The lease is held from here until the VMM exits.
+    let guest_state = admit_guest_state(
+        committed.manifest(),
+        options.persistent_state_root.as_deref(),
+    )?;
     let resolver = DirectoryRootfsResolver::new(&options.cas_root);
     let mut config = compile_plan(&resolver, request)?;
     // The workload's argv and environment, bounded and refused by name here,
@@ -730,9 +779,11 @@ pub fn prepare(
             .map_err(|_| ExecutionError::invalid("executable is not UTF-8"))?,
     )?;
     move_exec_off_the_kernel_line(&mut config);
-    if share.is_some() {
-        mount_workspace(&mut config);
-    }
+    mount_guest_filesystems(
+        &mut config,
+        share.is_some(),
+        committed.manifest().dimensions().guest_state.is_some(),
+    );
     // `compile_plan` hardcodes 0 — a workload cannot widen its own boundary
     // through the request. Hijacking is applied here, from the operator's
     // command line, and nowhere else.
@@ -814,15 +865,23 @@ pub fn prepare(
     // the issuer can compute every port from the document they signed.
     config.vsock_unix_map = vsock_unix_mappings(manifest)?;
 
-    // ADR-0046 Q7: the grants carrying a `guestPort` are presented to the
-    // workload as TCP on the guest's loopback, by the guest init (LLO libkrun
-    // patch 0010). The list is a pure function of the same attested document
+    // The guest init presents each declared guestPort as loopback TCP and
+    // each guestPath as a Unix socket (LLO libkrun patches 0010 and 0017).
+    // The list is a pure function of the same attested document
     // (`guest_loopback_channels`), handed to init in a variable the request
     // cannot set (`refuse_reserved_environment`), so the guest-visible set is
     // exactly what the digest below commits to.
     let channels = guest_loopback_channels(manifest, config.tsi_features, std::env::consts::OS)?;
-    if let Some(variable) = loopback_channels_env(&channels) {
-        config.environment.push(variable);
+    if let Some(contents) = loopback_channels_config(&channels) {
+        write_private_config(
+            &config.rootfs.canonical_path,
+            CHANNELS_CONFIG_PATH,
+            contents.as_bytes(),
+        )?;
+        config.environment.push(
+            CString::new(format!("{LOOPBACK_CHANNELS_ENV}={CHANNELS_CONFIG_PATH}"))
+                .expect("static guest-channel locator has no NUL"),
+        );
     }
 
     // Every declared channel's host end can exist, or the run is refused
@@ -830,11 +889,16 @@ pub fn prepare(
     // (invariant I4; bead ley-line-open-bb2143).
     check_channel_host_ends(&config.vsock_unix_map)?;
 
-    apply_manifest(&committed, &config.rootfs.canonical_path)?;
+    apply_manifest_with_state(
+        &committed,
+        &config.rootfs.canonical_path,
+        guest_state.as_ref(),
+    )?;
 
     Ok(PreparedRun {
         confinement_digest: committed.digest().to_owned(),
         config,
+        guest_state,
         share,
         inherited,
     })
@@ -878,7 +942,7 @@ mod tests {
             port_map: Vec::new(),
             vsock_unix_map: Vec::new(),
         };
-        mount_workspace(&mut config);
+        mount_guest_filesystems(&mut config, true, false);
         assert_eq!(
             config.environment,
             vec![
@@ -1164,7 +1228,7 @@ mod tests {
             ]
         );
         // The workspace mount the worker adds afterwards is its own token.
-        mount_workspace(&mut config);
+        mount_guest_filesystems(&mut config, true, false);
         assert_eq!(config.environment.len(), 3);
     }
 
@@ -1417,6 +1481,70 @@ mod tests {
         );
     }
 
+    /// The guest init mounts the workspace and the `guestState` directory
+    /// it is told to, each at its own place, and nothing it is not told to.
+    #[test]
+    fn the_guest_mounts_are_exactly_the_granted_shares() {
+        let base = || KrunConfig {
+            run_id: "run".into(),
+            rootfs: ResolvedRootfs {
+                digest: DigestRef {
+                    algorithm: "blake3-256".into(),
+                    value: "0".repeat(64),
+                },
+                canonical_path: PathBuf::from("/rootfs"),
+            },
+            executable: CString::new("/bin/agent").unwrap(),
+            arguments: Vec::new(),
+            environment: Vec::new(),
+            workdir: CString::new("/").unwrap(),
+            vcpus: 1,
+            ram_mib: 256,
+            wall_time_ms: 1_000,
+            tsi_features: 0,
+            port_map: Vec::new(),
+            vsock_unix_map: Vec::new(),
+        };
+        for (workspace, state, mounts, workdir) in [
+            (false, false, None, "/"),
+            (false, true, Some("state:/data"), "/"),
+            (true, false, Some("work:/work"), "/work"),
+            (true, true, Some("work:/work,state:/data"), "/work"),
+        ] {
+            let mut config = base();
+            mount_guest_filesystems(&mut config, workspace, state);
+            let expected: Vec<CString> = mounts
+                .map(|list| CString::new(format!("{VIRTIOFS_MOUNTS_ENV}={list}")).unwrap())
+                .into_iter()
+                .collect();
+            assert_eq!(config.environment, expected, "{workspace} {state}");
+            assert_eq!(config.workdir, CString::new(workdir).unwrap());
+        }
+    }
+
+    /// The operator's state root is read once, and a second is refused.
+    #[test]
+    fn worker_options_carry_the_persistent_state_root_once() {
+        let base = [
+            "--cas-root",
+            "/cas",
+            "--run-root",
+            "/runs",
+            LIFELINE_FD_ARG,
+            "4",
+        ];
+        let options = WorkerOptions::parse(arguments(&base)).unwrap();
+        assert_eq!(options.persistent_state_root, None);
+        let mut with_root = base.to_vec();
+        with_root.extend_from_slice(&[PERSISTENT_STATE_ROOT_ARG, "/state"]);
+        let options = WorkerOptions::parse(arguments(&with_root)).unwrap();
+        assert_eq!(options.persistent_state_root, Some(PathBuf::from("/state")));
+        assert_eq!(options.cas_root, PathBuf::from("/cas"));
+        with_root.extend_from_slice(&[PERSISTENT_STATE_ROOT_ARG, "/other"]);
+        let error = WorkerOptions::parse(arguments(&with_root)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSpec, "{error}");
+    }
+
     #[test]
     fn worker_options_parse_every_option_once() {
         let options = WorkerOptions::parse(arguments(&[
@@ -1442,6 +1570,7 @@ mod tests {
             WorkerOptions {
                 cas_root: PathBuf::from("/cas"),
                 run_root: PathBuf::from("/runs"),
+                persistent_state_root: None,
                 runtime_files: vec![PathBuf::from("/lib/a"), PathBuf::from("/lib/b")],
                 devices: vec![PathBuf::from("/dev/kvm")],
                 tsi_hijack_inet: true,
@@ -1481,6 +1610,7 @@ mod tests {
         let options = WorkerOptions {
             cas_root: PathBuf::from("/nonexistent/leyline-cas"),
             run_root: PathBuf::from("/nonexistent/leyline-runs"),
+            persistent_state_root: None,
             runtime_files: Vec::new(),
             devices: Vec::new(),
             tsi_hijack_inet: false,

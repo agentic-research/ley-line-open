@@ -1,0 +1,79 @@
+{
+  "$comment": "bodyField number serialization (wire/injection-strategies.md § bodyField). Every number is re-emitted as JSON.stringify emits an ECMAScript Number; an integer literal outside ±(2^53 − 1) is refused, because a double cannot carry it exactly. A vector with expected_refusal MUST be refused, and its message names the reason. All credential values are fake.",
+  "version": "cloister/credential-isolation/v1",
+  "vectors": [
+    {
+      "name": "number_forms_follow_ecmascript",
+      "description": "1.0 → 1, 1e2 → 100, -0.0 → 0, 1E-7 → 1e-7, 1e21 → 1e+21, 2.50 → 2.5; the largest safe integer passes unchanged. Keys are sorted at every depth.",
+      "strategy": "bodyField",
+      "inputs": {
+        "credential": "client-secret-FAKEDEMO-9999",
+        "upstream_base": "https://oauth.example.com",
+        "strategy_params": {
+          "json_path": "client_secret"
+        },
+        "skill_request": {
+          "method": "POST",
+          "upstream_path": "token",
+          "query": "",
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body": "{\"z\":1.0,\"y\":1e2,\"x\":-0.0,\"w\":0.1,\"v\":9007199254740991,\"u\":[2.50,1E-7],\"t\":{\"s\":1e21}}"
+        }
+      },
+      "expected_upstream_request": {
+        "method": "POST",
+        "url": "https://oauth.example.com/token",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"client_secret\":\"client-secret-FAKEDEMO-9999\",\"t\":{\"s\":1e+21},\"u\":[2.5,1e-7],\"v\":9007199254740991,\"w\":0.1,\"x\":0,\"y\":100,\"z\":1}"
+      }
+    },
+    {
+      "name": "unsafe_integer_is_refused",
+      "description": "2^53 + 1 has no exact double; the proxy refuses rather than send a different number.",
+      "strategy": "bodyField",
+      "inputs": {
+        "credential": "client-secret-FAKEDEMO-9999",
+        "upstream_base": "https://oauth.example.com",
+        "strategy_params": {
+          "json_path": "client_secret"
+        },
+        "skill_request": {
+          "method": "POST",
+          "upstream_path": "token",
+          "query": "",
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body": "{\"grant_type\":\"client_credentials\",\"n\":9007199254740993}"
+        }
+      },
+      "expected_refusal": "integer too large"
+    },
+    {
+      "name": "unsafe_negative_integer_is_refused",
+      "description": "-(2^64 + 1) is refused for the same reason.",
+      "strategy": "bodyField",
+      "inputs": {
+        "credential": "client-secret-FAKEDEMO-9999",
+        "upstream_base": "https://oauth.example.com",
+        "strategy_params": {
+          "json_path": "client_secret"
+        },
+        "skill_request": {
+          "method": "POST",
+          "upstream_path": "token",
+          "query": "",
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body": "{\"n\":-18446744073709551617}"
+        }
+      },
+      "expected_refusal": "integer too large"
+    }
+  ]
+}

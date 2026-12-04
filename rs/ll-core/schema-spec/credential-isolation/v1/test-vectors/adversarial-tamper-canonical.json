@@ -4,17 +4,17 @@
   "vectors": [
     {
       "name": "envelope_body_tamper_after_signing",
-      "description": "Attacker observed a signed request, then attempted to replay it with a different body — but the signature commits to canonical-bytes-of-original-body. A conformant impl recomputes canonical bytes from the request actually received, reaches the digest below, and compares against the digest the signature covers. The attacker's 'claimed_digest_sha256_hex' is the sha256 of an unrelated string ('totally-different-bytes') — included to make 'actual != claimed' an actual byte-comparison check, not a hand-wave.",
+      "description": "The caller signed a request whose message was hi. A replay replaces it with bye. The digest of the received request differs from the digest of the originally signed bytes.",
       "kind": "envelope",
       "inputs": {
         "method": "POST",
-        "url": "/vault/proxy/openai/v1/chat/completions",
+        "url": "https://cloister.example/vault/proxy/openai/v1/chat/completions",
         "ts_ms": 1700000100000,
         "nonce_b64url_no_pad": "oaKjpKWmp6ipqqusra6vsA",
-        "body": "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        "body": "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"bye\"}]}"
       },
-      "claimed_digest_sha256_hex": "5c51c1e045e8951a5259408e50ef7540f5c97e7ce35b5dbc046d7e89c4069e38",
-      "expected_correct_digest_sha256_hex": "94817601cd2dfd982fb498761954399243e77734a6fe655882b12d6075555fe9"
+      "claimed_digest_sha256_hex": "a5b5d61127c6e5a74a9792783a68024e8fc391028cb9f7c3d1434f276f8421f3",
+      "expected_correct_digest_sha256_hex": "469548d4ffffc66a15cccca26405105d8b7685ab42a60860604b493952ee528c"
     },
     {
       "name": "receipt_capability_tag_strip",

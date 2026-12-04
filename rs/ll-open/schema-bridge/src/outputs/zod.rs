@@ -246,7 +246,7 @@ fn emit_ts_type(out: &mut String, s: &Struct) {
             writeln!(out, "export interface {} {{", s.name)
                 .expect("write! to String is infallible");
             for field in fields {
-                writeln!(out, "  {}: {};", field.name, render_ts_type(&field.ty))
+                writeln!(out, "  {};", render_ts_field(field))
                     .expect("write! to String is infallible");
             }
             writeln!(out, "}}").expect("write! to String is infallible");
@@ -268,7 +268,7 @@ fn emit_ts_type(out: &mut String, s: &Struct) {
             writeln!(out, "export interface {} {{", s.name)
                 .expect("write! to String is infallible");
             for field in fields {
-                writeln!(out, "  {}: {};", field.name, render_ts_type(&field.ty))
+                writeln!(out, "  {};", render_ts_field(field))
                     .expect("write! to String is infallible");
             }
             let disc = u
@@ -282,16 +282,22 @@ fn emit_ts_type(out: &mut String, s: &Struct) {
     }
 }
 
+fn render_ts_field(field: &StructField) -> String {
+    let ty = render_ts_type(&field.ty);
+    if field.optional {
+        format!("{}?: {ty} | undefined", field.name)
+    } else {
+        format!("{}: {ty}", field.name)
+    }
+}
+
 // Flat-union TS shape: a union of single-variant objects, each
 // inlining the base fields. Mirror of emit_zod_flat_union on the
 // runtime side.
 fn render_ts_flat_union(base_fields: &[StructField], u: &Union) -> String {
     let mut parts: Vec<String> = Vec::new();
     for variant in &u.variants {
-        let mut props: Vec<String> = base_fields
-            .iter()
-            .map(|f| format!("{}: {}", f.name, render_ts_type(&f.ty)))
-            .collect();
+        let mut props: Vec<String> = base_fields.iter().map(render_ts_field).collect();
         let inner = match &variant.ty {
             FieldType::Scalar(ScalarType::Void) => "null".to_owned(),
             other => render_ts_type(other),

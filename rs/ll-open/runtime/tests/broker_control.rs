@@ -15,6 +15,12 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// Every test takes `common::serial()`: they fork brokers, and some write the
+// stand-in broker script they then exec, so a fork on another test thread
+// could inherit that script's write descriptor and fail the exec with
+// ETXTBSY (bead ley-line-open-fb9dc6; the mechanism is in common::serial).
+mod common;
+
 use leyline_runtime::ExecutionError;
 use leyline_runtime::broker::control::{
     Args, BrokerProcess, Event, Request, WireOutcome, line, parse_args, serve,
@@ -120,6 +126,7 @@ fn canonical(document: &ConnectionsDocument) -> String {
 
 #[test]
 fn arguments_parse_in_either_order_and_refuse_by_name() {
+    let _serial = common::serial();
     let parse = |args: &[&str]| parse_args(args.iter().map(|a| (*a).to_owned()));
     assert_eq!(
         parse(&["--lifeline-fd", "3"]),
@@ -176,6 +183,7 @@ fn arguments_parse_in_either_order_and_refuse_by_name() {
 
 #[test]
 fn serve_binds_then_confines_then_attests_relays_and_drains() {
+    let _serial = common::serial();
     let (_dir, real) = channel_dir();
     let doc = document(&real, "127.0.0.1", echo());
     let endpoint = doc.connections()[0].endpoint_unix.clone();
@@ -261,6 +269,7 @@ fn serve_binds_then_confines_then_attests_relays_and_drains() {
 
 #[test]
 fn closing_the_control_pipe_ends_serve_without_a_drain() {
+    let _serial = common::serial();
     let (_dir, real) = channel_dir();
     let doc = document(&real, "127.0.0.1", echo());
     let mut broker = InProcess::new(|_| Ok(()));
@@ -292,6 +301,7 @@ fn refused(input: &str, confine_fails: bool) -> String {
 
 #[test]
 fn serve_refuses_every_bad_start_by_name() {
+    let _serial = common::serial();
     let (_dir, real) = channel_dir();
     let doc = document(&real, "127.0.0.1", 9);
     let start = |text: &str| {
@@ -323,6 +333,7 @@ fn serve_refuses_every_bad_start_by_name() {
 
 #[test]
 fn the_broker_process_exits_when_its_lifeline_ends() {
+    let _serial = common::serial();
     let (_dir, real) = channel_dir();
     let doc = document(&real, "127.0.0.1", 9);
     // A broker that answered ready is running; ending only its lifeline ends it.
@@ -351,6 +362,7 @@ fn the_broker_process_exits_when_its_lifeline_ends() {
 
 #[test]
 fn the_broker_process_refuses_off_macos_and_reports_ready_on_it() {
+    let _serial = common::serial();
     let (_dir, real) = channel_dir();
     let doc = document(&real, "127.0.0.1", echo());
     let mut broker = BrokerProcess::spawn(Path::new(BROKER), PeerPid::Any).expect("spawn");
@@ -381,6 +393,7 @@ fn the_broker_process_refuses_off_macos_and_reports_ready_on_it() {
 /// Dropping the handle kills and reaps the broker.
 #[test]
 fn dropping_the_handle_ends_the_broker() {
+    let _serial = common::serial();
     let broker = BrokerProcess::spawn(Path::new(BROKER), PeerPid::Any).unwrap();
     let pid = broker.pid() as i32;
     assert!(pid > 1);
@@ -400,6 +413,7 @@ fn dropping_the_handle_ends_the_broker() {
 /// path survives teardown.
 #[test]
 fn teardown_unlinks_only_the_sockets_the_broker_bound() {
+    let _serial = common::serial();
     let (_dir, real) = channel_dir();
     let doc = document(&real, "127.0.0.1", 9);
     let endpoint = doc.connections()[0].endpoint_unix.clone();
@@ -495,6 +509,7 @@ fn hard_limit() -> u64 {
 
 #[test]
 fn the_shipped_broker_refuses_bad_arguments_and_a_short_descriptor_limit() {
+    let _serial = common::serial();
     use leyline_runtime::broker::control::FILE_LIMIT;
     let error = |line: Option<String>| match line.map(|l| serde_json::from_str::<Event>(&l)) {
         Some(Ok(Event::Error { detail, .. })) => detail,
@@ -527,6 +542,7 @@ fn unconfined(peer: PeerPid) -> BrokerProcess {
 
 #[test]
 fn the_supervisor_handle_starts_relays_drains_and_unlinks() {
+    let _serial = common::serial();
     let (_dir, real) = channel_dir();
     let doc = document(&real, "127.0.0.1", echo());
     let endpoint = doc.connections()[0].endpoint_unix.clone();
@@ -583,6 +599,7 @@ fn the_supervisor_handle_starts_relays_drains_and_unlinks() {
 
 #[test]
 fn an_awaiting_broker_refuses_every_peer_until_the_supervisor_names_it() {
+    let _serial = common::serial();
     let (_dir, real) = channel_dir();
     let doc = document(&real, "127.0.0.1", echo());
     let endpoint = doc.connections()[0].endpoint_unix.clone();
@@ -632,6 +649,7 @@ fn an_awaiting_broker_refuses_every_peer_until_the_supervisor_names_it() {
 /// reports are the node's own.
 #[test]
 fn a_ready_report_naming_a_path_outside_the_document_is_refused_and_never_unlinked() {
+    let _serial = common::serial();
     let (_keep, dir) = channel_dir();
     let document = document(&dir, "127.0.0.1", 4000);
     let digest = format!("blake3-256:{}", document.digest_hex());
@@ -719,6 +737,7 @@ fn bound_entry(path: &Path) -> String {
 /// did name is still unlinked at teardown.
 #[test]
 fn a_ready_report_that_names_fewer_endpoints_than_the_document_is_refused() {
+    let _serial = common::serial();
     let (_keep, dir) = channel_dir();
     let document = two_endpoints(&dir);
     let digest = format!("blake3-256:{}", document.digest_hex());
@@ -754,6 +773,7 @@ fn a_ready_report_that_names_fewer_endpoints_than_the_document_is_refused() {
 /// and inode, among the document's own endpoints only.
 #[test]
 fn an_error_report_names_what_the_broker_bound_and_teardown_unlinks_exactly_that() {
+    let _serial = common::serial();
     let (_keep, dir) = channel_dir();
     let document = two_endpoints(&dir);
     let digest = format!("blake3-256:{}", document.digest_hex());

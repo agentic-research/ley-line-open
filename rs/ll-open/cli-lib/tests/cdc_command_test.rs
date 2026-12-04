@@ -21,7 +21,7 @@ fn seed_projection_file() -> (TempDir, std::path::PathBuf) {
     let db = temp.path().join("graph.db");
     let conn = Connection::open(&db).unwrap();
     leyline_ts::schema::create_source_blobs_table(&conn).unwrap();
-    for fill in [b'a', b'b'] {
+    for fill in *b"ab" {
         let bytes = vec![fill; 9_000];
         conn.execute(
             "INSERT INTO source_blobs (blob_hash, blob_bytes) VALUES (?1, ?2)",

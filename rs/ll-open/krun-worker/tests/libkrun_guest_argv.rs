@@ -29,7 +29,6 @@ use tempfile::TempDir;
 #[path = "../../runtime/tests/common/mod.rs"]
 mod common;
 #[path = "../../runtime/tests/conformance/mod.rs"]
-#[allow(dead_code)]
 mod conformance;
 mod hypervisor;
 
@@ -210,7 +209,7 @@ fn the_guest_receives_its_argv_and_environment_byte_for_byte() {
         )
         .expect("the guest starts");
     let outcome = backend
-        .wait_for_outcome("argv-probe")
+        .wait_outcome("argv-probe")
         .expect("the guest completes");
     let output = outcome.output.expect("the run's output");
     assert!(

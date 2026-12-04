@@ -1,10 +1,12 @@
 # `cloister/credential-isolation/v1` — vendor-neutral specification
 
-**Status:** Draft (2026-05-17, paired with ADR-0024 in cloister; conformance vectors landed 2026-05-18 via `cloister-954f21`; vectors reconciled 2026-05-18 with the X-2 wire-shape collapse via `cloister-505bf1` — `error-responses.json`'s allowedSubs-mismatch vector now expects the canonical Shape R 404 body, matching `wire/error-responses.md` post-cycle)
+**Status:** Draft. The vectors pin local byte-level behavior, while
+Interlace 0.1.0 defines the imported lease envelope and signing input.
+See the errata below for the resolution of earlier divergences.
 **Audience:** anyone building a second implementation of this
 capability — whether in Rust, Python, Go, or as a different
 substrate-side cloister bundle. If you reach the same digests on the
-test vectors in `vectors/`, you're conformant.
+test vectors in `test-vectors/`, you're conformant.
 
 **Non-goals:** v1 does NOT cover credential rotation policy,
 multi-region replication, HSM-backed key escrow, BYO-key delegation,
@@ -77,7 +79,7 @@ This v1 **DEFINES** (new content not in either upstream spec):
 - `wire/error-responses.md` — error shapes specific to the proxy
   capability; references `@notme/contract`'s `ERROR_STATUS` for the
   shared set.
-- `vectors/` — canonical inputs + expected digests. JSON-as-carrier
+- `test-vectors/` — canonical inputs + expected digests. JSON-as-carrier
   per `interlace-spec/0.1.0/` convention (hex-encoded bytes + named
   byte-ranges).
 - `ref-impl-py/` — Python reference implementation. If your bytes
@@ -91,11 +93,10 @@ This v1 **DEFINES** (new content not in either upstream spec):
 
 ```
 POST /vault/proxy/<service>/<upstream-path>
-Interlace-Cert: <der-base64url>
-Interlace-Cert-Chain: <chain-base64url>
-Interlace-Sig: <signature-base64url>
-Interlace-Nonce: <nonce-base64url>
-Interlace-Ts: <unix-ms-decimal>
+Authorization: Signet <der-base64url-no-pad>
+X-Signet-Sig: <ed25519-sig-base64url-no-pad>
+X-Signet-Nonce: <base64url-no-pad of at least 16 bytes>
+X-Signet-Ts: <unix-ms-decimal>
 Content-Type: <upstream-content-type>
 <body>
 
@@ -142,7 +143,7 @@ canonical_receipt_input = UTF-8 concat, separator '\n', of:
   nonce_hex
 ```
 
-The receipt signature commits to `sha256(canonical_receipt_input)`.
+The receipt commitment is `sha256(canonical_receipt_input)`.
 The credential value is NOT part of `canonical_receipt_input`.
 
 **MUST NOT commit (security-load-bearing):**
@@ -157,7 +158,14 @@ the conformance suite.
 
 ## Errata + clarifications
 
-(None yet — this is the initial draft.)
+- Query injection appends a duplicate parameter and preserves the original
+  query. JSON body injection emits compact, key-sorted JSON. The existing
+  injection vectors pin both behaviors.
+- Shape R uses the generic access-failure body in `wire/error-responses.md`,
+  matching Cloister's route. The error vectors use that body.
+- The receipt commitment uses the existing ten-field LF encoding.
+- Interlace 0.1.0 governs the lease headers and full signed URL. The lease
+  vectors use that contract.
 
 ## Versioning
 
@@ -165,7 +173,14 @@ This is v1. Breaking changes require a new directory
 (`cloister-spec/credential-isolation/v2/`) and a new capability name
 in the manifest (`cloister/credential-isolation/v2`). Within v1,
 errata-only changes that don't break test vectors are clarifications;
-they update the README/wire docs but leave `vectors/` byte-stable.
+they update the README/wire docs and leave the vectors byte-stable.
+
+While the status is Draft, a vector that contradicts this
+specification is corrected in place under v1 and re-pinned in
+`VECTORS.sha256`, as the errata above record. The re-pin ships as a
+change to LLO's schema surface, so an implementation pins the vectors by
+digest and re-vendors them on that release. The v2 rule binds once v1
+leaves Draft.
 
 ## Tracking
 

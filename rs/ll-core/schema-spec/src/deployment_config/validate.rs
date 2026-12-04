@@ -937,8 +937,12 @@ fn state_dir_default(host: &HostFacts) -> R<String> {
 
 /// Whether one of `a` and `b` is the other or beneath it.
 fn overlaps(a: &str, b: &str) -> bool {
-    let beneath = |x: &str, y: &str| x.strip_prefix(y).is_some_and(|r| r.starts_with('/'));
     a == b || beneath(a, b) || beneath(b, a)
+}
+
+/// `x` lies strictly beneath `y`.
+fn beneath(x: &str, y: &str) -> bool {
+    x.strip_prefix(y).is_some_and(|r| r.starts_with('/'))
 }
 
 fn execution(tree: &Json, host: &HostFacts) -> R<ExecutionDaemonConfig> {
@@ -1004,9 +1008,15 @@ fn execution(tree: &Json, host: &HostFacts) -> R<ExecutionDaemonConfig> {
                 let obj = Obj::new(
                     "backend.microVm",
                     body,
-                    &["devices", "tsiHijackInet", "workspace"],
+                    &[
+                        "devices",
+                        "persistentStateRoot",
+                        "tsiHijackInet",
+                        "workspace",
+                    ],
                 )?;
                 let devices = path_set(&obj, "devices", host, 0)?;
+                let persistent_state_root = path_or_null(&obj, "persistentStateRoot", host)?;
                 let tsi_hijack_inet = bool_or(&obj, "tsiHijackInet", false)?;
                 let ws = obj.section("workspace", &["ttlMs", "changedTtlMs", "changeWindowMs"])?;
                 let workspace = WorkspaceFreshness {
@@ -1016,6 +1026,7 @@ fn execution(tree: &Json, host: &HostFacts) -> R<ExecutionDaemonConfig> {
                 };
                 BackendSettings::MicroVm {
                     devices,
+                    persistent_state_root,
                     tsi_hijack_inet,
                     workspace,
                 }
@@ -1078,6 +1089,34 @@ fn execution(tree: &Json, host: &HostFacts) -> R<ExecutionDaemonConfig> {
                 config.run_root()
             ),
         );
+    }
+    if let BackendSettings::MicroVm {
+        persistent_state_root: Some(root),
+        ..
+    } = &config.backend
+    {
+        // A namespace under the state root is mounted writable at a guest's
+        // /data: sharing a directory with the CAS, a run's rootfs or the
+        // served tree would let a signed guestState name reach it (bead
+        // ley-line-open-94af9f).
+        let contains = |other: &str| root == other || beneath(other, root);
+        let mut neighbours = vec![
+            ("the CAS root", cas_root.as_str(), true),
+            ("the run root", config.run_root(), true),
+            ("the state directory", config.state_dir.as_str(), false),
+        ];
+        if let Some(source) = &config.source {
+            neighbours.push(("the source tree", source.path.as_str(), true));
+        }
+        for (name, other, disjoint) in neighbours {
+            if contains(other) || (disjoint && beneath(root, other)) {
+                return refuse(
+                    "backend.microVm.persistentStateRoot",
+                    Reason::StateRootOverlaps,
+                    format!("the persistent state root {root} and {name} {other} overlap"),
+                );
+            }
+        }
     }
     if let BackendSettings::Native {
         cgroup_root: Some(_),

@@ -19,7 +19,6 @@
 use std::fs;
 use std::process::Command;
 
-use blake3;
 use leyline_cli_lib::cmd_parse::parse_into_conn;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;

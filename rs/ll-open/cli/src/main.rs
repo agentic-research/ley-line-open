@@ -4,6 +4,8 @@
 //! `leyline_cli_lib::Commands`. The `Daemon` variant is defined here so
 //! ley-line (private) can define its own extended Daemon without conflict.
 
+mod execution_author;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,6 +67,10 @@ fn host_mount() -> Option<leyline_cli_lib::cmd_daemon::HostMountRef> {
 enum Cmd {
     #[command(flatten)]
     Shared(leyline_cli_lib::Commands),
+
+    /// Prepare execution/v1 artifacts for an external signer using JSON on stdin.
+    #[command(subcommand)]
+    ExecutionAuthor(execution_author::Action),
 
     /// Run the first-party native-nono execution daemon over the control UDS.
     /// All runtime resources are explicit; this command never invokes
@@ -131,6 +137,14 @@ enum Cmd {
         /// Trusted artifact/workspace-to-rootfs catalog JSON document.
         #[arg(long)]
         catalog: PathBuf,
+
+        /// Directory of provisioned confinement/v1 `guestState` namespaces,
+        /// owned by the daemon's user and writable by no one else. A microVM
+        /// run whose signed document grants `guestState: <name>` sees
+        /// `<dir>/<name>` at /data, one VM at a time; without this flag such a
+        /// run is refused by name. `--backend micro-vm` only.
+        #[arg(long)]
+        persistent_state_root: Option<PathBuf>,
 
         /// Backend to supervise: native nono or embedded libkrun microVM.
         #[arg(long, value_enum, default_value_t = ExecutionBackendKind::Native)]
@@ -511,6 +525,7 @@ async fn main() -> Result<()> {
             }
             r
         }
+        Cmd::ExecutionAuthor(action) => execution_author::run(action),
         Cmd::ExecutionDaemon {
             arena,
             control,
@@ -522,6 +537,7 @@ async fn main() -> Result<()> {
             connection_broker,
             catalog,
             backend: backend_kind,
+            persistent_state_root,
             devices,
             runtime_files,
             ready_timeout_ms,
@@ -565,10 +581,14 @@ async fn main() -> Result<()> {
             let cas_root = storage.cas_root();
             let catalog_bytes = std::fs::read(&catalog)
                 .with_context(|| format!("read execution catalog {}", catalog.display()))?;
-            let resolver = Arc::new(
+            let resolver = if source.is_some()
+                && matches!(backend_kind, ExecutionBackendKind::MicroVm)
+            {
+                leyline_runtime::CatalogResolver::from_json_with_served_workspace(&catalog_bytes)
+            } else {
                 leyline_runtime::CatalogResolver::from_json(&catalog_bytes)
-                    .context("parse execution catalog")?,
-            );
+            };
+            let resolver = Arc::new(resolver.context("parse execution catalog")?);
             let mache_dir = dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".mache");
@@ -594,6 +614,9 @@ async fn main() -> Result<()> {
             };
             match backend_kind {
                 ExecutionBackendKind::Native => {
+                    if persistent_state_root.is_some() {
+                        bail!("--persistent-state-root requires --backend micro-vm");
+                    }
                     if !devices.is_empty() {
                         bail!("--device requires --backend micro-vm");
                     }
@@ -652,6 +675,38 @@ async fn main() -> Result<()> {
                     if devices.iter().any(|path| !path.exists()) {
                         bail!("all --device paths must exist");
                     }
+                    // The rules backend.microVm.persistentStateRoot meets at
+                    // the host check, applied to the flag at start: the root
+                    // a run's admission requires, and apart from the CAS,
+                    // the run root and the served tree (bead
+                    // ley-line-open-94af9f).
+                    if let Some(root) = &persistent_state_root {
+                        leyline_runtime::backends::libkrun::confinement::check_state_root(root)
+                            .map_err(|refusal| {
+                                anyhow::anyhow!(
+                                    "--persistent-state-root {}: {refusal}",
+                                    root.display()
+                                )
+                            })?;
+                        use leyline_runtime::deployment::StateRootRelation::Disjoint;
+                        let mut neighbours = vec![
+                            ("the CAS root", cas_root.as_path(), Disjoint),
+                            ("the run root", run_root.as_path(), Disjoint),
+                        ];
+                        if let Some(source) = &source {
+                            neighbours.push(("the source tree", source.as_path(), Disjoint));
+                        }
+                        if let Some((name, other)) =
+                            leyline_runtime::deployment::state_root_conflict(root, &neighbours)
+                        {
+                            bail!(
+                                "--persistent-state-root {} overlaps {name} {}; a guestState \
+                                 namespace there would be writable at a guest's /data",
+                                root.display(),
+                                other.display()
+                            );
+                        }
+                    }
                     let backend =
                         leyline_runtime::backends::libkrun::backend::KrunWorkerBackend::new(
                             leyline_runtime::backends::libkrun::backend::KrunWorkerConfig {
@@ -663,6 +718,14 @@ async fn main() -> Result<()> {
                                 ready_timeout: Duration::from_millis(ready_timeout_ms),
                                 tsi_hijack_inet,
                             },
+                        );
+                    // The backend mounts the root's namespaces and the broker
+                    // refuses an endpoint beneath it: both get it, or neither.
+                    let (backend, connection_broker) =
+                        leyline_runtime::deployment::with_persistent_state_root(
+                            backend,
+                            connection_broker,
+                            persistent_state_root.as_deref(),
                         );
                     // With a source tree, a run's granted workspace is that
                     // tree's store, served from this daemon's context: the

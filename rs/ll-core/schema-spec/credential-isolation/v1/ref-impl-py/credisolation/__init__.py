@@ -2,7 +2,7 @@
 
 Submodules:
   envelope  — POST /vault/proxy/<service>/<upstream-path> request shape
-              + canonical request bytes for Interlace-Sig.
+              + canonical request bytes for X-Signet-Sig (Interlace 0.1.0 §3.2).
   injection — five injection strategies (authorizationBearer, authorizationBasic,
               headerNamed, queryParam, bodyField) and how each builds the
               upstream request given (skill-request, credential).

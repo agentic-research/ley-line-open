@@ -93,11 +93,16 @@ This v1 **DEFINES** (new content not in either upstream spec):
   rather than in `CONFINEMENT_DIGESTS.blake3`. Verified by
   `verify_confinement_port_lists` (schema-spec crate) and, against an
   implementation, by `confinement_port_list_vectors` (leyline-runtime).
-- `test-vectors/manifest-guest-port.json` — §6 `guestPort` (the guest
-  loopback presentation): canonical forms with their `confinementDigest`,
-  the unchanged digest of a document without it, and the refusals.
-  Verified by `verify_confinement_guest_port` (schema-spec crate) and
-  `confinement_guest_port_vectors` (leyline-runtime).
+- `test-vectors/manifest-guest-port.json` — §6 `guestPort` and
+  `guestPath` (the guest presentations): canonical forms with their
+  `confinementDigest`, the unchanged digest of a document without them,
+  and the refusals. Verified by `verify_confinement_guest_port`
+  (schema-spec crate) and `confinement_guest_port_vectors`
+  (leyline-runtime).
+- `test-vectors/manifest-guest-state.json` — §2 `guestState`: canonical
+  forms with their `confinementDigest`, the meet, and the refusals. Verified by
+  `verify_confinement_guest_state` (schema-spec crate) and
+  `confinement_guest_state_vectors` (leyline-runtime).
 - `VECTORS.sha256` — **SHA-256 CONTENT-INTEGRITY pins** for the test
   vectors ("the bytes on disk haven't drifted"). Verified by
   `verify_vectors_sha256` (schema-spec crate). This is a
@@ -234,6 +239,59 @@ non-canonical prefixes.
   }
   ```
 
+### `guestState`: persistent state in a microVM
+
+An additive v1 extension (bead `ley-line-open-e0e595`, GitHub #600). By
+default a run keeps nothing: a microVM's root is a per-run copy and its
+`/tmp` a per-run tmpfs. A service that owns a database needs one directory
+that outlives its run. A manifest grants it with one top-level string:
+
+```json
+{"version": "cloister/confinement/v1", "guestState": "service-01"}
+```
+
+- **A name, never a path.** `guestState` is 1–64 characters,
+  `[a-z0-9][a-z0-9_-]*`. It names a directory the runner's operator
+  provisions under a state root of their choosing; the root's location is
+  host configuration and is not part of the document, so one document
+  digests the same on every host. Lowercase only, so two namespaces cannot
+  differ by case on a case-insensitive host filesystem.
+- **Mounted at `/data`.** The workload sees the directory, read-write, at
+  `/data`, and the next run granted the same namespace sees what the last
+  one left there. Reusing a namespace is granting its prior state: the
+  issuer decides which documents carry which namespace.
+- **Namespaces are per runner, not per issuer.** A runner's state root
+  holds one directory per name, whoever signed the document naming it. A
+  deployment where several issuers' documents reach one runner must
+  partition the names between them; that is the issuers' policy (in
+  Cloister's case, Cloister's), not something the runner can infer.
+- **One VM at a time.** A runner admits at most one running guest per
+  namespace and refuses a second (LLO: `resourceConflict`, retryable)
+  while the first runs.
+- **Refusals (§9 condition 6).** A runner with no guest to mount it in
+  (the native tiers) MUST refuse a manifest carrying `guestState`. LLO's
+  microVM runner also refuses it, by name, when the operator configured no
+  state root (`notProvisioned`), when the namespace directory was not
+  provisioned or is a symbolic link, when the root is writable by anyone
+  but the daemon's user, when another running VM holds the namespace,
+  and off macOS until the mount has run live there; the last is the state
+  of one implementation, not a rule of this specification.
+- **No socket beneath the state root.** On a runner with a state root,
+  any guest granted a namespace writes its directory through `/data`, so
+  it could unlink a socket bound there and bind its own. LLO therefore
+  refuses every run, with or without `guestState`, whose §6 host socket
+  lies beneath the root, as written or as resolved, and its broker
+  refuses a connection endpoint there before binding it (ADR-0046's
+  cross-document rule refuses a §2 write grant over an endpoint for the
+  same reason).
+- **Meet.** `guestState` meets only an equal `guestState`, or its absence
+  on both sides (§7 "Meet"); `manifest-guest-state.json` pins the meet and
+  both refusals.
+
+A document that carries no `guestState` is unchanged by the extension and
+digests as it did. `test-vectors/manifest-guest-state.json` pins its
+canonical forms and refusals.
+
 ## §3 network.allowHosts
 
 A list of hostnames the bundle may reach for egress. Wildcards with a
@@ -343,12 +401,12 @@ what kind of grant it is, so a reader of the JSON can tell:
 - **Bare string ⇒ `connect` only.** As in §2, the cheaper spelling is
   the safer one: a plain path grants `connect(2)` and nothing else.
 - **`mode` is closed: `"bind"` | `"connect-bind"`, plus `"connect"`
-  beside a `guestPort` (below).** It appears only on
+  beside a `guestPort` or `guestPath` (below).** It appears only on
   the object form, and is **required** there. Connect-only has no
   spelling as a `mode` because it *is* the bare-string form — one
   grant, one spelling, so two documents cannot differ only in how they
   write the same grant and digest differently. An explicit
-  `"mode": "connect"` without a `guestPort` is rejected, exactly as §2 rejects `"mode": "ro"`.
+  `"mode": "connect"` without a guest address is rejected, exactly as §2 rejects `"mode": "ro"`.
 - **Trailing slash ⇒ directory.** `/run/llo/shims/` grants the sockets
   directly inside that directory; a path with no trailing slash names
   one socket. Same distinction §2 draws, encoded the same way.
@@ -442,7 +500,7 @@ unmodified workload:
 - **`connect-bind` with `guestPort` is refused.** A dial presentation
   listens on the guest port and a served one needs the workload listening
   there; one port cannot be both. Declare two grants.
-- **`"mode": "connect"` is spelled only beside `guestPort`.** A connect
+- **`"mode": "connect"` is spelled only beside a guest address.** A connect
   grant without one is still the bare string and only the bare string, so
   every grant keeps exactly one spelling.
 - **`guestPort` is 1–65535 and names one grant.** Two grants presenting the
@@ -462,6 +520,60 @@ unmodified workload:
 
 A document that carries no `guestPort` is unchanged by the extension and
 digests as it did.
+
+### `guestPath`: presenting a channel as a guest UNIX socket
+
+An additive v1 extension (bead `ley-line-open-db2172`, GitHub #601). A
+workload whose transport is a UNIX socket by design cannot use a
+`guestPort`. A `connect` or `bind` grant may carry `guestPath` in its place:
+the absolute path inside the guest where the channel is a UNIX stream
+socket.
+
+```json
+"unixSocket": {
+  "allow": [
+    {"path": "/run/llo/conn/db.sock", "mode": "connect", "guestPath": "/run/db.sock"},
+    {"path": "/run/llo/conn/api.sock", "mode": "bind", "guestPath": "/tmp/api.sock"}
+  ]
+}
+```
+
+- **`connect` with `guestPath` (dial).** The runner binds a socket at
+  `guestPath`, mode `0600`, before the workload starts; each connection the
+  workload makes there reaches whatever is listening at `path`. The
+  parent directories must already be real directories in the guest, and a
+  path already taken refuses the run.
+- **`bind` with `guestPath` (serve).** A peer connecting to `path` on the
+  host reaches the workload's listener at `guestPath`, held while the
+  workload is not listening yet exactly as for `guestPort`. The runner
+  connects only to a socket at `guestPath` itself, never through a symbolic
+  link there. The serve-without-dial clause of `bind` is unchanged.
+- **One spelling.** `guestPath` is at most 107 bytes (a Linux `sun_path`
+  less its NUL) and every component is a non-empty run of the POSIX
+  portable filename characters (`A–Z a–z 0–9 . _ -`) other than `.` and
+  `..`. A grant carries `guestPort` or `guestPath`, never both;
+  `connect-bind` carries neither, for the reason it carries no `guestPort`;
+  two grants presenting one guest path are refused; `"mode": "connect"` is
+  spelled only beside a guest address.
+- **What crosses.** Stream bytes only, as for `guestPort`. Each side's
+  kernel reports its own peer credentials; no ancillary data (no
+  `SCM_RIGHTS`) crosses.
+- **Refusals (§9 condition 6).** A runner whose workload is not in a guest
+  MUST refuse a grant carrying `guestPath`. Unlike `guestPort`, a
+  `guestPath` survives `AF_INET` socket impersonation, which does not carry
+  `AF_UNIX`; a runner that carries the guest's UNIX sockets out of it MUST
+  refuse it. LLO's microVM runner also refuses a `guestPath` under a
+  directory it mounts from the host (`/work`, `/data`), where the socket
+  would be a node in the host directory, and off macOS until the
+  presentation has run live there.
+- **Connections (ADR-0046).** A broker connection's endpoint is presented
+  to a microVM workload by exactly one §6 connect grant on that path,
+  carrying `guestPort` or `guestPath`; no `bind` or `connect-bind` grant
+  may name it either way.
+
+A document that carries no `guestPath` is unchanged by the extension and
+digests as it did. `test-vectors/manifest-guest-port.json` pins both guest
+addresses.
 
 ## §7 Canonical serialization
 
@@ -562,9 +674,11 @@ A second implementation is conformant when:
    For `manifest-port-list.json`, it reaches every `canonical` and
    `confinementDigest` from each case's input, computes every pinned
    meet in both operand orders, and refuses every `rejects` input and
-   every `meetRefusals` pair. For `manifest-guest-port.json`, it reaches
-   every case's `canonical` and `confinementDigest` from its `input` and
-   refuses every `rejects` input.
+   every `meetRefusals` pair. For `manifest-guest-port.json` and
+   `manifest-guest-state.json`, it reaches every case's `canonical` and
+   `confinementDigest` from its `input` and refuses every `rejects` input;
+   for `manifest-guest-state.json` it also computes every pinned meet in
+   both operand orders and refuses every `meetRefusals` pair.
 3. Independently, its stored bytes match the SHA-256 content-integrity
    pin in `VECTORS.sha256` (a cross-cutting spec-tree convention;
    distinct concern from §8's identity digest).

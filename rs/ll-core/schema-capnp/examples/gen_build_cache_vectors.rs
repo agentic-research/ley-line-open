@@ -235,37 +235,37 @@ fn build_manifest_json(
     s.push_str("  \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\",\n");
     s.push_str("  \"config\": {\n");
     s.push_str("    \"mediaType\": \"application/vnd.cloister.build-cache.v1.config+json\",\n");
-    let _ = write!(
+    let _ = writeln!(
         s,
-        "    \"digest\": \"sha256:{}\",\n",
+        "    \"digest\": \"sha256:{}\",",
         hex::encode(config_hash)
     );
-    let _ = write!(s, "    \"size\": {}\n", config_size);
+    let _ = writeln!(s, "    \"size\": {}", config_size);
     s.push_str("  },\n");
     s.push_str("  \"layers\": [\n");
     for (i, r) in records.iter().enumerate() {
         let trailing = if i + 1 < records.len() { "," } else { "" };
         s.push_str("    {\n");
         s.push_str("      \"mediaType\": \"application/vnd.cloister.build-cache.v1.chunk\",\n");
-        let _ = write!(
+        let _ = writeln!(
             s,
-            "      \"digest\": \"sha256:{}\",\n",
+            "      \"digest\": \"sha256:{}\",",
             hex::encode(r.chunk_hash)
         );
-        let _ = write!(s, "      \"size\": {},\n", r.size);
+        let _ = writeln!(s, "      \"size\": {},", r.size);
         s.push_str("      \"annotations\": {\n");
-        let _ = write!(
+        let _ = writeln!(
             s,
-            "        \"org.cloister.build-cache.kind\": \"{}\",\n",
+            "        \"org.cloister.build-cache.kind\": \"{}\",",
             r.kind
         );
-        let _ = write!(
+        let _ = writeln!(
             s,
-            "        \"org.cloister.build-cache.path\": \"{}\"\n",
+            "        \"org.cloister.build-cache.path\": \"{}\"",
             r.source_path
         );
         s.push_str("      }\n");
-        let _ = write!(s, "    }}{trailing}\n");
+        let _ = writeln!(s, "    }}{trailing}");
     }
     s.push_str("  ],\n");
     s.push_str("  \"annotations\": {\n");
@@ -289,55 +289,47 @@ fn build_digests_json(
     s.push_str("  \"$comment\": \"cloister/build-cache/v1 conformance vector digests. blake3_hex matches the on-the-wire sha256:<hex> per the v1 digest-encoding decision; sha256_hex is the real SHA-256 for ecosystem-tools sidechannel (commit gates, git LFS, etc.). Both are over the file's bytes verbatim.\",\n");
     s.push_str("  \"version\": \"cloister/build-cache/v1\",\n");
     s.push_str("  \"manifest\": {\n");
-    let _ = write!(
+    let _ = writeln!(s, "    \"blake3_hex\": \"{}\",", hex::encode(manifest_hash));
+    let _ = writeln!(
         s,
-        "    \"blake3_hex\": \"{}\",\n",
-        hex::encode(manifest_hash)
-    );
-    let _ = write!(
-        s,
-        "    \"sha256_hex\": \"{}\",\n",
+        "    \"sha256_hex\": \"{}\",",
         sha256_hex_string(manifest_json.as_bytes())
     );
-    let _ = write!(s, "    \"size\": {}\n", manifest_json.len());
+    let _ = writeln!(s, "    \"size\": {}", manifest_json.len());
     s.push_str("  },\n");
     s.push_str("  \"lockfile_config\": {\n");
-    let _ = write!(
+    let _ = writeln!(s, "    \"blake3_hex\": \"{}\",", hex::encode(lockfile_hash));
+    let _ = writeln!(
         s,
-        "    \"blake3_hex\": \"{}\",\n",
-        hex::encode(lockfile_hash)
-    );
-    let _ = write!(
-        s,
-        "    \"sha256_hex\": \"{}\",\n",
+        "    \"sha256_hex\": \"{}\",",
         sha256_hex_string(lockfile_bytes)
     );
-    let _ = write!(s, "    \"size\": {}\n", lockfile_bytes.len());
+    let _ = writeln!(s, "    \"size\": {}", lockfile_bytes.len());
     s.push_str("  },\n");
     s.push_str("  \"chunks\": [\n");
     for (i, r) in records.iter().enumerate() {
         let trailing = if i + 1 < records.len() { "," } else { "" };
         s.push_str("    {\n");
-        let _ = write!(s, "      \"file\": \"{}\",\n", r.file_name);
-        let _ = write!(s, "      \"source_path\": \"{}\",\n", r.source_path);
-        let _ = write!(s, "      \"kind\": \"{}\",\n", r.kind);
-        let _ = write!(
+        let _ = writeln!(s, "      \"file\": \"{}\",", r.file_name);
+        let _ = writeln!(s, "      \"source_path\": \"{}\",", r.source_path);
+        let _ = writeln!(s, "      \"kind\": \"{}\",", r.kind);
+        let _ = writeln!(
             s,
-            "      \"chunk_blake3_hex\": \"{}\",\n",
+            "      \"chunk_blake3_hex\": \"{}\",",
             hex::encode(r.chunk_hash)
         );
-        let _ = write!(
+        let _ = writeln!(
             s,
-            "      \"chunk_sha256_hex\": \"{}\",\n",
+            "      \"chunk_sha256_hex\": \"{}\",",
             sha256_hex_string(r.chunk_bytes)
         );
-        let _ = write!(
+        let _ = writeln!(
             s,
-            "      \"input_blake3_hex\": \"{}\",\n",
+            "      \"input_blake3_hex\": \"{}\",",
             hex::encode(r.input_hash)
         );
-        let _ = write!(s, "      \"chunk_size\": {}\n", r.size);
-        let _ = write!(s, "    }}{trailing}\n");
+        let _ = writeln!(s, "      \"chunk_size\": {}", r.size);
+        let _ = writeln!(s, "    }}{trailing}");
     }
     s.push_str("  ]\n");
     s.push_str("}\n");

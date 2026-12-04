@@ -33,7 +33,15 @@ use leyline_runtime::confinement::{ConfinementManifest, FsGrant, UnixSocketGrant
 
 /// §4 is enforceable on Landlock and not on Seatbelt, so the expected outcome
 /// is genuinely platform-dependent. Stated once rather than inline everywhere.
+/// Which arm each platform must take is constant on that platform by
+/// design, so it is stated through `expect_platform`, not `assert!(SEATBELT)`.
 const SEATBELT: bool = cfg!(target_os = "macos");
+
+/// Fail with `message` unless this platform is the one the arm belongs to.
+#[track_caller]
+fn expect_platform(seatbelt: bool, message: &str) {
+    assert_eq!(SEATBELT, seatbelt, "{message}");
+}
 
 /// Where the symbolic run root binds for these cases.
 ///
@@ -85,7 +93,7 @@ fn a_loopback_listener_is_granted_where_the_kernel_can_scope_it() {
 
     match compile(&manifest) {
         Ok(capabilities) => {
-            assert!(!SEATBELT, "Seatbelt cannot scope a bind by port");
+            expect_platform(false, "Seatbelt cannot scope a bind by port");
             // Through nono's typed accessor rather than its `Debug` output: a
             // substring check would also pass if "8443" appeared in a path, and
             // `Debug` is not a stable surface.
@@ -96,7 +104,7 @@ fn a_loopback_listener_is_granted_where_the_kernel_can_scope_it() {
                  whole point of the shim shape is deny-all plus one port"
             );
         }
-        Err(error) => assert!(SEATBELT, "§4 must compile off Seatbelt: {error:?}"),
+        Err(error) => expect_platform(true, &format!("§4 must compile off Seatbelt: {error:?}")),
     }
 }
 
@@ -449,7 +457,7 @@ fn every_socket_mode_round_trips_through_its_one_spelling() {
             ConfinementManifest::parse(&canonical).expect("canonical bytes must parse back");
         assert_eq!(
             parsed.unix_sockets(),
-            [grant.clone()],
+            std::slice::from_ref(&grant),
             "mode {:?} did not survive the canonical round-trip",
             grant.mode()
         );
@@ -675,7 +683,7 @@ fn two_local_connects() -> ConfinementManifest {
 fn every_declared_listener_compiles_where_the_kernel_scopes_by_port() {
     match compile(&two_listeners()) {
         Ok(capabilities) => {
-            assert!(!SEATBELT, "Seatbelt cannot scope a bind by port");
+            expect_platform(false, "Seatbelt cannot scope a bind by port");
             assert_eq!(
                 capabilities.localhost_ports(),
                 &[8443, 9090],
@@ -684,7 +692,10 @@ fn every_declared_listener_compiles_where_the_kernel_scopes_by_port() {
             assert!(capabilities.is_network_blocked());
         }
         Err(error) => {
-            assert!(SEATBELT, "§4 lists must compile off Seatbelt: {error:?}");
+            expect_platform(
+                true,
+                &format!("§4 lists must compile off Seatbelt: {error:?}"),
+            );
             let detail = format!("{error:?}");
             assert!(
                 detail.contains("Seatbelt") && detail.contains("every listener"),

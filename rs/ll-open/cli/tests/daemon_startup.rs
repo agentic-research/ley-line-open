@@ -618,8 +618,8 @@ fn a_second_daemon_on_one_control_block_is_refused() {
 
 /// Two control paths that differ only in extension derive one socket and
 /// one living db (`with_extension`), so the second daemon is refused too
-/// (bead `ley-line-open-b0800d`): it would otherwise unlink the first's
-/// `c.live.db` on its cold start and replace its `c.sock`.
+/// (bead `ley-line-open-b0800d`): it would otherwise open the first's
+/// `c.live.db` as a second writer and replace its `c.sock`.
 #[test]
 fn a_daemon_on_a_sibling_control_path_is_refused() {
     use std::os::unix::fs::MetadataExt;

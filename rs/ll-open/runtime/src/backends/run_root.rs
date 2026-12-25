@@ -137,7 +137,7 @@ mod tests {
             root.path().join("leyline-run-aB3x9Q"),
             root.path().join("leyline-native-run-Zz01kk"),
             root.path().join("something-else"),
-            root.path().join(format!("leyline-run-0-aaaaaa")),
+            root.path().join("leyline-run-0-aaaaaa"),
         ];
         for dir in &kept {
             std::fs::create_dir(dir).unwrap();

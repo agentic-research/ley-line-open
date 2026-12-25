@@ -154,10 +154,14 @@ fn a_run_directory_names_the_daemon_that_made_it() {
         ),
     );
     backend
-        .start(&request(), ServedWorkspaces::none())
+        .start(
+            &request(),
+            ServedWorkspaces::none(),
+            leyline_runtime::RunConnections::none(),
+        )
         .expect("worker readiness");
     backend
-        .wait_for_completion("native-run-01")
+        .wait_outcome("native-run-01")
         .expect("worker completion");
     let run_root = fs::read_to_string(&seen).expect("the worker saw its run root");
     let name = std::path::Path::new(&run_root)
@@ -185,7 +189,11 @@ fn a_run_root_below_the_free_space_floor_refuses_the_start() {
     );
     let backend = backend.with_run_root_free_floor(u64::MAX);
     let error = backend
-        .start(&request(), ServedWorkspaces::none())
+        .start(
+            &request(),
+            ServedWorkspaces::none(),
+            leyline_runtime::RunConnections::none(),
+        )
         .expect_err("no space for the run");
     assert_eq!(error.code, leyline_runtime::ErrorCode::ResourceExhausted);
     assert!(error.retryable);

@@ -97,7 +97,11 @@ fn a_run_directory_names_its_daemon_and_the_free_floor_refuses_first() {
         "#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s\\n' '{\"type\":\"ready\",\"run_id\":\"run-backend-01\"}' >&2\nexec /usr/bin/tail -f /dev/null\n",
     );
     backend
-        .start(&request(), ServedWorkspaces::none())
+        .start(
+            &request(),
+            ServedWorkspaces::none(),
+            leyline_runtime::RunConnections::none(),
+        )
         .expect("ready worker");
     let names: Vec<String> = fs::read_dir(&runs)
         .unwrap()
@@ -118,7 +122,11 @@ fn a_run_directory_names_its_daemon_and_the_free_floor_refuses_first() {
     );
     let error = backend
         .with_run_root_free_floor(u64::MAX)
-        .start(&request(), ServedWorkspaces::none())
+        .start(
+            &request(),
+            ServedWorkspaces::none(),
+            leyline_runtime::RunConnections::none(),
+        )
         .expect_err("no space for the run");
     assert_eq!(error.code, leyline_runtime::ErrorCode::ResourceExhausted);
     assert!(

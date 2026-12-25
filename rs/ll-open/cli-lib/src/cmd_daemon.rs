@@ -3190,6 +3190,36 @@ mod tests {
         );
     }
 
+    /// A stale `-shm` that cannot be removed stops the recovery before the
+    /// image is put in place: SQLite would otherwise open the recovered db
+    /// against an index of a log that is not its own.
+    #[test]
+    fn arena_recovery_stops_when_the_stale_wal_index_cannot_be_removed() {
+        let dir = TempDir::new().unwrap();
+        let arena = dir.path().join("x.arena");
+        let ctrl = dir.path().join("x.ctrl");
+        let ctrl_path = lifecycle::setup_arena(&arena, 2 * 1024 * 1024, Some(&ctrl)).unwrap();
+        let live_db = live_db_path_for(&ctrl_path);
+        {
+            let mut conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+            conn.execute_batch("CREATE TABLE rows (id INTEGER PRIMARY KEY);")
+                .unwrap();
+            snapshot_to_arena(&mut conn, &ctrl_path).unwrap();
+        }
+        unlink_live_db(&live_db);
+        // A directory at the `-shm` path: `remove_file` fails, and not
+        // with "not found".
+        let mut shm = live_db.as_os_str().to_owned();
+        shm.push("-shm");
+        std::fs::create_dir(&shm).unwrap();
+
+        let err = init_living_db(&ctrl_path, &live_db, None, None, false)
+            .map(|_| ())
+            .expect_err("recovery must not proceed past a stale index it cannot remove");
+        assert!(format!("{err:#}").contains("stale wal index"), "{err:#}");
+        assert!(!live_db.exists(), "no image is put in place");
+    }
+
     /// A live db that cannot be opened for a reason other than "not a
     /// database" is an intact store behind an obstacle: the refusal names
     /// the file and does not suggest discarding it.

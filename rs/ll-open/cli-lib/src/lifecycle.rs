@@ -74,12 +74,10 @@ pub fn setup_arena(arena: &Path, arena_size: u64, control: Option<&Path>) -> Res
     // that outgrows it grows the arena at the next snapshot.
     let existing = std::fs::metadata(arena).map_or(0, |m| m.len());
     let arena_size = if leyline_core::ArenaHeader::buffer_size(existing) > 0 {
-        if existing != arena_size {
-            eprintln!(
-                "arena {} keeps its {existing} bytes (the requested {arena_size} sizes a new arena only)",
-                arena.display(),
-            );
-        }
+        eprintln!(
+            "arena {} exists and keeps its {existing} bytes (--arena-size-mib sizes a new arena only)",
+            arena.display(),
+        );
         existing
     } else {
         arena_size

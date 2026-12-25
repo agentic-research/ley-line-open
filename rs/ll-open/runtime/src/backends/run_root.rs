@@ -87,7 +87,7 @@ pub(crate) fn ensure_free_space(run_root: &Path, floor: u64) -> Result<(), Execu
     })?;
     #[allow(clippy::unnecessary_cast)]
     let available = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
-    if available < floor {
+    if below_floor(available, floor) {
         return Err(ExecutionError::resource_exhausted(format!(
             "run root {} has {available} bytes free, below the {floor} a run needs before its rootfs is copied",
             run_root.display()
@@ -96,9 +96,32 @@ pub(crate) fn ensure_free_space(run_root: &Path, floor: u64) -> Result<(), Execu
     Ok(())
 }
 
+/// Whether `available` bytes are too few: a run root with exactly the floor
+/// free is accepted.
+fn below_floor(available: u64, floor: u64) -> bool {
+    available < floor
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_floor_is_one_gibibyte_and_exactly_the_floor_is_enough() {
+        assert_eq!(RUN_ROOT_FREE_FLOOR_BYTES, 1_073_741_824);
+        assert!(below_floor(
+            RUN_ROOT_FREE_FLOOR_BYTES - 1,
+            RUN_ROOT_FREE_FLOOR_BYTES
+        ));
+        assert!(!below_floor(
+            RUN_ROOT_FREE_FLOOR_BYTES,
+            RUN_ROOT_FREE_FLOOR_BYTES
+        ));
+        assert!(!below_floor(
+            RUN_ROOT_FREE_FLOOR_BYTES + 1,
+            RUN_ROOT_FREE_FLOOR_BYTES
+        ));
+    }
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 

@@ -1158,6 +1158,51 @@ fn init_living_db(
     Ok(conn)
 }
 
+/// Before an image is renamed into place as the live db: take any `-wal`
+/// and `-shm` left by a live db that is gone out of SQLite's way.
+///
+/// SQLite replays a `-wal` it finds beside a non-empty database without
+/// checking that the log was written against that database. Over an arena
+/// image the result is the image plus whichever pages the log happens to
+/// hold: the newer state if no checkpoint ran since that publish, a mixed
+/// one otherwise, and nothing here can tell which. The log is kept, as
+/// `<live_db>-wal.orphaned`, because it holds commits made after the
+/// publish; it is not readable without the file it was written against.
+/// The `-shm` is an index of the log and is removed.
+fn set_aside_orphan_wal(live_db_path: &Path) -> Result<()> {
+    let sidecar = |suffix: &str| {
+        let mut p = live_db_path.as_os_str().to_owned();
+        p.push(suffix);
+        std::path::PathBuf::from(p)
+    };
+    let wal = sidecar("-wal");
+    if wal.exists() {
+        let aside = sidecar("-wal.orphaned");
+        std::fs::rename(&wal, &aside).with_context(|| {
+            format!(
+                "set aside the write-ahead log {} of a live db that is gone",
+                wal.display()
+            )
+        })?;
+        eprintln!(
+            "warm start (arena): {} belonged to a live db that is gone; kept as {} and not replayed. \
+             Commits made after the last publish are not in the recovered store",
+            wal.display(),
+            aside.display(),
+        );
+    }
+    match std::fs::remove_file(sidecar("-shm")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "remove the stale wal index beside {}",
+                live_db_path.display()
+            )
+        }),
+    }
+}
+
 /// Whether `err` is SQLite refusing a file as "not a database"
 /// (`SQLITE_NOTADB`), anywhere in its chain.
 fn is_not_a_database(err: &anyhow::Error) -> bool {
@@ -1354,6 +1399,7 @@ fn try_warm_start_from_arena(
     let _ = std::fs::remove_file(&tmp_path);
     std::fs::write(&tmp_path, buf)
         .with_context(|| format!("write hydrated live db to {}", tmp_path.display()))?;
+    set_aside_orphan_wal(live_db_path)?;
     std::fs::rename(&tmp_path, live_db_path).with_context(|| {
         format!(
             "rename hydrated live db {} → {}",
@@ -2964,6 +3010,184 @@ mod tests {
                 "lost={lose_the_block}: the first publish must repair the control block",
             );
         }
+    }
+
+    /// Grow an arena past the size the daemon was started with (a snapshot
+    /// does this by itself), then restart with the same `--arena-size-mib`.
+    /// Buffer offsets derive from the file's length, so a start that sets
+    /// the length back moves or cuts the published image while the control
+    /// block still advertises the grown size and root.
+    #[test]
+    fn a_restart_leaves_a_grown_arena_and_its_published_image_as_they_were() {
+        let dir = TempDir::new().unwrap();
+        let arena = dir.path().join("g.arena");
+        let ctrl = dir.path().join("g.ctrl");
+        let small = 2 * 1024 * 1024;
+
+        let ctrl_path = lifecycle::setup_arena(&arena, small, Some(&ctrl)).unwrap();
+        let live_db = live_db_path_for(&ctrl_path);
+        {
+            let mut conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+            conn.execute_batch("CREATE TABLE grow_rows (payload BLOB);")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO grow_rows (payload) SELECT zeroblob(4096) FROM
+                 (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+                  SELECT i FROM n)",
+                [],
+            )
+            .unwrap();
+            snapshot_to_arena(&mut conn, &ctrl_path).unwrap();
+        }
+        let (grown, root) = {
+            let c = leyline_core::Controller::open_or_create(&ctrl_path).unwrap();
+            (c.arena_size(), c.current_root())
+        };
+        assert!(grown > small, "pre-condition: the snapshot grew the arena");
+        let before = std::fs::read(&arena).unwrap();
+        assert_eq!(before.len() as u64, grown);
+
+        // The restart, with the size the daemon was first given.
+        let ctrl_path = lifecycle::setup_arena(&arena, small, Some(&ctrl)).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&arena).unwrap().len(),
+            grown,
+            "a start must not change the length of an arena that holds a published image",
+        );
+        assert!(
+            std::fs::read(&arena).unwrap() == before,
+            "a start must not write the published arena",
+        );
+        let c = leyline_core::Controller::open_or_create(&ctrl_path).unwrap();
+        assert_eq!((c.arena_size(), c.current_root()), (grown, root));
+        leyline_fs::SqliteGraph::from_arena(&ctrl_path)
+            .expect("a reader loads the published image between the start and its first publish");
+
+        // With the live db gone, the arena is the fallback: it must still
+        // hold the rows.
+        unlink_live_db(&live_db);
+        let conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM grow_rows", [], |r| r.get(0))
+            .expect("the arena fallback recovers the published rows");
+        assert_eq!(rows, 600);
+    }
+
+    /// A lost control file beside a grown arena: the fresh block must
+    /// record the arena's real length, or the next snapshot sizes its
+    /// write from the flag and cuts the file.
+    #[test]
+    fn a_fresh_control_block_records_an_existing_arenas_real_length() {
+        let dir = TempDir::new().unwrap();
+        let arena = dir.path().join("l.arena");
+        let ctrl = dir.path().join("l.ctrl");
+        let small = 2 * 1024 * 1024;
+        let grown = 5 * 1024 * 1024;
+        drop(leyline_core::create_arena(&arena, grown).unwrap());
+
+        let ctrl_path = lifecycle::setup_arena(&arena, small, Some(&ctrl)).unwrap();
+
+        assert_eq!(std::fs::metadata(&arena).unwrap().len(), grown);
+        assert_eq!(
+            leyline_core::Controller::open_or_create(&ctrl_path)
+                .unwrap()
+                .arena_size(),
+            grown,
+        );
+    }
+
+    /// A control block whose recorded size disagrees with the arena file
+    /// (a publisher killed between renaming a grown arena into place and
+    /// advertising it): the start records the file's length, keeps the
+    /// root, and leaves the file alone.
+    #[test]
+    fn a_start_corrects_a_recorded_arena_size_to_the_files_length_and_keeps_the_root() {
+        let dir = TempDir::new().unwrap();
+        let arena = dir.path().join("m.arena");
+        let ctrl = dir.path().join("m.ctrl");
+        let small = 2 * 1024 * 1024;
+        let grown = 5 * 1024 * 1024;
+        let ctrl_path = lifecycle::setup_arena(&arena, small, Some(&ctrl)).unwrap();
+        let recorded = leyline_core::Controller::open_or_create(&ctrl_path)
+            .unwrap()
+            .arena_path();
+        leyline_core::Controller::open_or_create(&ctrl_path)
+            .unwrap()
+            .set_arena_with_root(&recorded, small, [0xEE; 32])
+            .unwrap();
+        // The grown arena replaces the file; the block still says `small`.
+        std::fs::remove_file(&arena).unwrap();
+        drop(leyline_core::create_arena(&arena, grown).unwrap());
+
+        lifecycle::setup_arena(&arena, small, Some(&ctrl)).unwrap();
+
+        assert_eq!(std::fs::metadata(&arena).unwrap().len(), grown);
+        let c = leyline_core::Controller::open_or_create(&ctrl_path).unwrap();
+        assert_eq!(c.arena_size(), grown);
+        assert_eq!(c.current_root(), [0xEE; 32]);
+        assert_eq!(c.arena_path(), recorded);
+    }
+
+    /// The live db's main file is gone but its `-wal` is not (a
+    /// `--reset-arena` killed after its first unlink, or the file removed
+    /// by hand). Recovery from the arena must yield the published image:
+    /// SQLite replays any `-wal` it finds beside a database, and this one
+    /// belongs to a file that no longer exists.
+    #[test]
+    fn arena_recovery_does_not_replay_a_wal_left_by_the_lost_live_db() {
+        let dir = TempDir::new().unwrap();
+        let arena = dir.path().join("w.arena");
+        let ctrl = dir.path().join("w.ctrl");
+        let ctrl_path = lifecycle::setup_arena(&arena, 2 * 1024 * 1024, Some(&ctrl)).unwrap();
+        let live_db = live_db_path_for(&ctrl_path);
+        let sidecar = |suffix: &str| {
+            let mut p = live_db.as_os_str().to_owned();
+            p.push(suffix);
+            std::path::PathBuf::from(p)
+        };
+        let kept_wal = dir.path().join("kept-wal");
+        {
+            let mut conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE rows (id INTEGER PRIMARY KEY);
+                 INSERT INTO rows VALUES (1);",
+            )
+            .unwrap();
+            snapshot_to_arena(&mut conn, &ctrl_path).unwrap();
+            // Committed after the publish, so only in the WAL.
+            conn.execute_batch("INSERT INTO rows VALUES (2); INSERT INTO rows VALUES (3);")
+                .unwrap();
+            // Closing the last connection checkpoints and removes the WAL;
+            // a kill does not. Keep the bytes a kill would leave.
+            std::fs::copy(sidecar("-wal"), &kept_wal).unwrap();
+        }
+        unlink_live_db(&live_db);
+        std::fs::copy(&kept_wal, sidecar("-wal")).unwrap();
+        std::fs::write(sidecar("-shm"), b"stale index").unwrap();
+
+        let conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM rows ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            ids,
+            [1],
+            "the recovered db is the published image, nothing else"
+        );
+        let check: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        assert_eq!(
+            std::fs::read(sidecar("-wal.orphaned")).unwrap(),
+            std::fs::read(&kept_wal).unwrap(),
+            "the log is kept, set aside, not deleted",
+        );
     }
 
     /// A live db that cannot be opened for a reason other than "not a

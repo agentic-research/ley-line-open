@@ -65,7 +65,25 @@ pub fn control_path_for(arena: &Path, control: Option<&Path>) -> PathBuf {
 /// Returns the controller path (resolved) so callers can build a graph.
 /// This is also the seam tested by integration tests that cannot mount.
 pub fn setup_arena(arena: &Path, arena_size: u64, control: Option<&Path>) -> Result<PathBuf> {
-    // Create the arena file.
+    // Create the arena file, or keep the one that is there at the length
+    // it has. Buffer offsets derive from the file's length, and a snapshot
+    // grows an arena past the size the daemon was started with, so setting
+    // the length here (to `--arena-size-mib`, on every start) cut or moved
+    // the published image while the control block still advertised the
+    // grown size and root. `arena_size` sizes a new arena only; an image
+    // that outgrows it grows the arena at the next snapshot.
+    let existing = std::fs::metadata(arena).map_or(0, |m| m.len());
+    let arena_size = if leyline_core::ArenaHeader::buffer_size(existing) > 0 {
+        if existing != arena_size {
+            eprintln!(
+                "arena {} keeps its {existing} bytes (the requested {arena_size} sizes a new arena only)",
+                arena.display(),
+            );
+        }
+        existing
+    } else {
+        arena_size
+    };
     let _mmap = create_arena(arena, arena_size).context("create arena")?;
 
     let ctrl_path = control_path_for(arena, control);
@@ -90,6 +108,10 @@ pub fn setup_arena(arena: &Path, arena_size: u64, control: Option<&Path>) -> Res
         ctrl.set_arena(&canonical.to_string_lossy(), arena_size)
             .context("set arena in controller")?;
     } else {
+        // The file's length, not the record, places the buffers. A record
+        // that disagrees (a publisher killed between renaming a grown arena
+        // into place and advertising it) would size the next snapshot's
+        // write from the wrong length; correct it and leave the root alone.
         let recorded_path = Path::new(&recorded);
         let same = recorded_path.is_absolute()
             && recorded_path
@@ -103,6 +125,15 @@ pub fn setup_arena(arena: &Path, arena_size: u64, control: Option<&Path>) -> Res
                 ctrl_path.display(),
                 canonical.display(),
             );
+        }
+        if ctrl.arena_size() != arena_size {
+            eprintln!(
+                "controller at {} recorded arena size {}, the arena is {arena_size} bytes; recording that",
+                ctrl_path.display(),
+                ctrl.arena_size(),
+            );
+            ctrl.set_arena(&recorded, arena_size)
+                .context("record the arena's length in the controller")?;
         }
     }
 

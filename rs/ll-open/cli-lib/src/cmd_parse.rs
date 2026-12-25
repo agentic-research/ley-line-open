@@ -1046,8 +1046,12 @@ pub(crate) fn refuse_pre_v5_projection(conn: &Connection) -> Result<()> {
     {
         bail!(
             "this arena was written by {stored}; this binary writes {}. The \
-             projection is derived state — delete the .db (and its sibling \
-             .capnp segment files keep their lineage) and reparse cold.",
+             projection is derived state, but the same .db is the store: \
+             deleting it also deletes every accepted write that is not in a \
+             source checkout. With the checkout current, delete the .db (its \
+             sibling .capnp segment files keep their lineage) and reparse \
+             cold; otherwise read the files out with the release that wrote \
+             it first.",
             crate::daemon::version::PROJECTION_SCHEMA_VERSION,
         );
     }
@@ -1062,8 +1066,10 @@ pub(crate) fn refuse_pre_v5_projection(conn: &Connection) -> Result<()> {
     if nodes_lacks_nid {
         bail!(
             "this arena's `nodes` table predates {} (no `nid` column — a \
-             pre-versioning legacy shape). The projection is derived state \
-             — delete the .db and reparse cold.",
+             pre-versioning legacy shape). The projection is derived state, \
+             but the same .db is the store: deleting it also deletes every \
+             accepted write that is not in a source checkout. With the \
+             checkout current, delete the .db and reparse cold.",
             crate::daemon::version::PROJECTION_SCHEMA_VERSION,
         );
     }

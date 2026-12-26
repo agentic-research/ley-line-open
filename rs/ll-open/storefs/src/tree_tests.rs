@@ -197,6 +197,34 @@ fn an_append_after_a_merge_leaves_no_gap() {
     );
 }
 
+/// CREATE carries `O_APPEND` as OPEN does.
+#[test]
+fn a_created_file_appends_only_when_asked() {
+    let f = fixture(whole());
+    for (name, flags, expected) in [
+        ("log.txt", O_RDWR | O_APPEND, b"onetwo".as_slice()),
+        ("hole.txt", O_RDWR, b"one\0two".as_slice()),
+    ] {
+        let (_, h) = f.fs.create(ROOT_INODE, name.as_bytes(), flags).unwrap();
+        f.fs.write(h, 0, b"one").unwrap();
+        f.fs.write(h, 4, b"two").unwrap();
+        assert_eq!(f.fs.read(h, 0, u32::MAX).unwrap(), expected, "{name}");
+    }
+}
+
+/// A handle the NFS server rereads is every process's on its client: after
+/// a merge it serves the merged bytes, which its next edit is made to.
+#[test]
+fn a_reread_handle_serves_the_merge() {
+    let f = fixture(whole());
+    let h = f.fs.open(ino(&f, "a.go"), O_RDWR).unwrap().handle;
+    f.fs.reread(h).unwrap();
+    f.fs.write(h, 0, A_PACKAGED.as_bytes()).unwrap();
+    other_writer(&f, "a.go", A_TAILED);
+    assert_eq!(f.fs.flush(h), Ok(()));
+    assert_eq!(f.fs.read(h, 0, u32::MAX).unwrap(), A_BOTH.as_bytes());
+}
+
 /// T5 through the mount: overlapping edits refuse at FLUSH and FSYNC with
 /// `ESTALE`; WRITE itself never does.
 #[test]

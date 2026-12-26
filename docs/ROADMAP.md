@@ -76,10 +76,10 @@ v0.34.0 is the next release. Its work:
 - Gap queue group C: `e6b1bb` (a service run with no wall-time ceiling),
   `ee5747` (cleanup checks `Cleaned` under the write lock), `73b3de` (the
   native tier refuses an argument holding NUL before spawn) and C3.
-- Gap queue group D: `dab663` (the native tier cannot hard-link a CAS file
-  into its run copy), `dac894` (stale run directories swept at daemon start,
-  and a free-space floor) and `b1418f` (a per-run write bound on the run
-  root).
+- Gap queue group D: `b1418f` (a per-run write bound on the run root). On
+  `integration`: `dab663` (the native tier cannot hard-link a CAS file into
+  its run copy) and `dac894` (stale run directories swept at daemon start, and
+  a free-space floor).
 - The follow-up gap queue (epic `ley-line-open-1262af`): every open design or
   correctness follow-up from the v0.26 to v0.29 releases is worked to zero, in
   groups whose files do not overlap. A pull request files a follow-up only for
@@ -94,7 +94,7 @@ v0.34.0 is the next release. Its work:
     run's `GuestOutput` on the execution-daemon socket).
   - **D (image import and storage).** Shipped in v0.30.0: `38ff59` (#562),
     D1 (#568), `741388` (#571) and rootfs manifest v2 (#575: `4f08ea`,
-    `faba8f`, `18a7a2`). Open for v0.34.0: `dab663`, `dac894`, `b1418f`.
+    `faba8f`, `18a7a2`). Open for v0.34.0: `b1418f`.
   - **B (guest and libkrun).** Shipped in v0.30.0 (#577): `7410ec`,
     `d4b07f` and `f7f862`, argv and the environment reach the guest init in an
     exec config file (libkrun patch `0013`); `2594af`, init mounts only over a
@@ -121,7 +121,8 @@ v0.34.0 is the next release. Its work:
 **Next**
 - `18bfdd` — group commit: writes that land close together become one proposal,
   one parse pass, one durable flush and one publish, with each file keeping its
-  own base, merge and `ESTALE`.
+  own base, merge and `ESTALE`. ADR-0050 (Proposed) measures the write path and
+  orders the work: a write's cost must stop growing with the repository first.
 - `5c2040` — VM tests on Linux/KVM. Apple silicon is a manual release gate
   instead of CI (hosted macOS runners lack nested Hypervisor.framework):
   `task release:hypervisor:record` writes the receipt `tools/tag_release.sh`

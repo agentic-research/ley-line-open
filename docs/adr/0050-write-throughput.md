@@ -1,0 +1,203 @@
+# ADR-0050 — Write throughput: touch only what changed, batch what waits, accept before projecting
+
+**Status:** Proposed (2026-12-26). Nothing here is built.
+**Bead:** `ley-line-open-18bfdd` (group commit). Related: `b6c7ce` (parse after the reply), `98d0c3`
+(one durable append), `b18099` and `be495a` (cost gates), `bf80bd` (the share's hop)
+**Would amend:** ADR-0041 (what a publish waits for), ADR-0042 P1 (a proposal may share its
+transaction), ADR-0045 T3 (when the projection runs)
+
+______________________________________________________________________
+
+## Thesis
+
+> A write costs what the repository costs, not what the write costs. Fix that first: it speeds up
+> one agent writing one file at a time, which batching alone cannot. Then let writes that wait
+> together land together, and let a write be accepted before its projection is built. All of it stays
+> inside the daemon.
+
+## The rule: nothing outside the daemon changes
+
+Consumers (mache, cloister, an embedder) do not update for any step below.
+
+| Surface | Stays as it is |
+|---|---|
+| `propose` | Same request, reply and refusals. The reply still means the rows are durable and a later query sees them |
+| Projection tables | Same schema. A query never sees a projection older than the writes accepted before it arrived |
+| Published arena | Always one state in which the projection matches the manifest, as ADR-0041 S2 step 3 checks |
+| Checkout | Its files are written before the reply, as now |
+| Mount | Same errnos. `fsync` still means durable; each file keeps its own base, merge and `ESTALE` |
+
+A step that cannot keep a row of this table is not built.
+
+## Evidence
+
+Measured 2026-12-26 on Linux x86-64 (4 vCPU, a virtual disk), release build, small Go files, one
+connection, WAL with `synchronous=FULL`, median of 5 (steps: median of 30). The probe is not in the
+repository yet; step 1 adds it as a benchmark. macOS is not measured here.
+
+**One proposal per file against one proposal of all of them** (`source_write::propose`, no checkout):
+
+| Files written | 200-file store: separate / batch | 5,000-file store: separate / batch |
+|---|---|---|
+| 1 | 4.4 / 4.4 ms | 21 / 24 ms |
+| 8 | 35 / 7.2 ms | 179 / 28 ms |
+| 32 | 153 / 16 ms | 691 / 46 ms |
+| 128 | 943 / 71 ms | 2,834 / 94 ms |
+
+With `synchronous=OFF` the numbers do not improve, so on this disk the flush is not the cost. A bare
+transaction that stores one blob and one manifest row durably takes about 0.06 ms here. On the
+benchmark Mac one `F_FULLFSYNC` is 4 to 4.7 ms (`docs/benchmarks/2026-10-20-share-path.md`), so there
+the flush is a real part of the cost too.
+
+**Where one write goes, by store size:**
+
+| Step | 200 files | 5,000 | 20,000 | Grows because |
+|---|---|---|---|---|
+| Before `BEGIN` | 0.6 ms | 7.3 ms | 27 ms | reads every file's stat pair and content hash (`cmd_parse.rs:1322`, `:1333`) |
+| Tree sync | 0.1 ms | 1.6 ms | 5.3 ms | reads all of `_tree` (`tree_sync.rs:196`) |
+| `storeRoot` | 1.5 ms | 7.8 ms | 23 ms | reads all of `_tree` and folds every directory (`store_root.rs:455`) |
+| Parse and rows | 1.0 ms | 2.9 ms | 4.5 ms | not traced |
+| Commit, sidecars, head, indexes | 1.6 ms | 2.7 ms | 3.2 ms | |
+| **Proposal** | **4.7 ms** | **22 ms** | **64 ms** | |
+| Checkout, when there is one | 0.9 ms | 6.2 ms | 21 ms | reads all of `_tree` and all of `_checkout_index` (`checkout.rs:260`, `:269`) |
+
+("Before `BEGIN`" is the measured interval less the checkout that preceded it.) At 20,000 files the
+proposal and its checkout take about 84 ms, past the v1 bound of 50 ms before the guest adds
+anything.
+
+**Where writes cannot meet.** A batch forms only when requests overlap:
+
+| Path | Requests in flight | |
+|---|---|---|
+| Guest share | one per run | `RemoteFs::call` holds a mutex across the exchange; libkrun's device has one worker thread and one request queue |
+| Host FUSE | one per mount | fuser's session loop dispatches each request before reading the next |
+| Host NFS, socket `propose` | many | each is its own task, and they meet at the writer lock |
+
+So a queue at the writer, alone, helps several runs, NFS and socket clients. It does nothing for one
+guest, however many processes write in it.
+
+## Decision
+
+### W1 — A write reads only the rows it touches
+
+- The stat and content-hash maps are read for the paths in scope. A whole-tree pass still reads all.
+- Tree sync and the checkout read `_tree` and `_checkout_index` for the written paths, their
+  ancestors and, for a removed directory, what is under it.
+- `storeRoot` is refolded along the path from each changed entry to the root. The daemon keeps each
+  directory's node address in memory beside the writer; the construction (`leyline/store-tree/v1`)
+  and every address are unchanged. The cache is updated only after `COMMIT`, dropped by any
+  whole-tree pass or failure, and rebuilt from `_tree` when it is absent. `leyline verify-head`
+  keeps the full fold, so the check does not trust the cache.
+
+Expected: a write costs roughly what it costs in a small store, at any size. This needs no decision
+and changes no behavior.
+
+### W2 — Proposals that wait together share one pass
+
+Writers queue. Whoever takes the writer lock leads: it takes everything queued, up to a bound, and
+runs it as one transaction, one parse pass, one durable commit, one checkout pass and one publish
+request. There is no timer. A batch is whatever arrived while the last one was committing, so a lone
+writer waits for nothing.
+
+- **Each proposal keeps its own outcome.** Members are checked in arrival order. A refused member
+  leaves the batch and gets the refusal it gets today; the others are unaffected. A proposal of
+  several paths is still all or nothing.
+- **Members do not overlap.** A member that touches a path an earlier member touches, or a path above
+  or below one, waits for the next batch. So does one whose name the checkout's filesystem folds onto
+  another member's (`Foo`, `foo`), or whose files are under another tree root. In the next batch its base meets what the earlier one landed. Two edits
+  of one file therefore merge or refuse exactly as they do today.
+- **A failure of the shared pass is not shared.** The transaction rolls back and each member runs
+  alone, so only the member at fault sees the error.
+- **One state.** Every member's reply carries the `storeRoot` of the batch. No state between members
+  was ever durable or visible. The head advances once per batch.
+
+### W3 — A mount write is accepted before it is projected
+
+Acceptance is what needs the writer: check the base, merge, store the blob, set the `_tree` entry and
+commit durably. The projection is derived from those rows (ADR-0045), so it follows in batches.
+
+- FLUSH answers after acceptance and the checkout's files, not the projection. It is still durable: this does not weaken `close`.
+- `propose` waits for the projection as it does now, so its reply keeps its meaning. It gains from W1
+  and W2.
+- **The read barrier.** Each accepted write takes the next sequence number. An operation that reads
+  projection tables waits until the projection covers the last number accepted before it arrived. An
+  operation that reads only bytes or the manifest (a mount read, `read_source`) does not wait.
+- The publisher copies only a state in which the projection has caught up. The head and `derived_from`
+  move with the projection.
+- **Restart.** `derived_from` names the `storeRoot` the projection was built from. When it differs
+  from the store's, the daemon projects the difference before it answers a query.
+- A file the projection cannot take gets a diagnostic, as an unparseable one does today. The bytes
+  stay accepted.
+
+### W4 — Requests overlap
+
+- **Host FUSE:** FLUSH and FSYNC answer from a worker, so the session loop reads the next request.
+  fuser's replies can be sent from another thread.
+- **Guest share:** the frame carries a request number, the daemon answers from a small pool and the
+  worker completes requests in any order. The share's wire belongs to one release, so this breaks no
+  consumer. It needs a patch to the vendored libkrun device, and the hypervisor gate.
+
+This turns parallel work inside one mount (a formatter, `make -j`, several agents) into batches for
+W2. Operations on one handle stay ordered by the handle's lock.
+
+## Order
+
+| Step | Helps | Needs |
+|---|---|---|
+| W1 | every write, a lone writer included | nothing |
+| W2 | several runs, NFS, socket clients | W1, so that a batch is not paying for the repository either |
+| W3 | every mount write, a lone writer included | W2's batching of the projection |
+| W4 | parallel writers in one mount | W2; the guest half needs Apple silicon to test |
+
+Each step lands alone, with its before and after numbers at two store sizes.
+
+## Owner decision, not needed for W1 to W4
+
+**May `close` answer before the flush?** After W3 what remains of a mount write on macOS is mostly
+one `F_FULLFSYNC`. Local filesystems do not flush at `close`; programs that need durability call
+`fsync`. Answering `close` after an unflushed commit would survive a daemon crash and lose at most
+the last moments on a power cut. It would change the rule that accepted means durable. Recommended:
+keep the rule, and decide with W3's numbers in hand.
+
+## Falsifiers
+
+| # | Claim | Test |
+|---|---|---|
+| W1a | cost does not grow with the store | rows read by one write are equal at 200 and 20,000 files, counted, not timed |
+| W1b | the incremental root is the root | random creates, edits, deletes, renames, mode changes and rollbacks: the cached root equals the full fold after each |
+| W2a | a batch equals its members run in order | property test: the final rows, root and each outcome equal those of the same proposals run one at a time |
+| W2b | a refusal is private | a stale member between two good ones: two land, one is `ESTALE` |
+| W2c | a lone writer is not slowed | a batch of one makes the same passes and flushes as today |
+| W3a | no stale answer | a query sent after a FLUSH answered always sees that write; with the projection stalled, it waits |
+| W3b | an accepted write survives | kill the daemon between acceptance and projection: the bytes are there and the projection catches up before the first query |
+| W3c | the arena is whole | no published image has a `derived_from` that differs from its `_tree` root |
+| W4a | overlap changes no outcome | the two-writer mount tests pass with replies held and released in any order |
+| — | no consumer changes | the wire fixtures, `consumer_fixture_test.go` and the projection ABI tests pass unedited |
+
+## Prior art
+
+- **Jujutsu** (`docs/technical/concurrency.md`, `docs/working-copy.md`). An operation is
+  content-addressed objects written without a lock, then one small pointer that makes it visible.
+  Concurrent operations are not excluded; divergent ones are merged three ways from their common
+  ancestor. Its index is derived and can be rebuilt (`jj debug reindex`). Many file writes become one
+  operation, because jj records the working copy when the next command runs, not at each write.
+  - *Taken:* the accepted record is small and everything else follows from it (W3). A burst is one
+    unit of work (W2).
+  - *Already here:* merging against what the author read, per file (ADR-0045 T5).
+  - *Not taken:* jj never refuses; it records a conflict as a value for the user to resolve. A
+    filesystem has no way to hand a program a conflicted file it did not write, so `ESTALE` stays.
+    Nor is jj's lock-free head needed: one daemon owns one store in v1.
+- **PostgreSQL** (`wal.sgml`). With `commit_delay` at zero, a group is the sessions that reach their
+  flush while the previous flush runs, and at higher client counts that is enough. W2 has no timer for
+  the same reason. Its asynchronous commit is the owner decision above: it can lose recent
+  transactions, never corrupt.
+- **RocksDB** (*Pipelined Write*). The writer at the head of the queue leads the group, and the log
+  write is separated from applying it, so the next group's log write starts sooner. That is W2 and W3.
+- **EdenFS** (`eden/fs/docs/Inodes.md`). A virtual filesystem over a source-control store keeps
+  changed files in a local overlay, apart from the store's objects.
+- **FUSE writeback cache** (`fuse-io.rst`). It would let the kernel absorb writes, but it assumes every
+  change goes through that kernel, so another writer's change would be missed. Stays off.
+
+## Not in scope
+
+More than one daemon or host; recorded conflicts; a different database.

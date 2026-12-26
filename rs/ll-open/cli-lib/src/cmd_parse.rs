@@ -4527,7 +4527,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 mod tree_sync;
-pub(crate) use tree_sync::{disk_mode, link_bytes};
+pub(crate) use tree_sync::{disk_mode, link_bytes, store_blob};
 
 #[cfg(test)]
 mod tree_tests;

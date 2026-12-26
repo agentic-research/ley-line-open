@@ -18,10 +18,11 @@
 //!   through [`leyline_cli_lib::source_write::propose`], on the store's one
 //!   writer: a replace, or a create for a created file. When another writer
 //!   moved the file since the base, the store merges the two three ways
-//!   (ADR-0045 T5): a clean merge lands, and the handle then serves the
+//!   (ADR-0045 T5): a clean merge lands, and the next open serves the
 //!   merged bytes; overlapping edits are `ESTALE`. An accepted proposal
-//!   advances the handle's base to the blob it wrote and, when a checkout is
-//!   attached, is materialized into it. A refusal is the request's [`Errno`]
+//!   advances the handle's base to the bytes it proposed and, when a checkout
+//!   is attached, is materialized into it. The handle keeps serving those
+//!   bytes after a merge: its writer may still be inside a save. A refusal is the request's [`Errno`]
 //!   ([`errno_for`]). The staged bytes stay, so the next FLUSH answers the
 //!   same.
 //! - **UNLINK** proposes a delete; **RENAME** of a file proposes the delete
@@ -125,6 +126,7 @@ pub mod open_flags {
     pub const O_WRONLY: u32 = 0o1;
     pub const O_RDWR: u32 = 0o2;
     pub const O_TRUNC: u32 = 0o1000;
+    pub const O_APPEND: u32 = 0o2000;
 }
 
 /// Linux `st_mode` file-type bits (`<linux/stat.h>`).
@@ -427,6 +429,9 @@ struct Handle {
     mode: Option<Mode>,
     dirty: bool,
     writable: bool,
+    /// Opened `O_APPEND`: a WRITE past the end goes at the end
+    /// ([`StoreFs::write`]).
+    append: bool,
 }
 
 /// How many earlier reads a reread handle remembers ([`Reads`]). A save
@@ -881,6 +886,7 @@ impl<S: Store> StoreFs<S> {
             mode: None,
             dirty: truncate,
             writable,
+            append: flags & open_flags::O_APPEND != 0,
         });
         // The guest bounds a cached read by the size it was last told; the
         // OPEN reply carries none. Serving another size, reads bypass the
@@ -918,6 +924,11 @@ impl<S: Store> StoreFs<S> {
     /// reads as zeros. Nothing reaches the store until FLUSH or FSYNC, and
     /// a WRITE never asks it: another writer's change since the handle's
     /// base is decided at FLUSH, where the two merge (ADR-0045 T6).
+    ///
+    /// The kernel takes an `O_APPEND` write's offset from the size it last
+    /// saw, which counts lines another writer landed and this handle does
+    /// not hold. Such a write goes at the end of the handle's bytes; the
+    /// gap would otherwise land as NULs.
     pub fn write(&self, handle: u64, offset: u64, data: &[u8]) -> Result<usize, Errno> {
         if let Some(open) = self.scratch_handle(handle) {
             return self.write_scratch(&open, offset, data);
@@ -927,6 +938,11 @@ impl<S: Store> StoreFs<S> {
         if !open.writable {
             return Err(Errno::EBADF);
         }
+        let offset = if open.append {
+            offset.min(open.bytes.len() as u64)
+        } else {
+            offset
+        };
         splice(&mut open.bytes, offset, data);
         open.dirty = true;
         Ok(data.len())
@@ -1308,6 +1324,7 @@ impl<S: Store> StoreFs<S> {
             mode: None,
             dirty: true,
             writable: flags & open_flags::O_ACCMODE != open_flags::O_RDONLY,
+            append: flags & open_flags::O_APPEND != 0,
         });
         let entry = self.entry(&path)?;
         self.tell(&entry.attr);
@@ -1711,15 +1728,31 @@ impl<S: Store> StoreFs<S> {
             let mut open = open.lock();
             if open.path == from {
                 open.path = to.to_string();
-                open.base = moved.clone();
+                // A handle's base is what it read, wherever the file now
+                // is: taking the moved blob for it would hide what another
+                // writer changed since. A file that had not landed has one
+                // only now.
+                if open.base == Base::Absent {
+                    open.base = moved.clone();
+                }
             }
         }
         Ok(())
     }
 
     /// FLUSH and FSYNC: propose the handle's staged bytes (and staged mode)
-    /// against its base. When the store merged them with another writer's
-    /// change, the handle serves the merged bytes from then on.
+    /// against its base, which then becomes those bytes.
+    ///
+    /// When the store merged them with another writer's change, the handle
+    /// still serves its own, and they are the base its next edit is merged
+    /// from. A FLUSH does not mean the writer is done: an `fsync` or the
+    /// close of a forked child's copy of the descriptor sends one in the
+    /// middle of a save, and a length or an offset the writer sends next
+    /// counts the bytes it wrote. Applied to the merged bytes, they would cut
+    /// or overwrite lines the writer never saw.
+    ///
+    /// A reread handle takes the merged bytes: every process on its NFS
+    /// client shares it, and [`agree`] refuses a save that would undo them.
     fn commit(&self, handle: u64) -> Result<(), Errno> {
         // A derived file is written through and carries no durability.
         if self.scratch_handle(handle).is_some() {
@@ -1737,9 +1770,21 @@ impl<S: Store> StoreFs<S> {
             open.bytes.clone(),
             open.mode,
         )?;
-        if let Some(merged) = merged {
-            open.bytes = merged;
-        }
+        let base = match merged {
+            Some(merged) if open.earlier.reread => {
+                open.bytes = merged;
+                base
+            }
+            // Kept in the store so a later merge can read it. If this fails
+            // the merge has landed and the handle is as it was: the next
+            // FLUSH proposes the same bytes, which merge to the same file.
+            Some(_) => Base::Blob(
+                self.store
+                    .with_write(|conn| store_tree::store_blob(conn, &open.bytes))
+                    .map_err(|e| errno_for(&e))?,
+            ),
+            None => base,
+        };
         // A reread handle keeps the base the save replaced: one NFS client
         // serves every process on the host, and another may still hold it.
         let replaced = std::mem::replace(&mut open.base, base);

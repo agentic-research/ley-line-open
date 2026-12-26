@@ -963,8 +963,8 @@ mod fuse_adapter {
         }
     }
 
-    /// The host's `open(2)` access mode and `O_TRUNC` reach the filesystem in
-    /// Linux's values; other flags are not carried.
+    /// The host's `open(2)` access mode, `O_TRUNC` and `O_APPEND` reach the
+    /// filesystem in Linux's values; other flags are not carried.
     #[test]
     fn host_open_flags_reach_the_filesystem_in_linux_values() {
         use crate::host::fuse_abi::linux_open_flags;
@@ -978,6 +978,10 @@ mod fuse_adapter {
         );
         assert_eq!(
             linux_open_flags(libc::O_WRONLY | libc::O_APPEND),
+            open_flags::O_WRONLY | open_flags::O_APPEND
+        );
+        assert_eq!(
+            linux_open_flags(libc::O_WRONLY | libc::O_NONBLOCK),
             open_flags::O_WRONLY
         );
     }

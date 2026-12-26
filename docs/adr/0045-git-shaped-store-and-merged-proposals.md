@@ -243,7 +243,12 @@ from `write(2)` itself (bead `e650d7`, #466). Under T5 a moved base is not a ref
 staged bytes may still merge. A WRITE stages on its handle whatever the store holds; FLUSH and
 FSYNC propose against the handle's base, and their answer is the decision: a clean merge lands
 (and the next open of the file must read the merged bytes, so that FLUSH withholds
-`KEEP_CACHE`), a conflict is `ESTALE` from `close(2)` or `fsync(2)`. The host mount decides its
+`KEEP_CACHE`), a conflict is `ESTALE` from `close(2)` or `fsync(2)`. The handle whose FLUSH
+merged keeps serving its writer's own bytes, which become its base (amended 2026-12-26; it took
+the merged bytes before). A FLUSH is not the end of a save: an `fsync`, or a forked child closing
+its copy of the descriptor, sends one before the writer's `ftruncate`, and that length cut the
+other writer's lines off the merged bytes. A handle the NFS server rereads (T8) still takes the
+merged bytes. The host mount decides its
 writes by the same rule (T8); its NFS server also checks each WRITE, because the macOS NFS client
 never reports a refused COMMIT.
 

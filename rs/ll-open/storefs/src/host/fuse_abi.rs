@@ -27,15 +27,17 @@ pub fn host_errno(errno: Errno) -> i32 {
 }
 
 /// The Linux `open(2)` flags [`StoreFs::open`](crate::StoreFs::open) reads,
-/// from the host's: the access mode (the same bits on Linux and macOS) and
-/// `O_TRUNC` (which is not).
+/// from the host's: the access mode (the same bits on Linux and macOS),
+/// `O_TRUNC` and `O_APPEND` (which are not).
 pub fn linux_open_flags(host: i32) -> u32 {
-    let access = (host & libc::O_ACCMODE) as u32;
+    let mut flags = (host & libc::O_ACCMODE) as u32;
     if host & libc::O_TRUNC != 0 {
-        access | open_flags::O_TRUNC
-    } else {
-        access
+        flags |= open_flags::O_TRUNC;
     }
+    if host & libc::O_APPEND != 0 {
+        flags |= open_flags::O_APPEND;
+    }
+    flags
 }
 
 /// A bit `renameat2(2)` does not define: [`linux_rename_flags`] sets it for a

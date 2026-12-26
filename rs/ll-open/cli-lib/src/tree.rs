@@ -369,6 +369,12 @@ pub fn blob_bytes(conn: &Connection, blob: Hash) -> Result<Option<Vec<u8>>> {
     Ok(leyline_core::source_blob::read(conn, blob)?)
 }
 
+/// Keep `bytes` in the store (once per hash) and return their hash: the
+/// base of a later merge, for a writer whose bytes landed only as a merge.
+pub fn store_blob(conn: &Connection, bytes: &[u8]) -> Result<Hash> {
+    crate::cmd_parse::store_blob(conn, bytes)
+}
+
 /// [`blob_bytes`] for the file at `path`: a refusal names the path.
 pub fn blob_bytes_at(conn: &Connection, path: &str, blob: Hash) -> Result<Option<Vec<u8>>> {
     Ok(leyline_core::source_blob::read_at(conn, path, blob)?)

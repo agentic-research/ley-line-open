@@ -9,7 +9,7 @@ use leyline_cli_lib::source_write::{self, Base, Grant, Proposed, Refusal, Stale}
 use leyline_cli_lib::tree::{self as store_tree, Entry as StoreEntry, Mode};
 use leyline_core::{ContentAddressed, Hash};
 
-use super::open_flags::{O_RDONLY, O_RDWR, O_TRUNC};
+use super::open_flags::{O_APPEND, O_RDONLY, O_RDWR, O_TRUNC};
 use super::tests::{A, A_BROKEN, A_OTHER, Fixture, fixture, fixture_with, ino, on_disk, whole};
 use super::*;
 
@@ -69,8 +69,8 @@ fn lookup_in(fs: &StoreFs<impl Store>, path: &str) -> Result<Entry, Errno> {
 }
 
 /// T6: a WRITE against a moved file stages; the FLUSH merges three ways and
-/// lands the merge; the handle and the next open serve the merged bytes,
-/// and the next open does not keep the guest's pages.
+/// lands the merge; the handle keeps serving its writer's own bytes, and the
+/// next open serves the merged ones without keeping the guest's pages.
 #[test]
 fn a_write_against_a_moved_file_stages_and_the_flush_lands_the_merge() {
     let f = fixture_with(whole(), true, A);
@@ -81,15 +81,119 @@ fn a_write_against_a_moved_file_stages_and_the_flush_lands_the_merge() {
     assert_eq!(f.fs.flush(h), Ok(()));
     assert_eq!(stored_text(&f, "a.go").as_deref(), Some(A_MERGED));
     assert_eq!(on_disk(&f, "a.go").as_deref(), Some(A_MERGED));
-    assert_eq!(f.fs.read(h, 0, u32::MAX).unwrap(), A_MERGED.as_bytes());
-    // The handle's base is the merge: its next edit lands without a merge.
-    assert_eq!(f.fs.write(h, 0, A_MERGED.as_bytes()), Ok(A_MERGED.len()));
+    assert_eq!(f.fs.read(h, 0, u32::MAX).unwrap(), A_HEADED.as_bytes());
+    // Nothing is staged: closing the handle proposes nothing more.
     assert_eq!(f.fs.flush(h), Ok(()));
+    assert_eq!(stored_text(&f, "a.go").as_deref(), Some(A_MERGED));
     let opened = f.fs.open(a, O_RDONLY).unwrap();
     assert!(!opened.keep_cache, "the guest's pages predate the merge");
     assert_eq!(
         f.fs.read(opened.handle, 0, u32::MAX).unwrap(),
         A_MERGED.as_bytes()
+    );
+}
+
+/// `A` with two blank lines and a comment after it: the other writer's edit.
+const A_TAILED: &str = "package a\n\nfunc A() int { return 1 }\n\n\n// tail\n";
+/// `A` with another package name: this writer's edit, shorter than `A_TAILED`.
+const A_PACKAGED: &str = "package z\n\nfunc A() int { return 1 }\n";
+/// Both edits.
+const A_BOTH: &str = "package z\n\nfunc A() int { return 1 }\n\n\n// tail\n";
+
+fn ftruncate(f: &Fixture, inode: u64, handle: u64, size: usize) {
+    let set = SetAttr {
+        size: Some(size as u64),
+        ..SetAttr::default()
+    };
+    let (attr, _) = f.fs.setattr(inode, Some(handle), set).unwrap();
+    assert_eq!(attr.size, size as u64);
+}
+
+/// A FLUSH can arrive in the middle of a save: an `fsync`, or the close of a
+/// copy of the descriptor, such as the one a forked child drops at `exec`.
+/// When it merges, the save goes on from the writer's own bytes, so the
+/// length it sets next cuts those and never the other writer's lines.
+#[test]
+fn a_flush_inside_a_save_keeps_the_other_writers_edit() {
+    let f = fixture_with(whole(), true, A);
+    let a = ino(&f, "a.go");
+    let h = f.fs.open(a, O_RDWR).unwrap().handle;
+    other_writer(&f, "a.go", A_TAILED);
+    f.fs.write(h, 0, A_PACKAGED.as_bytes()).unwrap();
+    assert_eq!(f.fs.flush(h), Ok(()));
+    assert_eq!(stored_text(&f, "a.go").as_deref(), Some(A_BOTH));
+    ftruncate(&f, a, h, A_PACKAGED.len());
+    assert_eq!(f.fs.fsync(h), Ok(()));
+    assert_eq!(stored_text(&f, "a.go").as_deref(), Some(A_BOTH));
+    assert_eq!(on_disk(&f, "a.go").as_deref(), Some(A_BOTH));
+}
+
+/// After a merge the handle's base is the writer's own bytes, not the ones
+/// it opened: a second edit of a line it already changed is one change, not
+/// a conflict with its own first edit. An edit that meets the other
+/// writer's lines, which this writer never read, is `ESTALE`.
+#[test]
+fn edits_after_a_merge_are_changes_to_the_writers_own_bytes() {
+    let f = fixture(whole());
+    let a = ino(&f, "a.go");
+    let h = f.fs.open(a, O_RDWR).unwrap().handle;
+    other_writer(&f, "a.go", A_TAILED);
+    f.fs.write(h, 0, A_PACKAGED.as_bytes()).unwrap();
+    assert_eq!(f.fs.flush(h), Ok(()));
+    f.fs.write(h, 0, b"package y").unwrap();
+    assert_eq!(f.fs.flush(h), Ok(()));
+    let again = A_BOTH.replace("package z", "package y");
+    assert_eq!(stored_text(&f, "a.go").as_deref(), Some(again.as_str()));
+    // A third edit: the base moved with the second merge too.
+    f.fs.write(h, 0, b"package x").unwrap();
+    assert_eq!(f.fs.flush(h), Ok(()));
+    let third = A_BOTH.replace("package z", "package x");
+    assert_eq!(stored_text(&f, "a.go").as_deref(), Some(third.as_str()));
+
+    f.fs.write(h, A_PACKAGED.len() as u64, b"// mine\n")
+        .unwrap();
+    assert_eq!(f.fs.flush(h), Err(Errno::ESTALE));
+    assert_eq!(stored_text(&f, "a.go").as_deref(), Some(third.as_str()));
+}
+
+/// A rename moves an open handle's path and not its base: an edit made from
+/// bytes older than the renamed file still merges with what changed since.
+#[test]
+fn a_rename_does_not_hide_another_writers_edit_from_an_open_handle() {
+    let f = fixture(whole());
+    let h = f.fs.open(ino(&f, "a.go"), O_RDWR).unwrap().handle;
+    other_writer(&f, "a.go", A_TAILED);
+    f.fs.rename(ROOT_INODE, b"a.go", ROOT_INODE, b"z.go", 0)
+        .unwrap();
+    f.fs.write(h, 0, A_PACKAGED.as_bytes()).unwrap();
+    assert_eq!(f.fs.flush(h), Ok(()));
+    assert_eq!(stored_text(&f, "z.go").as_deref(), Some(A_BOTH));
+}
+
+/// The kernel takes an `O_APPEND` write's offset from the size it last saw,
+/// which counts the other writer's lines once a merge landed them. The bytes
+/// go at the end of what the handle holds, with no gap of NULs.
+#[test]
+fn an_append_after_a_merge_leaves_no_gap() {
+    let f = fixture(whole());
+    let a = ino(&f, "a.go");
+    let h = f.fs.open(a, O_RDWR | O_APPEND).unwrap().handle;
+    let headed = "// a much longer head line\npackage a\n\nfunc A() int { return 1 }\n";
+    other_writer(&f, "a.go", headed);
+    f.fs.write(h, A.len() as u64, b"// one\n").unwrap();
+    assert_eq!(f.fs.flush(h), Ok(()));
+    let size = f.fs.getattr(a, None).unwrap().0.size;
+    assert_eq!(size, (headed.len() + 7) as u64);
+    f.fs.write(h, size, b"// two\n").unwrap();
+    assert_eq!(f.fs.flush(h), Ok(()));
+    let both = format!("{headed}// one\n// two\n");
+    assert_eq!(stored_text(&f, "a.go").as_deref(), Some(both.as_str()));
+    // Without O_APPEND a write past the end is a hole, as POSIX has it.
+    let hole = f.fs.open(ino(&f, "a.go"), O_RDWR).unwrap().handle;
+    f.fs.write(hole, both.len() as u64 + 1, b"x").unwrap();
+    assert_eq!(
+        f.fs.read(hole, both.len() as u64, u32::MAX).unwrap(),
+        b"\0x"
     );
 }
 

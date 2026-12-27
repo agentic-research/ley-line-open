@@ -2498,18 +2498,18 @@ fn parse_into_conn_with(
     // 535K-row nodes table without an `idx_kind` to accelerate it).
     // See bead `ley-line-open-cbbedf` Attack 3.
     let sweep_close_start = std::time::Instant::now();
-    let swept = match scope {
-        None if deleted > 0 => sweep_orphaned_dirs(conn)?,
-        None => 0,
+    if scope.is_some() {
         // Only a directory above a file this pass took out of the projection
         // can have lost its last child: one that was deleted, or one whose
         // new bytes the parse could not project.
-        Some(_) => (left.iter().chain(unprojected.keys())).try_fold(0, |n, rel| {
-            anyhow::Ok(n + sweep_orphaned_dirs_above(conn, rel)?)
-        })?,
-    };
-    if swept > 0 {
-        eprintln!("{swept} orphaned dirs removed");
+        for rel in left.iter().chain(unprojected.keys()) {
+            sweep_orphaned_dirs_above(conn, rel)?;
+        }
+    } else if deleted > 0 {
+        let swept = sweep_orphaned_dirs(conn)?;
+        if swept > 0 {
+            eprintln!("{swept} orphaned dirs removed");
+        }
     }
 
     // ---- Metadata ----

@@ -1073,22 +1073,20 @@ pub fn sweep_orphaned_dirs(conn: &Connection) -> Result<usize> {
 /// [`sweep_orphaned_dirs`] for the directories above `path`, the only ones
 /// deleting that file can have emptied. Reads one index entry per level,
 /// where the full sweep reads every node (ADR-0050 W1).
-pub fn sweep_orphaned_dirs_above(conn: &Connection, path: &str) -> Result<usize> {
+pub fn sweep_orphaned_dirs_above(conn: &Connection, path: &str) -> Result<()> {
     let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
-    let mut removed = 0;
     for dir_id in leyline_schema::lookup_dir_chain(conn, dir)?
         .unwrap_or_default()
         .into_iter()
         .rev()
     {
-        removed += conn
-            .prepare_cached(
-                "DELETE FROM nodes WHERE nid = ?1 \
-                 AND NOT EXISTS (SELECT 1 FROM nodes WHERE parent_nid = ?1)",
-            )?
-            .execute([leyline_schema::dir_nid(dir_id)])?;
+        conn.prepare_cached(
+            "DELETE FROM nodes WHERE nid = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM nodes WHERE parent_nid = ?1)",
+        )?
+        .execute([leyline_schema::dir_nid(dir_id)])?;
     }
-    Ok(removed)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1174,6 +1172,13 @@ mod tests {
         assert_eq!(stats["main.go"], (1000, 500));
         assert_eq!(stats["util.go"], (2000, 300));
         assert!(!stats.contains_key("half.go"));
+        for path in ["main.go", "util.go", "half.go", "absent.go"] {
+            assert_eq!(
+                read_file_stat(&conn, path).unwrap(),
+                stats.get(path).copied(),
+                "{path}: one path reads what the whole read has for it"
+            );
+        }
     }
 
     #[test]

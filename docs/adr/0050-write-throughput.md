@@ -116,17 +116,21 @@ This needs no decision and changes no behavior.
 
 | One write | 200 files | 5,000 | 20,000 |
 |---|---|---|---|
-| Create, before | 4.2 / 0.7 ms | 16.3 / 4.2 ms | 58.9 / 15.9 ms |
-| Create, after | 4.3 / 0.7 ms | 4.6 / 0.5 ms | 5.0 / 0.8 ms |
-| Edit, before | 4.1 / 0.7 ms | 16.3 / 4.0 ms | 59.1 / 15.5 ms |
-| Edit, after | 4.2 / 0.7 ms | 5.0 / 0.6 ms | 5.1 / 0.6 ms |
-| Delete, before | 3.8 / 0.5 ms | 26.3 / 3.9 ms | 103.1 / 16.2 ms |
-| Delete, after | 3.4 / 0.3 ms | 3.4 / 0.3 ms | 3.8 / 0.4 ms |
-| 128 creates, one proposal each, before | 656 ms | 2,676 ms | 9,637 ms |
-| 128 creates, one proposal each, after | 666 ms | 792 ms | 772 ms |
-| 128 creates in one proposal, after | 98 ms | 105 ms | 121 ms |
+| Create, before | 5.0 / 0.9 ms | 18.5 / 4.9 ms | 63.6 / 18.0 ms |
+| Create, after | 5.9 / 0.8 ms | 5.0 / 0.8 ms | 5.3 / 0.7 ms |
+| Edit, before | 4.7 / 0.8 ms | 18.6 / 4.6 ms | 62.8 / 17.1 ms |
+| Edit, after | 5.4 / 0.6 ms | 5.5 / 0.9 ms | 5.1 / 0.7 ms |
+| Delete, before | 3.9 / 0.4 ms | 28.0 / 4.4 ms | 108.3 / 18.3 ms |
+| Delete, after | 3.5 / 0.3 ms | 4.2 / 0.4 ms | 4.2 / 0.4 ms |
+| First write after a whole-tree pass, before | 7.6 / 0.8 ms | 29.3 / 4.9 ms | 68.5 / 17.5 ms |
+| First write after a whole-tree pass, after | 10.4 / 1.0 ms | 11.9 / 1.0 ms | 24.0 / 1.1 ms |
+| 128 creates, one proposal each, before | 790 ms | 3,148 ms | 11,761 ms |
+| 128 creates, one proposal each, after | 721 ms | 884 ms | 736 ms |
+| 128 creates in one proposal, after | 93 ms | 154 ms | 115 ms |
 
-The last two rows are what W2 is for: a batch is still several times cheaper than its members apart.
+A store of 200 files gains nothing, and its first write after a whole-tree pass is slower by the cost
+of making the tables. The last two rows are what W2 is for: a batch is still several times cheaper
+than its members apart.
 
 ### W2 — Proposals that wait together share one pass
 

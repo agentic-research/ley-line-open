@@ -527,6 +527,20 @@ mod tests {
     }
 
     #[test]
+    fn one_path_has_the_stat_pair_the_whole_read_has() {
+        let c = conn();
+        let blob = Hash::from_bytes([7; 32]);
+        put_file(&c, "a/one", Mode::Regular, blob, Some((1000, 500))).unwrap();
+        put_file(&c, "two", Mode::Regular, blob, Some((2000, 300))).unwrap();
+        put_file(&c, "unread", Mode::Regular, blob, None).unwrap();
+        let all = stats(&c).unwrap();
+        assert_eq!(all.len(), 2);
+        for path in ["a", "a/one", "two", "unread", "absent"] {
+            assert_eq!(stat(&c, path).unwrap(), all.get(path).copied(), "{path}");
+        }
+    }
+
+    #[test]
     fn modes_spell_as_git_spells_them() {
         assert_eq!(Mode::Regular.octal(), "100644");
         assert_eq!(Mode::Executable.octal(), "100755");

@@ -14,7 +14,105 @@ Pending entries live in [`changes/`](changes/README.md), one file per
 change. Do not add entries here: `tools/bump_release_version.sh` assembles
 the fragments into the next release's section.
 
+## [0.33.1] — 2026-12-27
+
+**The first published release since v0.32.0. It fixes three ways the daemon could
+lose or damage stored work, and takes a `serde_json` security update.**
+v0.33.0 was merged to `main` but never tagged, so it has no binaries and no Go
+module; everything in the [0.33.0] section first ships here. The daemon wire is
+unchanged: `wire_format_major` stays 3 and the projection stays
+`projection-v13`. `SCHEMA_VERSION` moves to 0.33.1, and the Go module publishes
+as `clients/go/leyline-schema/v0.33.1`; no `v0.32.0` or `v0.33.0` schema tag
+exists.
+
+Upgrade steps:
+- **From v0.32.0: follow the [0.33.0] upgrade steps too.**
+- **Resetting a daemon: use `--reset-arena`.** Deleting `<arena>.ctrl` no
+  longer discards `live.db`.
+- **`--arena-size-mib` sizes a new arena only.** An existing arena keeps its
+  length.
+- **Execution hosts: keep 1 GiB free on the run root.** Below that a run is
+  refused as retryable `resourceExhausted` (`dac894`).
+
+### Security
+
+- **`serde_json` 1.0.157, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659** (no bead of its own yet). RUSTSEC-2026-0650 lets a
+  crafted JSON document get past the parser's nesting limit and overflow the
+  stack. RUSTSEC-2026-0649 lets a `RawValue` read from a map hold text that is
+  not one JSON value. RUSTSEC-2026-0659 is undefined behavior when a map with
+  `bool` keys is read from untrusted JSON; no LLO type has such a key.
+  `Cargo.lock` only.
+
+### Fixed
+
+- **A save through a mount no longer loses another writer's edit when a
+  FLUSH arrives in the middle of it** (found under epic
+  `ley-line-open-b2e687`; no bead of its own yet). When a FLUSH merged a
+  save with another writer's change, the open handle silently switched to the
+  merged bytes. An `fsync`, or a forked child closing its copy of the
+  descriptor, sends a FLUSH before the writer sets the file's length, and
+  that length then cut the other writer's lines off the merged bytes; both
+  saves reported success. A FUSE or guest handle now keeps its writer's own
+  bytes, and its next edit merges from them. The next open serves the merged
+  file. An edit that then meets the other writer's lines is `ESTALE`, where
+  it used to land over them.
+- **Renaming a file no longer hides another writer's edit from a handle
+  opened before it.** The rename gave every open handle the current blob as
+  its base, so a later save made from older bytes landed as a plain replace
+  and undid the edit. A handle now keeps the base it read.
+- An `O_APPEND` write through a mount goes at the end of the handle's bytes
+  when the kernel's size counts lines another writer landed, instead of
+  leaving a gap of NULs.
+
+- **A daemon restart no longer deletes the store when the control block
+  reads as never published** (found under epic `ley-line-open-b2e687`; no
+  bead of its own yet). `live.db` holds `_tree`, `source_blobs` and every
+  accepted proposal, and the control block is published from it. At start
+  the daemon unlinked `live.db`, `-wal` and `-shm` as "stale" whenever the
+  control block had no published root, which is also what a control file
+  that was removed, a publisher killed inside the seqlock, or a daemon
+  killed before its first publish looks like. Without `--source` that was
+  the only copy of the accepted writes. An existing `live.db` is now always
+  reopened and the first publish repairs the control block; only
+  `--reset-arena` discards it. A file at that path that will not open is
+  refused by name and left as it is, and the refusal suggests
+  `--reset-arena` only when SQLite reports that it is not a database.
+  Deleting `<arena>.ctrl` therefore no longer resets a daemon: use
+  `--reset-arena`.
+
+- **A daemon start no longer cuts a grown arena back to `--arena-size-mib`**
+  (found under epic `ley-line-open-b2e687`; no bead of its own yet). A
+  snapshot grows the arena when the image outgrows it, and buffer offsets
+  derive from the file's length. Every start set the file's length to the
+  flag's value (64 MiB by default), so after any growth the next start cut
+  or moved the published image while the control block still advertised the
+  grown size and root: a reader mapping the advertised size faulted past the
+  end of the file, and the arena could no longer restore a lost `live.db`.
+  An existing arena now keeps its length; the flag sizes a new arena only. A
+  control block whose recorded size disagrees with the file is corrected to
+  the file's length, root unchanged.
+- **Recovering `live.db` from the arena no longer replays a write-ahead log
+  left by the lost file.** SQLite replays any `-wal` it finds beside a
+  database, so the recovered store was the published image plus whatever
+  pages that log held. The log is now set aside as `<live.db>-wal.orphaned`
+  and the recovered store is exactly the published image; the start says so.
+- **The refusal of a `live.db` written by another projection version no
+  longer reads as "delete the .db" without saying that the file is also the
+  store.** It now says what deleting it loses.
+
+- **The execution daemon removes the run directories a crashed daemon left, and refuses a run when the run root is nearly full** (bead `ley-line-open-dac894`).
+  - **Directory names.** Each run's directory is now named for the daemon that made it: `leyline-run-<pid>-…` or `leyline-native-run-<pid>-…`.
+  - **Sweep at start.** `execution-daemon` removes, at start, each such directory whose daemon is gone, restoring owner permissions first. It names each one. It leaves a live daemon's directories and any other name alone, including earlier releases' pid-less names. `backends::run_root::sweep_stale_runs` does this.
+  - **Free-space floor.** A run whose run root has less than `RUN_ROOT_FREE_FLOOR_BYTES` (1 GiB) free is refused as retryable `resourceExhausted`, before anything is created or spawned. `with_run_root_free_floor` on either backend changes the floor. On a CAS volume, runs and the CAS share one size cap.
+  - **Not yet bounded.** What a running guest writes is still unbounded; that is `ley-line-open-b1418f`.
+  - **Refused run roots.** A run root refused as case-insensitive is no longer left behind. The refusal now reads "check the run root", not "provision the CAS root".
+  - **Hard links into the CAS.** The native confinement suite now pins that a guest's hard link to a CAS file on the run root's own filesystem is refused by the sandbox (`ley-line-open-dab663`).
+
 ## [0.33.0] — 2026-12-03
+
+> Never tagged or published. Everything in this section first ships in v0.33.1,
+> whose Go module is `clients/go/leyline-schema/v0.33.1`.
 
 **A microVM services and issuer-tooling release: a service run keeps state at
 `/data` and reaches its channels as guest UNIX sockets, an embedder can block on

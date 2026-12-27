@@ -5,8 +5,8 @@ each line here names the bead that owns it, and a bead's acceptance criteria are
 the definition of done. When a bead closes or the plan changes, update this file
 in the same pull request.
 
-Last updated: 2026-12-03, for the v0.33.0 release (cut from the
-`integration` commit `cf4db5ad`).
+Last updated: 2026-12-27, for the v0.33.1 release (cut from the
+`integration` commit `9007e66c`).
 
 ## v1.0: single host, portable
 
@@ -76,10 +76,8 @@ v0.34.0 is the next release. Its work:
 - Gap queue group C: `e6b1bb` (a service run with no wall-time ceiling),
   `ee5747` (cleanup checks `Cleaned` under the write lock), `73b3de` (the
   native tier refuses an argument holding NUL before spawn) and C3.
-- Gap queue group D: `b1418f` (a per-run write bound on the run root). On
-  `integration`: `dab663` (the native tier cannot hard-link a CAS file into
-  its run copy) and `dac894` (stale run directories swept at daemon start, and
-  a free-space floor).
+- Gap queue group D: `b1418f` (a per-run write bound on the run root).
+  `dab663` and `dac894` shipped in v0.33.1.
 - The follow-up gap queue (epic `ley-line-open-1262af`): every open design or
   correctness follow-up from the v0.26 to v0.29 releases is worked to zero, in
   groups whose files do not overlap. A pull request files a follow-up only for
@@ -94,7 +92,8 @@ v0.34.0 is the next release. Its work:
     run's `GuestOutput` on the execution-daemon socket).
   - **D (image import and storage).** Shipped in v0.30.0: `38ff59` (#562),
     D1 (#568), `741388` (#571) and rootfs manifest v2 (#575: `4f08ea`,
-    `faba8f`, `18a7a2`). Open for v0.34.0: `b1418f`.
+    `faba8f`, `18a7a2`). Shipped in v0.33.1:
+    `dab663`, `dac894`. Open for v0.34.0: `b1418f`.
   - **B (guest and libkrun).** Shipped in v0.30.0 (#577): `7410ec`,
     `d4b07f` and `f7f862`, argv and the environment reach the guest init in an
     exec config file (libkrun patch `0013`); `2594af`, init mounts only over a
@@ -227,7 +226,24 @@ an ordinary repository to git, CI, review, editors and build tools.
 - **Upstream libkrun** (`10feaa`): submit LLO's twelve patches to
   containers/libkrun, on the owner's go-ahead.
 
-## Shipped in v0.33.0 (2026-12-03)
+## Shipped in v0.33.1 (2026-12-27)
+
+The first published release since v0.32.0: v0.33.0 was never tagged, so its
+changes ship here. The daemon wire stays `wire_format_major` 3;
+`SCHEMA_VERSION` moves to 0.33.1 with the Go module
+`clients/go/leyline-schema/v0.33.1`. These landed on `integration` without a
+pull request.
+
+| Commit | Change | Bead |
+|---|---|---|
+| `bbb23d12` | A daemon restart reopens `live.db` whatever the control block reads; only `--reset-arena` discards it | `b2e687` |
+| `1bf46eae`, `97d58334` | A start keeps a grown arena's length; recovery from the arena replays no orphan write-ahead log | `b2e687` |
+| `ea861e3a` | A native guest's hard link to a CAS file is denied, pinned by a test | `dab663` |
+| `11b87368`, `e42a1990`, `9e3624cc` | The execution daemon sweeps a gone daemon's run directories and refuses a run below 1 GiB free | `dac894` |
+| `c5cc6331` | `serde_json` 1.0.157 (RUSTSEC-2026-0649, 0650, 0659) | `b2e687` |
+| `59731bfd`, `9007e66c` | A merged flush keeps the writer's own bytes, so a save no longer drops another writer's edit | `b2e687` |
+
+## Shipped in v0.33.0 (2026-12-03; never tagged, published as v0.33.1)
 
 A microVM service keeps state at `/data` and reaches its channels as guest
 UNIX sockets; an embedder blocks on a run's end through `Brokered`; an issuer

@@ -266,12 +266,13 @@ pub fn entry(conn: &Connection, path: &str) -> Result<Option<Entry>> {
 
 /// The paths strictly under `dir`, in path order.
 pub fn under(conn: &Connection, dir: &str) -> Result<Vec<(String, Entry)>> {
-    let prefix = format!("{dir}/");
+    // `0` is the byte after `/`, so the range is exactly the paths that
+    // start with `dir/`, read from the primary key.
     let mut stmt = conn.prepare_cached(
         "SELECT path, mode, blob_hash FROM _tree \
-          WHERE substr(path, 1, length(?1)) = ?1 ORDER BY path",
+          WHERE path >= ?1 || '/' AND path < ?1 || '0' ORDER BY path",
     )?;
-    let rows = stmt.query_map([&prefix], |r| {
+    let rows = stmt.query_map([dir], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, u32>(1)?,
@@ -285,6 +286,54 @@ pub fn under(conn: &Connection, dir: &str) -> Result<Vec<(String, Entry)>> {
         out.push((path, entry));
     }
     Ok(out)
+}
+
+/// The entries directly in `dir` (`""` for the root), by name, in name-byte
+/// order. Reads those entries only: what a subdirectory holds is stepped
+/// over with one seek, so the cost is the directory's own length (ADR-0050
+/// W1). Refuses an entry that lies under a name the manifest does not hold
+/// as a directory ([`not_closed`]).
+pub fn children(conn: &Connection, dir: &str) -> Result<Vec<(String, Entry)>> {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut stmt = conn
+        .prepare_cached("SELECT path, mode, blob_hash FROM _tree WHERE path >= ?1 ORDER BY path")?;
+    let mut out: Vec<(String, Entry)> = Vec::new();
+    let mut from = prefix.clone();
+    'seek: loop {
+        let mut rows = stmt.query([&from])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let Some(rest) = path.strip_prefix(&prefix) else {
+                return Ok(out);
+            };
+            if let Some((name, _)) = rest.split_once('/') {
+                // `name` sorts before everything under it, so it was read.
+                let held = out
+                    .binary_search_by(|(n, _)| n.as_str().cmp(name))
+                    .is_ok_and(|i| out[i].1 == Entry::Dir);
+                if !held {
+                    return Err(not_closed(&path, &format!("{prefix}{name}")));
+                }
+                from = format!("{prefix}{name}0");
+                continue 'seek;
+            }
+            let entry = decode(&path, row.get(1)?, row.get(2)?)?;
+            out.push((rest.to_string(), entry));
+        }
+        return Ok(out);
+    }
+}
+
+/// The refusal of a manifest that is not closed under parents (ADR-0045 T1).
+pub(crate) fn not_closed(path: &str, parent: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "_tree entry {path:?} has no directory row for its parent {parent:?}: the \
+         manifest is not closed under parents (ADR-0045 T1)"
+    )
 }
 
 /// Each directory above `path`, outermost first (`a`, `a/b` for `a/b/c`).
@@ -355,6 +404,17 @@ pub fn stats(conn: &Connection) -> Result<std::collections::HashMap<String, (i64
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// [`stats`] for one path: `None` when the store holds no stat pair for it.
+pub fn stat(conn: &Connection, path: &str) -> Result<Option<(i64, i64)>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT mtime, size FROM _tree \
+              WHERE path = ?1 AND mtime IS NOT NULL AND size IS NOT NULL",
+        )?
+        .query_row([path], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
 }
 
 /// The bytes the store holds for `blob`, verified: `None` when the store

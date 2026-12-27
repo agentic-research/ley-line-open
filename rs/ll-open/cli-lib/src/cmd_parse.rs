@@ -60,7 +60,8 @@ use leyline_ts::schema::{
     create_ast_tables, create_index_schema, create_ir_indexes, create_ir_tables,
     create_post_load_indexes_skip_unused, create_query_blob_tables, create_refs_tables,
     create_source_blobs_table, delete_file_rows, ensure_dir_nodes, ensure_file_id, file_nid,
-    get_meta, read_file_stats, set_meta, sweep_orphaned_dirs,
+    get_meta, read_file_stat, read_file_stats, set_meta, sweep_orphaned_dirs,
+    sweep_orphaned_dirs_above,
 };
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
@@ -1318,25 +1319,49 @@ fn parse_into_conn_with(
 
     // ---- Classify files ----
 
-    let old_index = if incremental {
-        read_file_stats(conn)?
-    } else {
-        HashMap::new()
+    // A scoped pass looks up its own paths only: every use below is of a path
+    // in scope, and reading the rest made one write cost what the repository
+    // costs (ADR-0050 W1).
+    let old_index = match (incremental, scope) {
+        (false, _) => HashMap::new(),
+        (true, None) => read_file_stats(conn)?,
+        (true, Some(paths)) => {
+            let mut stats = HashMap::with_capacity(paths.len());
+            for rel in paths {
+                if let Some(stat) = read_file_stat(conn, rel)? {
+                    stats.insert(rel.clone(), stat);
+                }
+            }
+            stats
+        }
     };
 
     // The mutation identity for each already-projected file, read once per pass
     // alongside the stat index. Consulted only when the stat pair MOVED, so a
     // fully-unchanged tree never pays for it (bead `ley-line-open-8f37c4`).
     // `_source.id` is the file's rel path — the same key `old_index` uses.
-    let old_hashes: HashMap<String, Vec<u8>> = if incremental {
-        let mut stmt =
-            conn.prepare("SELECT id, content_hash FROM _source WHERE content_hash IS NOT NULL")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        rows.collect::<std::result::Result<HashMap<_, _>, _>>()?
-    } else {
-        HashMap::new()
+    let old_hashes: HashMap<String, Vec<u8>> = match (incremental, scope) {
+        (false, _) => HashMap::new(),
+        (true, None) => {
+            let mut stmt = conn
+                .prepare("SELECT id, content_hash FROM _source WHERE content_hash IS NOT NULL")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            rows.collect::<std::result::Result<HashMap<_, _>, _>>()?
+        }
+        (true, Some(paths)) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT content_hash FROM _source WHERE id = ?1 AND content_hash IS NOT NULL",
+            )?;
+            let mut hashes = HashMap::with_capacity(paths.len());
+            for rel in paths {
+                if let Some(hash) = stmt.query_row([rel], |r| r.get(0)).optional()? {
+                    hashes.insert(rel.clone(), hash);
+                }
+            }
+            hashes
+        }
     };
 
     // Extraction-rules provenance (bead `ley-line-open-20988a`).
@@ -1581,7 +1606,12 @@ fn parse_into_conn_with(
 
     // ---- Delete stale rows ----
 
-    let mut deleted = 0u64;
+    let unbound_before = match scope {
+        Some(paths) => unbound::Before::read(conn, paths)?,
+        None => None,
+    };
+    // Paths that left the projection.
+    let mut left: Vec<String> = Vec::new();
     let current_rels: HashSet<&str> = to_parse.iter().map(|(r, _, _, _, _)| r.as_str()).collect();
 
     // Build the rel-path set ONCE for the deletion sweep below. Without
@@ -1618,7 +1648,7 @@ fn parse_into_conn_with(
         //      sitter mapping or --lang filter excluded it).
         if !current_rels.contains(old_path.as_str()) && !all_file_rels.contains(old_path.as_str()) {
             delete_file_rows(conn, old_path)?;
-            deleted += 1;
+            left.push(old_path.clone());
         }
     }
     for (rel, _, _, _, _) in &to_parse {
@@ -1631,8 +1661,13 @@ fn parse_into_conn_with(
     for rel in unprojected.keys().chain(&unprojected_links) {
         if old_index.contains_key(rel) {
             delete_file_rows(conn, rel)?;
-            deleted += 1;
+            left.push(rel.clone());
         }
+    }
+    let deleted = left.len() as u64;
+    // A whole pass folds every directory; its rows are not tracked one by one.
+    if scope.is_none() {
+        crate::store_root::forget_nodes(conn)?;
     }
 
     // ---- Parallel parse (CPU-bound tree-sitter on all cores) ----
@@ -2369,7 +2404,8 @@ fn parse_into_conn_with(
     // node_refs and node_defs alone, and a pass changes those only when it
     // parses or deletes a file; any other pass (a proposal of a file the
     // parse does not project) reuses the count recorded with the rows, in
-    // this transaction's `_meta` (bead `ley-line-open-8c8ded`).
+    // this transaction's `_meta` (bead `ley-line-open-8c8ded`). A scoped pass
+    // applies what its files changed to the recorded count (ADR-0050 W1).
     let facts_changed = !to_parse.is_empty() || deleted > 0;
     let recorded = if facts_changed {
         None
@@ -2379,16 +2415,14 @@ fn parse_into_conn_with(
             .flatten()
             .and_then(|v| v.parse::<u64>().ok())
     };
-    let unbound_facts: u64 = match recorded {
+    let advanced = match (recorded, unbound_before, scope) {
+        (Some(n), ..) => Some(n),
+        (None, Some(before), Some(paths)) => before.advance(conn, paths)?,
+        _ => None,
+    };
+    let unbound_facts: u64 = match advanced {
         Some(n) => n,
-        None => conn
-            .query_row(
-                "SELECT count(*) FROM node_refs WHERE token NOT IN (SELECT token FROM node_defs)",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n as u64)
-            .unwrap_or(0),
+        None => unbound::count(conn).unwrap_or(0),
     };
     set_meta(conn, UNBOUND_FACTS_KEY, &unbound_facts.to_string())?;
 
@@ -2436,9 +2470,14 @@ fn parse_into_conn_with(
     let parser = crate::store_root::ParserInputs::current(&query_set).parser_ref();
     // Parser-free (ADR-0047 law C7): the store's name does not depend on the
     // derivation, which the head and `derived_from` bind beside it.
-    let store = crate::store_root::store_root_ref(conn)?;
-    // The stamps are wire and `_meta` fields: they carry the bare address.
-    let (parser_id, store_root) = (*parser.as_hash(), *store.as_hash());
+    // The stamps are wire and `_meta` fields: they carry the bare address. A
+    // scoped pass folds only the directories above what it changed, to the
+    // same address (ADR-0050 W1).
+    let store_root = match scope {
+        None => *crate::store_root::store_root_ref(conn)?.as_hash(),
+        Some(_) => crate::store_root::store_root_cached(conn)?,
+    };
+    let parser_id = *parser.as_hash();
 
     // ---- Post-sweep ----
     //
@@ -2459,11 +2498,18 @@ fn parse_into_conn_with(
     // 535K-row nodes table without an `idx_kind` to accelerate it).
     // See bead `ley-line-open-cbbedf` Attack 3.
     let sweep_close_start = std::time::Instant::now();
-    if deleted > 0 {
-        let swept = sweep_orphaned_dirs(conn)?;
-        if swept > 0 {
-            eprintln!("{swept} orphaned dirs removed");
-        }
+    let swept = match scope {
+        None if deleted > 0 => sweep_orphaned_dirs(conn)?,
+        None => 0,
+        // Only a directory above a file this pass took out of the projection
+        // can have lost its last child: one that was deleted, or one whose
+        // new bytes the parse could not project.
+        Some(_) => (left.iter().chain(unprojected.keys())).try_fold(0, |n, rel| {
+            anyhow::Ok(n + sweep_orphaned_dirs_above(conn, rel)?)
+        })?,
+    };
+    if swept > 0 {
+        eprintln!("{swept} orphaned dirs removed");
     }
 
     // ---- Metadata ----
@@ -4527,6 +4573,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 mod tree_sync;
+mod unbound;
 pub(crate) use tree_sync::{disk_mode, link_bytes, store_blob};
 
 #[cfg(test)]
@@ -5077,6 +5124,43 @@ mod tests {
              orphan dir survives — dropping the `deleted > 0` guard would turn \
              every parse into a full nodes scan",
         );
+    }
+
+    /// A file whose new bytes the parse cannot project leaves the projection
+    /// as a deleted one does, and so does a directory it was alone in: what a
+    /// cold parse of the same tree has.
+    #[test]
+    fn a_scoped_pass_sweeps_the_dir_of_a_file_it_can_no_longer_project() {
+        let td = TempDir::new().unwrap();
+        let root = td.path();
+        std::fs::create_dir_all(root.join("a/deep")).unwrap();
+        std::fs::write(root.join("a/deep/x.go"), b"package m\n").unwrap();
+        std::fs::write(root.join("b.go"), b"package m\n").unwrap();
+        let dirs = |conn: &Connection| -> Vec<String> {
+            conn.prepare(
+                "SELECT path FROM v_node_path WHERE nid IN \
+                 (SELECT nid FROM nodes WHERE nid < -1) ORDER BY path",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        parse_into_conn(&conn, root, None, None).unwrap();
+        assert_eq!(dirs(&conn), ["a", "a/deep"]);
+
+        std::fs::write(root.join("a/deep/x.go"), b"package m\n\0\xff").unwrap();
+        let scope = vec!["a/deep/x.go".to_string()];
+        let r = parse_into_conn(&conn, root, None, Some(&scope)).unwrap();
+        assert_eq!(r.errors, 1, "the bytes must not project");
+        assert_eq!(r.deleted, 0, "the file is still in the store");
+
+        let cold = Connection::open_in_memory().unwrap();
+        parse_into_conn(&cold, root, None, None).unwrap();
+        assert_eq!(dirs(&conn), dirs(&cold));
+        assert!(dirs(&conn).is_empty());
     }
 
     #[test]

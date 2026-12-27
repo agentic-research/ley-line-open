@@ -121,7 +121,8 @@ v0.34.0 is the next release. Its work:
 - `18bfdd` — group commit: writes that land close together become one proposal,
   one parse pass, one durable flush and one publish, with each file keeping its
   own base, merge and `ESTALE`. ADR-0050 (Proposed) measures the write path and
-  orders the work: a write's cost must stop growing with the repository first.
+  orders the work. Its first step is built: a write's cost no longer grows with
+  the repository. Batching (W2) is next.
 - `5c2040` — VM tests on Linux/KVM. Apple silicon is a manual release gate
   instead of CI (hosted macOS runners lack nested Hypervisor.framework):
   `task release:hypervisor:record` writes the receipt `tools/tag_release.sh`

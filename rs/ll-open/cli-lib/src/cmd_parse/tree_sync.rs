@@ -209,7 +209,18 @@ pub(super) fn sync(
             tree::entry(conn, rel)
         }
     };
-    let stats = tree::stats(conn)?;
+    let stats: HashMap<String, (i64, i64)> = if whole {
+        tree::stats(conn)?
+    } else {
+        HashMap::new()
+    };
+    let held_stat = |rel: &str| -> Result<Option<(i64, i64)>> {
+        if whole {
+            Ok(stats.get(rel).copied())
+        } else {
+            tree::stat(conn, rel)
+        }
+    };
 
     // Removals first, then directories, then files: a file's parents are
     // made as it lands, and a directory a file replaces is gone first.
@@ -261,7 +272,7 @@ pub(super) fn sync(
                 // The stat cache, as git's index: a file whose mode and
                 // stat match what the walk last stored is not read again.
                 if matches!(was, Some(Entry::File { mode: m, .. }) if m == mode)
-                    && stats.get(rel.as_str()) == Some(&stat)
+                    && held_stat(rel)? == Some(stat)
                 {
                     continue;
                 }

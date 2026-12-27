@@ -1,6 +1,6 @@
 # ADR-0050 — Write throughput: touch only what changed, batch what waits, accept before projecting
 
-**Status:** Proposed (2026-12-26). Nothing here is built.
+**Status:** Proposed (2026-12-26). W1 is built; W2, W3 and W4 are not.
 **Bead:** `ley-line-open-18bfdd` (group commit). Related: `b6c7ce` (parse after the reply), `98d0c3`
 (one durable append), `b18099` and `be495a` (cost gates), `bf80bd` (the share's hop)
 **Would amend:** ADR-0041 (what a publish waits for), ADR-0042 P1 (a proposal may share its
@@ -32,8 +32,9 @@ A step that cannot keep a row of this table is not built.
 ## Evidence
 
 Measured 2026-12-26 on Linux x86-64 (4 vCPU, a virtual disk), release build, small Go files, one
-connection, WAL with `synchronous=FULL`, median of 5 (steps: median of 30). The probe is not in the
-repository yet; step 1 adds it as a benchmark. macOS is not measured here.
+connection, WAL with `synchronous=FULL`, median of 5 (steps: median of 30), before W1. The numbers
+after it are under W1. `cargo bench -p leyline-cli-lib --bench write_path` measures them again. macOS
+is not measured here. Line numbers are those of v0.33.1.
 
 **One proposal per file against one proposal of all of them** (`source_write::propose`, no checkout):
 
@@ -56,7 +57,7 @@ the flush is a real part of the cost too.
 | Before `BEGIN` | 0.6 ms | 7.3 ms | 27 ms | reads every file's stat pair and content hash (`cmd_parse.rs:1322`, `:1333`) |
 | Tree sync | 0.1 ms | 1.6 ms | 5.3 ms | reads all of `_tree` (`tree_sync.rs:196`) |
 | `storeRoot` | 1.5 ms | 7.8 ms | 23 ms | reads all of `_tree` and folds every directory (`store_root.rs:455`) |
-| Parse and rows | 1.0 ms | 2.9 ms | 4.5 ms | not traced |
+| Parse and rows | 1.0 ms | 2.9 ms | 4.5 ms | counts the unresolved references over every reference (`cmd_parse.rs`, `unbound_facts`) |
 | Commit, sidecars, head, indexes | 1.6 ms | 2.7 ms | 3.2 ms | |
 | **Proposal** | **4.7 ms** | **22 ms** | **64 ms** | |
 | Checkout, when there is one | 0.9 ms | 6.2 ms | 21 ms | reads all of `_tree` and all of `_checkout_index` (`checkout.rs:260`, `:269`) |
@@ -80,17 +81,52 @@ guest, however many processes write in it.
 
 ### W1 — A write reads only the rows it touches
 
-- The stat and content-hash maps are read for the paths in scope. A whole-tree pass still reads all.
-- Tree sync and the checkout read `_tree` and `_checkout_index` for the written paths, their
-  ancestors and, for a removed directory, what is under it.
-- `storeRoot` is refolded along the path from each changed entry to the root. The daemon keeps each
-  directory's node address in memory beside the writer; the construction (`leyline/store-tree/v1`)
-  and every address are unchanged. The cache is updated only after `COMMIT`, dropped by any
-  whole-tree pass or failure, and rebuilt from `_tree` when it is absent. `leyline verify-head`
-  keeps the full fold, so the check does not trust the cache.
+- A scoped pass reads the stat pair and content hash of the paths in its scope. A whole-tree pass
+  still reads all.
+- Tree sync and the checkout read `_tree` and `_checkout_index` for the paths in scope and, for a
+  removed or renamed directory, what is under it, as a range of the primary key.
+- A delete looks for emptied directories above the deleted file, not across the projection.
+- The count of unresolved references (`Head.unboundFacts`) moves by what the written files changed. A
+  whole-tree pass still counts every row.
+- `storeRoot` is folded again only for the directories above a changed entry. The other directories'
+  addresses are kept; the construction (`leyline/store-tree/v1`) and every address are unchanged.
 
-Expected: a write costs roughly what it costs in a small store, at any size. This needs no decision
-and changes no behavior.
+**Where the addresses are kept.** In an in-memory database attached to the writer's own connection
+(`store_root/cached.rs`), so that they cannot disagree with `_tree`:
+
+| What could make them stale | What happens |
+|---|---|
+| Any statement on the connection that changes `_tree` | a temporary trigger records the path |
+| A rollback | SQLite rolls them back with the rows |
+| A commit that fails half way | the main database commits first, and an in-memory one has no write that can fail after it. Temporary tables would: they get a file when they outgrow the page cache |
+| A commit by another connection | `PRAGMA data_version` has moved, and they are dropped |
+| A whole-tree pass, or `_tree` made again | they are dropped |
+| A restart | they end with the connection |
+
+They are not in the database file, so no reader, snapshot or published arena has them. A whole-tree
+pass and `leyline verify-head` keep the full fold, which shares no state with this one.
+
+**What is left.** A directory's address covers its direct entries, so a write reads the length of each
+directory above it: a directory of 5,000 files costs 5,000 rows per write in it. The first write after
+a whole-tree pass folds every directory once.
+
+This needs no decision and changes no behavior.
+
+**Before and after** (`benches/write_path.rs`, the machine above, 2026-12-27; proposal / checkout):
+
+| One write | 200 files | 5,000 | 20,000 |
+|---|---|---|---|
+| Create, before | 4.2 / 0.7 ms | 16.3 / 4.2 ms | 58.9 / 15.9 ms |
+| Create, after | 4.3 / 0.7 ms | 4.6 / 0.5 ms | 5.0 / 0.8 ms |
+| Edit, before | 4.1 / 0.7 ms | 16.3 / 4.0 ms | 59.1 / 15.5 ms |
+| Edit, after | 4.2 / 0.7 ms | 5.0 / 0.6 ms | 5.1 / 0.6 ms |
+| Delete, before | 3.8 / 0.5 ms | 26.3 / 3.9 ms | 103.1 / 16.2 ms |
+| Delete, after | 3.4 / 0.3 ms | 3.4 / 0.3 ms | 3.8 / 0.4 ms |
+| 128 creates, one proposal each, before | 656 ms | 2,676 ms | 9,637 ms |
+| 128 creates, one proposal each, after | 666 ms | 792 ms | 772 ms |
+| 128 creates in one proposal, after | 98 ms | 105 ms | 121 ms |
+
+The last two rows are what W2 is for: a batch is still several times cheaper than its members apart.
 
 ### W2 — Proposals that wait together share one pass
 
@@ -144,7 +180,7 @@ W2. Operations on one handle stay ordered by the handle's lock.
 
 | Step | Helps | Needs |
 |---|---|---|
-| W1 | every write, a lone writer included | nothing |
+| W1 (built) | every write, a lone writer included | nothing |
 | W2 | several runs, NFS, socket clients | W1, so that a batch is not paying for the repository either |
 | W3 | every mount write, a lone writer included | W2's batching of the projection |
 | W4 | parallel writers in one mount | W2; the guest half needs Apple silicon to test |
@@ -163,8 +199,8 @@ keep the rule, and decide with W3's numbers in hand.
 
 | # | Claim | Test |
 |---|---|---|
-| W1a | cost does not grow with the store | rows read by one write are equal at 200 and 20,000 files, counted, not timed |
-| W1b | the incremental root is the root | random creates, edits, deletes, renames, mode changes and rollbacks: the cached root equals the full fold after each |
+| W1a | cost does not grow with the store | SQLite steps taken by one write differ by less than a tenth of the files added, at 50 and at 1,000 files, counted, not timed (`tests/write_cost.rs`) |
+| W1b | the incremental root is the root | random creates, edits, deletes, renames, mode changes and rollbacks: the cached root equals the full fold after each (`store_root/cached.rs`). The same for the count of unresolved references (`cmd_parse/unbound.rs`) |
 | W2a | a batch equals its members run in order | property test: the final rows, root and each outcome equal those of the same proposals run one at a time |
 | W2b | a refusal is private | a stale member between two good ones: two land, one is `ESTALE` |
 | W2c | a lone writer is not slowed | a batch of one makes the same passes and flushes as today |

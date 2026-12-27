@@ -201,6 +201,12 @@ name = "read_wall_time"
 path = "benches/read_wall_time.rs"
 harness = false
 
+# What one write costs by kind and store size (ADR-0050).
+[[bench]]
+name = "write_path"
+path = "benches/write_path.rs"
+harness = false
+
 # What the `query` op's authorizer install/remove costs the reader pool's
 # other ops through statement expiry (bead ley-line-open-a9d50a, N2).
 [[bench]]

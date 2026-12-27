@@ -43,10 +43,10 @@ struct Head {
   segmentBytes @3 :UInt64;
 
   # The count of `node_refs` rows whose `token` has no `node_defs` row in
-  # this db: references that resolve to no definition. Recounted over the
-  # whole db by every parse pass that changes `node_refs` or `node_defs`
-  # (a pass that changes neither carries the count recorded with them), and
-  # stored with the rows as `_meta.unbound_facts` (docs/TABLE_CONTRACT.md).
+  # this db: references that resolve to no definition. It covers the whole
+  # db whatever a parse pass covers: a whole-tree pass counts every row, and
+  # a scoped pass applies what its files changed to the recorded count.
+  # Stored with the rows as `_meta.unbound_facts` (docs/TABLE_CONTRACT.md).
   # It depends on the extraction epoch: an epoch that emits more refs (epoch
   # 6, value refs) raises it with no change in resolution. Zero for a db
   # with no refs tables. A diagnostic; no gate in LLO ratchets it.

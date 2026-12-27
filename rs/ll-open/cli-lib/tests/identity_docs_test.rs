@@ -231,9 +231,9 @@ fn head_schema_describes_the_unbound_facts_the_code_counts() {
         );
     }
     // Tie the description to the producer and the table contract.
-    let parse = include_str!("../src/cmd_parse.rs");
+    let count = include_str!("../src/cmd_parse/unbound.rs");
     assert!(
-        parse.contains(
+        count.contains(
             "SELECT count(*) FROM node_refs WHERE token NOT IN (SELECT token FROM node_defs)"
         ),
         "cmd_parse changed its unbound_facts count; update head.capnp's unboundFacts"

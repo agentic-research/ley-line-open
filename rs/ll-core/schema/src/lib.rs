@@ -451,29 +451,43 @@ pub fn ensure_dir_nodes(conn: &Connection, file_rel_path: &str, mtime: i64) -> R
     Ok(cur)
 }
 
+/// The `dir_id` of each directory on `dir_path`, outermost first and
+/// without the root, if the arena has ever interned all of them. Empty for
+/// `""`.
+pub fn lookup_dir_chain(conn: &Connection, dir_path: &str) -> Result<Option<Vec<DirId>>> {
+    let mut chain = Vec::new();
+    if dir_path.is_empty() {
+        return Ok(Some(chain));
+    }
+    let mut cur = DirId::ROOT;
+    for comp in dir_path.split('/') {
+        let next: Option<DirId> = conn
+            .query_row(
+                "SELECT d.dir_id FROM dirs d JOIN names n ON n.name_id = d.name_id \
+                 WHERE d.parent_dir_id = ?1 AND n.text = ?2",
+                params![cur, comp],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        chain.push(next);
+        cur = next;
+    }
+    Ok(Some(chain))
+}
+
 /// The `file_id` of `rel_path`, if the arena has ever parsed it.
 pub fn lookup_file_id(conn: &Connection, rel_path: &str) -> Result<Option<FileId>> {
     let (dir_path, file_name) = match rel_path.rsplit_once('/') {
         Some((d, f)) => (d, f),
         None => ("", rel_path),
     };
-    let mut cur = DirId::ROOT;
-    if !dir_path.is_empty() {
-        for comp in dir_path.split('/') {
-            let next: Option<DirId> = conn
-                .query_row(
-                    "SELECT d.dir_id FROM dirs d JOIN names n ON n.name_id = d.name_id \
-                     WHERE d.parent_dir_id = ?1 AND n.text = ?2",
-                    params![cur, comp],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match next {
-                Some(d) => cur = d,
-                None => return Ok(None),
-            }
-        }
-    }
+    let Some(chain) = lookup_dir_chain(conn, dir_path)? else {
+        return Ok(None);
+    };
+    let cur = chain.last().copied().unwrap_or(DirId::ROOT);
     conn.query_row(
         "SELECT f.file_id FROM files f JOIN names n ON n.name_id = f.name_id \
          WHERE f.dir_id = ?1 AND n.text = ?2",

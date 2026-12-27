@@ -11,7 +11,7 @@ pub use leyline_schema::{
 };
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// DDL for the `_source` table — tracks source files for splice and content resolution.
 ///
@@ -993,6 +993,17 @@ pub fn read_file_stats(conn: &Connection) -> Result<std::collections::HashMap<St
     Ok(map)
 }
 
+/// [`read_file_stats`] for one path.
+pub fn read_file_stat(conn: &Connection, path: &str) -> Result<Option<(i64, i64)>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT n.mtime, n.size FROM _source s \
+             JOIN nodes n ON n.nid = (s.file_id << 24) WHERE s.id = ?1",
+        )?
+        .query_row([path], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
+}
+
 /// Insert or replace a meta key/value pair.
 pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
@@ -1057,6 +1068,27 @@ pub fn sweep_orphaned_dirs(conn: &Connection) -> Result<usize> {
         total += removed;
     }
     Ok(total)
+}
+
+/// [`sweep_orphaned_dirs`] for the directories above `path`, the only ones
+/// deleting that file can have emptied. Reads one index entry per level,
+/// where the full sweep reads every node (ADR-0050 W1).
+pub fn sweep_orphaned_dirs_above(conn: &Connection, path: &str) -> Result<usize> {
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut removed = 0;
+    for dir_id in leyline_schema::lookup_dir_chain(conn, dir)?
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+    {
+        removed += conn
+            .prepare_cached(
+                "DELETE FROM nodes WHERE nid = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM nodes WHERE parent_nid = ?1)",
+            )?
+            .execute([leyline_schema::dir_nid(dir_id)])?;
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

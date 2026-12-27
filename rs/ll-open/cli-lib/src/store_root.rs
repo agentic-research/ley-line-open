@@ -50,6 +50,9 @@ use rusqlite::Connection;
 
 pub use crate::tree::{GitMode, Mode};
 
+mod cached;
+pub use cached::{forget_nodes, store_root_cached};
+
 /// Scheme tag of a store-tree directory node. Protocol-visible: changing
 /// the entry shape, the ordering rule, the name rule or the params layout
 /// is a `v2`, not an edit.
@@ -248,6 +251,21 @@ fn store_tree_spec() -> PartitionSpec {
     }
 }
 
+/// Append a directory's next child, in name-byte order, to its fold.
+fn push_child(entries: &mut Vec<Entry>, name: &str, child: Hash, mode: u32) {
+    let i = (entries.len() / 2) as u64;
+    entries.push(Entry {
+        addr: name.as_bytes().hash(),
+        a: 2 * i,
+        b: name.len() as u64,
+    });
+    entries.push(Entry {
+        addr: child,
+        a: 2 * i + 1,
+        b: u64::from(mode),
+    });
+}
+
 /// The components of a plain relative path, or `MalformedPath`.
 fn components(path: &str) -> std::result::Result<Vec<&str>, StoreTreeError> {
     let parts: Vec<&str> = path.split('/').collect();
@@ -341,19 +359,6 @@ impl StoreTree {
             entries: Vec<Entry>,
             /// The child directory this frame is waiting on.
             pending: Option<&'a str>,
-        }
-        fn push_child(entries: &mut Vec<Entry>, name: &str, child: Hash, mode: u32) {
-            let i = (entries.len() / 2) as u64;
-            entries.push(Entry {
-                addr: name.as_bytes().hash(),
-                a: 2 * i,
-                b: name.len() as u64,
-            });
-            entries.push(Entry {
-                addr: child,
-                a: 2 * i + 1,
-                b: u64::from(mode),
-            });
         }
         let spec = store_tree_spec();
         let mut stack = vec![Frame {
@@ -462,10 +467,7 @@ fn closed_under_parents(entries: &BTreeMap<String, crate::tree::Entry>) -> Resul
     for path in entries.keys() {
         for parent in crate::tree::parents(path) {
             if !matches!(entries.get(parent), Some(crate::tree::Entry::Dir)) {
-                bail!(
-                    "_tree entry {path:?} has no directory row for its parent {parent:?}: the \
-                     manifest is not closed under parents (ADR-0045 T1)"
-                );
+                return Err(crate::tree::not_closed(path, parent));
             }
         }
     }

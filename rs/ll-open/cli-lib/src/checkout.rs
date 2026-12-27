@@ -256,17 +256,35 @@ pub fn reconcile(
 ) -> Result<Reconciled> {
     ensure_tables(conn)?;
     let has_tree = crate::tree::exists(conn);
-    let stored: BTreeMap<String, Entry> = if has_tree {
-        crate::tree::entries(conn)?
-    } else {
-        BTreeMap::new()
-    };
-    let stats = if has_tree {
-        crate::tree::stats(conn)?
-    } else {
-        HashMap::new()
-    };
-    let index = index_entries(conn)?;
+    // A scoped reconcile reads the rows of its paths and no others (ADR-0050
+    // W1): every use below is of a path in `paths`.
+    let mut stored: BTreeMap<String, Entry> = BTreeMap::new();
+    let mut stats: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut index: HashMap<String, Entry> = HashMap::new();
+    match scope {
+        None => {
+            if has_tree {
+                stored = crate::tree::entries(conn)?;
+                stats = crate::tree::stats(conn)?;
+            }
+            index = index_entries(conn)?;
+        }
+        Some(paths) => {
+            for rel in paths {
+                if has_tree {
+                    if let Some(entry) = crate::tree::entry(conn, rel)? {
+                        stored.insert(rel.clone(), entry);
+                    }
+                    if let Some(stat) = crate::tree::stat(conn, rel)? {
+                        stats.insert(rel.clone(), stat);
+                    }
+                }
+                if let Some(entry) = index_entry(conn, rel)? {
+                    index.insert(rel.clone(), entry);
+                }
+            }
+        }
+    }
 
     // Every path the store holds is the checkout's: `--language` narrows the
     // projection, not the checkout (ADR-0045 T3).
@@ -811,15 +829,28 @@ fn index_entries(conn: &Connection) -> Result<HashMap<String, Entry>> {
     let mut out = HashMap::new();
     for row in rows {
         let (path, blob, mode) = row?;
-        let entry = crate::tree::GitMode::from_git(mode).and_then(|git| match git.file_mode() {
-            None => Some(Entry::Dir),
-            Some(mode) => to_hash(blob).map(|blob| Entry::File { mode, blob }),
-        });
-        if let Some(entry) = entry {
+        if let Some(entry) = decode_index(blob, mode) {
             out.insert(path, entry);
         }
     }
     Ok(out)
+}
+
+/// [`index_entries`] for one path.
+fn index_entry(conn: &Connection, path: &str) -> Result<Option<Entry>> {
+    let row: Option<(Vec<u8>, u32)> = conn
+        .prepare_cached("SELECT blob_hash, mode FROM _checkout_index WHERE path = ?1")?
+        .query_row([path], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(row.and_then(|(blob, mode)| decode_index(blob, mode)))
+}
+
+/// An index row as an entry; `None` when it is not a git entry.
+fn decode_index(blob: Vec<u8>, mode: u32) -> Option<Entry> {
+    match crate::tree::GitMode::from_git(mode)?.file_mode() {
+        None => Some(Entry::Dir),
+        Some(mode) => to_hash(blob).map(|blob| Entry::File { mode, blob }),
+    }
 }
 
 fn set_index(conn: &Connection, rel: &str, entry: Option<Entry>) -> Result<()> {

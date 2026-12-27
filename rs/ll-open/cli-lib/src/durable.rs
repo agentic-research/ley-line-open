@@ -27,6 +27,7 @@
 
 use std::fs::File;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 
 /// Write `file`'s data and order it before any later write, without
@@ -80,16 +81,18 @@ pub fn commit_unsynced<T>(
     }
     let level: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    let committed = (|| {
+    // A caller may outlive a panic of `body` and go on to commit rows that
+    // must be synced (ADR-0050 W2).
+    let committed = catch_unwind(AssertUnwindSafe(|| {
         let tx = conn.unchecked_transaction()?;
         let out = body()?;
         #[cfg(test)]
         record(Event::Commit);
         tx.commit()?;
         Ok(out)
-    })();
+    }));
     conn.pragma_update(None, "synchronous", level)?;
-    committed
+    committed.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
 /// One durability-relevant step, in the order a test thread issued them.

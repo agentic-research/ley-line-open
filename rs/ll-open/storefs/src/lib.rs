@@ -15,7 +15,7 @@
 //!   **CREATE** opens a handle whose base is "no file". WRITE and a SETATTR
 //!   of the size stage bytes on the handle, whatever the store holds now.
 //! - **FLUSH and FSYNC** propose the staged bytes against the handle's base
-//!   through [`leyline_cli_lib::source_write::propose`], on the store's one
+//!   through [`Store::propose`], on the store's one
 //!   writer: a replace, or a create for a created file. When another writer
 //!   moved the file since the base, the store merges the two three ways
 //!   (ADR-0045 T5): a clean merge lands, and the next open serves the
@@ -62,7 +62,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use leyline_cli_lib::daemon::db_pool::LiveDb;
 use leyline_cli_lib::merge::{LineRange, changed_lines};
-use leyline_cli_lib::source_write::{self, Accepted, Base, Grant, Mode, Proposed, Refusal};
+use leyline_cli_lib::source_write::batch::{self, Landed, Precheck, Proposal};
+use leyline_cli_lib::source_write::{self, Accepted, Base, Change, Grant, Mode, Proposed, Refusal};
 use leyline_cli_lib::tree::{self as store_tree, Entry as StoreEntry};
 use leyline_core::Hash;
 use parking_lot::Mutex;
@@ -148,14 +149,7 @@ pub struct Scope {
     pub propose: Grant,
 }
 
-/// A checkout an accepted proposal is materialized into (ADR-0043 phase 0,
-/// [`leyline_cli_lib::checkout`]): the daemon's source directory and its
-/// `--language` filter.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Checkout {
-    pub dir: PathBuf,
-    pub lang_filter: Option<String>,
-}
+pub use leyline_cli_lib::source_write::batch::Checkout;
 
 /// How long the guest may cache what a reply tells it (ADR-0044 V3, "Read
 /// freshness"). Nothing can tell the guest that a path changed (libkrun's
@@ -292,6 +286,17 @@ pub trait Store: Send + Sync {
     fn with_read<T>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T>;
     fn with_write<T>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T>;
 
+    /// Land a proposal on the writer. A store several writers share lands
+    /// the ones that wait together in one pass (ADR-0050 W2); the default
+    /// lands this one.
+    fn propose(&self, proposal: Proposal) -> anyhow::Result<Landed> {
+        self.with_write(|conn| {
+            batch::land(conn, vec![proposal])
+                .pop()
+                .expect("one outcome for one proposal")
+        })
+    }
+
     /// Ask for the store to be published after a proposal landed, as the
     /// daemon's `propose` op does after its commit: out-of-process readers
     /// see the change once the publisher runs. Returns at once; the
@@ -313,6 +318,10 @@ impl Store for LiveDb {
     fn with_write<T>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
         f(&self.writer.lock())
     }
+
+    fn propose(&self, proposal: Proposal) -> anyhow::Result<Landed> {
+        LiveDb::propose(self, proposal)
+    }
 }
 
 impl<S: Store> Store for Arc<S> {
@@ -322,6 +331,10 @@ impl<S: Store> Store for Arc<S> {
 
     fn with_write<T>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
         S::with_write(self, f)
+    }
+
+    fn propose(&self, proposal: Proposal) -> anyhow::Result<Landed> {
+        S::propose(self, proposal)
     }
 
     fn request_publish(&self) {
@@ -446,7 +459,7 @@ pub(crate) const MAX_REMEMBERED_READS: usize = 32;
 /// ([`StoreFs::reread`]): only such a handle is shared by every process on
 /// its client, so only it keeps the base a landed save replaced. A guest or
 /// FUSE handle belongs to one open and never does.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Reads {
     blobs: Vec<Hash>,
     complete: bool,
@@ -1821,12 +1834,20 @@ impl<S: Store> StoreFs<S> {
             held.clone_from(&bytes);
             mode = mode.or_else(|| session.pending_modes.get(path).copied());
         }
-        let precheck = |conn: &Connection| agree(conn, path, &base, earlier, &bytes);
-        let write = match mode {
-            Some(mode) => Proposed::write_mode(path, base.clone(), bytes.clone(), mode),
-            None => Proposed::write(path, base.clone(), bytes.clone()),
+        let precheck: Precheck = {
+            let (base, earlier) = (base.clone(), earlier.clone());
+            Box::new(move |conn, writes| {
+                writes.iter().try_for_each(|w| match &w.change {
+                    Change::Write { bytes, .. } => agree(conn, &w.path, &base, &earlier, bytes),
+                    _ => Ok(()),
+                })
+            })
         };
-        let accepted = self.propose_after(vec![write], &precheck)?;
+        let write = match mode {
+            Some(mode) => Proposed::write_mode(path, base, bytes, mode),
+            None => Proposed::write(path, base, bytes),
+        };
+        let accepted = self.propose_after(vec![write], Some(precheck))?;
         {
             let mut session = self.session.lock();
             session.pending.remove(path);
@@ -1850,7 +1871,7 @@ impl<S: Store> StoreFs<S> {
     /// into the checkout under the same writer, as the daemon's `propose`
     /// op does.
     fn propose(&self, writes: Vec<Proposed>) -> Result<Accepted, Errno> {
-        self.propose_after(writes, &|_| Ok(()))
+        self.propose_after(writes, None)
     }
 
     /// [`StoreFs::propose`], after `precheck` passes under the same writer:
@@ -1858,7 +1879,7 @@ impl<S: Store> StoreFs<S> {
     fn propose_after(
         &self,
         writes: Vec<Proposed>,
-        precheck: &dyn Fn(&Connection) -> anyhow::Result<()>,
+        precheck: Option<Precheck>,
     ) -> Result<Accepted, Errno> {
         let mut paths: Vec<String> = writes.iter().map(|w| w.path.clone()).collect();
         // A created path's new parent directories are checked out too.
@@ -1872,42 +1893,26 @@ impl<S: Store> StoreFs<S> {
             .collect();
         paths.extend(parents);
         let named = paths.join("', '");
-        let accepted = self
+        let Landed { accepted, checkout } = self
             .store
-            .with_write(|conn| {
-                precheck(conn)?;
-                // A path the checkout's file system folds onto another
-                // entry is refused before anything commits (bead
-                // `ley-line-open-23a26c`).
-                if let Some(checkout) = &self.options.checkout {
-                    use leyline_cli_lib::checkout::{alias::Fold, refuse_aliases};
-                    refuse_aliases(conn, &checkout.dir, Fold::of(&checkout.dir)?, &writes)?;
-                }
-                let accepted = source_write::propose(conn, &self.scope.propose, writes)?;
-                if let Some(checkout) = &self.options.checkout {
-                    match leyline_cli_lib::checkout::reconcile(
-                        conn,
-                        &checkout.dir,
-                        checkout.lang_filter.as_deref(),
-                        Some(&paths),
-                    ) {
-                        Ok(reconciled) => {
-                            if let Some(problem) = reconciled.problems() {
-                                log::warn!("proposal to '{named}' landed; {problem}");
-                            }
-                        }
-                        Err(e) => log::warn!(
-                            "proposal to '{named}' landed; the checkout was not brought up \
-                             to it: {e:#}"
-                        ),
-                    }
-                }
-                Ok(accepted)
+            .propose(Proposal {
+                grant: self.scope.propose.clone(),
+                writes,
+                precheck,
+                checkout: self.options.checkout.clone(),
+                scope: paths,
             })
             .map_err(|e| {
                 log::info!("proposal to '{named}' not applied: {e:#}");
                 errno_for(&e)
             })?;
+        match checkout {
+            Ok(None) => {}
+            Ok(Some(problem)) => log::warn!("proposal to '{named}' landed; {problem}"),
+            Err(e) => log::warn!(
+                "proposal to '{named}' landed; the checkout was not brought up to it: {e}"
+            ),
+        }
         if let Some(problem) = &accepted.post_commit_error {
             log::warn!("proposal to '{named}' landed; after it: {problem}");
         }

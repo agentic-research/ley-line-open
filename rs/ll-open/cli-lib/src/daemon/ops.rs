@@ -1374,6 +1374,7 @@ fn parse_write(w: ProposedWriteInput) -> Result<crate::source_write::Proposed> {
 /// `post_commit_error` (beads `ley-line-open-5db28e`,
 /// `ley-line-open-5dc3a5`).
 fn op_propose(ctx: &DaemonContext, req: ProposeRequest) -> Result<String> {
+    use crate::source_write::batch::{Checkout, Landed, Proposal};
     use crate::source_write::{Grant, Refusal};
     let writes: Result<Vec<_>> = req.writes.into_iter().map(parse_write).collect();
     // A daemon with a source directory materializes the accepted files into
@@ -1381,26 +1382,15 @@ fn op_propose(ctx: &DaemonContext, req: ProposeRequest) -> Result<String> {
     // the commit (bead `ley-line-open-60f39f`): a crash in between leaves
     // the proposal in the store, and the next reconcile carries it out.
     let outcome = writes.and_then(|writes| {
-        ctx.with_write(|conn| {
-            // A path the checkout's file system folds onto another entry is
-            // refused before anything commits (bead `ley-line-open-23a26c`).
-            if let Some(dir) = ctx.source_dir.as_deref() {
-                let fold = crate::checkout::alias::Fold::of(dir)?;
-                crate::checkout::refuse_aliases(conn, dir, fold, &writes)?;
-            }
-            let accepted = crate::source_write::propose(conn, &Grant::Whole, writes)?;
-            let checkout = ctx.source_dir.as_deref().map(|dir| {
-                let paths: Vec<String> = accepted
-                    .blobs
-                    .keys()
-                    .chain(&accepted.removed)
-                    .chain(&accepted.mkdirs)
-                    .chain(&accepted.rmdirs)
-                    .cloned()
-                    .collect();
-                crate::checkout::reconcile(conn, dir, ctx.lang_filter.as_deref(), Some(&paths))
-            });
-            Ok((accepted, checkout))
+        ctx.propose(Proposal {
+            grant: Grant::Whole,
+            scope: writes.iter().map(|w| w.path.clone()).collect(),
+            writes,
+            precheck: None,
+            checkout: ctx.source_dir.clone().map(|dir| Checkout {
+                dir,
+                lang_filter: ctx.lang_filter.clone(),
+            }),
         })
     });
 
@@ -1408,16 +1398,15 @@ fn op_propose(ctx: &DaemonContext, req: ProposeRequest) -> Result<String> {
     let mut root: leyline_public_schema::daemon_capnp::propose_response::Builder =
         builder.init_root();
     match outcome {
-        Ok((accepted, checkout)) => {
+        Ok(Landed { accepted, checkout }) => {
             // Report whatever happened after the commit: the rows are
             // committed whatever the steps after it did.
             let mut post_commit: Vec<String> = accepted.post_commit_error.into_iter().collect();
             match checkout {
-                Some(Ok(reconciled)) => post_commit.extend(reconciled.problems()),
-                Some(Err(e)) => post_commit.push(format!(
-                    "the source directory was not brought up to the proposal: {e:#}"
+                Ok(problems) => post_commit.extend(problems),
+                Err(e) => post_commit.push(format!(
+                    "the source directory was not brought up to the proposal: {e}"
                 )),
-                None => {}
             }
             // The arena image follows through the daemon's publisher, which
             // coalesces every proposal landed since its last publish (bead

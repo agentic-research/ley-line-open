@@ -34,6 +34,8 @@ use anyhow::{Context, Result};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::Connection;
 
+use crate::source_write::batch::{Landed, Proposal, Queue};
+
 /// The reader pool's connection manager: [`SqliteConnectionManager`], except
 /// that a reader whose temp database has been opened is discarded when it
 /// returns to the pool, and the pool opens a fresh one (bead
@@ -94,6 +96,8 @@ pub struct LiveDb {
     /// here instead of publishing inline; the publisher coalesces every
     /// commit since its last publish into one image.
     pub publish_requested: tokio::sync::Notify,
+    /// The proposals waiting for `writer` ([`LiveDb::propose`]).
+    proposals: Queue,
 }
 
 /// Compute the default reader pool size.
@@ -181,7 +185,19 @@ impl LiveDb {
             writer: Mutex::new(writer),
             publish_lock: Mutex::new(()),
             publish_requested: tokio::sync::Notify::new(),
+            proposals: Queue::default(),
         })
+    }
+
+    /// Land a proposal on the writer, in one pass with the others waiting
+    /// for it (ADR-0050 W2). Blocks as taking the writer does.
+    pub fn propose(&self, proposal: Proposal) -> Result<Landed> {
+        self.proposals.submit(&self.writer, proposal)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proposals_waiting(&self) -> usize {
+        self.proposals.waiting()
     }
 
     /// Ask the daemon's publisher to publish what has committed. Returns at

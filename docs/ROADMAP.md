@@ -121,8 +121,11 @@ v0.34.0 is the next release. Its work:
 - `18bfdd` — group commit: writes that land close together become one proposal,
   one parse pass, one durable flush and one publish, with each file keeping its
   own base, merge and `ESTALE`. ADR-0050 (Proposed) measures the write path and
-  orders the work. Its first step is built: a write's cost no longer grows with
-  the repository. Batching (W2) is next.
+  orders the work. Two steps are built: a write's cost no longer grows with the
+  repository (W1), and proposals that wait for the writer together land in one
+  pass (W2). Accepting a mount write before it is projected (W3) is next, then
+  letting one mount's requests overlap (W4), without which one guest's writers
+  never wait together.
 - `5c2040` — VM tests on Linux/KVM. Apple silicon is a manual release gate
   instead of CI (hosted macOS runners lack nested Hypervisor.framework):
   `task release:hypervisor:record` writes the receipt `tools/tag_release.sh`
@@ -164,7 +167,7 @@ guest only; `docs/benchmarks/2026-10-20-share-path.md`):
 
 | Operation | VM share | APFS | Target |
 |---|---|---|---|
-| Small-file write in the guest | 17 ms on a quiet machine, 22 ms median of five interleaved runs (47 ms after `8c8ded`, ~15 s before) | 0.07 ms | < 50 ms (v1); `18bfdd` batches bursts |
+| Small-file write in the guest | 17 ms on a quiet machine, 22 ms median of five interleaved runs (47 ms after `8c8ded`, ~15 s before) | 0.07 ms | < 50 ms (v1); `18bfdd` lands writes that wait together in one pass |
 | Build-output write in the guest (`target/`, derived, `39998b`) | 7.06 ms (loaded machine, before `98d0c3`; an authored write measured 56.6 ms in the same run) | 0.41 ms | near APFS after `2354c3` (scratch inside the guest) |
 | open, read, close | 200–280 µs | ~20 µs | within 2× of APFS after `e0893c` (post-v1) |
 | `git status`, warm | 163–182 ms | 32–90 ms | |

@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufWriter, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -2594,59 +2595,109 @@ fn parse_into_conn_with(
     // From here the rows are committed. Every later step changes no query
     // result; a failure is collected and reported beside the result rather
     // than in place of it, and the remaining steps still run (bead
-    // `ley-line-open-5db28e`).
+    // `ley-line-open-5db28e`). That includes a panic: a caller that reads an
+    // error as "nothing landed" may run the write again (ADR-0050 W2).
     let mut post_commit: Vec<anyhow::Error> = Vec::new();
+    let mut sub_index_end = sub_commit_end;
+    let mut insert_elapsed = insert_start.elapsed();
+    let mut head_write_elapsed = std::time::Duration::ZERO;
+    let after_commit = || {
+        #[cfg(test)]
+        if PANIC_AFTER_COMMIT.take() {
+            panic!("asked to");
+        }
 
-    // The new sidecars replace the previous ones. The head hashes them, so
-    // when they could not be moved into place the head is not advanced over
-    // the previous sidecars.
-    let sidecars_in_place = match sidecars.commit() {
-        Ok(()) => true,
-        Err(e) => {
-            post_commit.push(e.context(
+        // The new sidecars replace the previous ones. The head hashes them, so
+        // when they could not be moved into place the head is not advanced over
+        // the previous sidecars.
+        let sidecars_in_place = match sidecars.commit() {
+            Ok(()) => true,
+            Err(e) => {
+                post_commit.push(e.context(
                 "the capnp sidecars of a committed parse were not replaced; the head was not advanced",
             ));
-            false
+                false
+            }
+        };
+        let head_handle = db_path_for_head.filter(|_| sidecars_in_place).map(|p| {
+            // Not `thread::spawn`, which panics when there is no thread to have.
+            std::thread::Builder::new().spawn(move || -> Result<()> {
+                write_head_for_path(&p, unbound_facts, store_root, parser_id)
+            })
+        });
+
+        // Build secondary indexes in one pass now that all rows are
+        // landed. SQLite materializes each index by a single sorted scan
+        // (~O(rows · log rows)) which is roughly an order of magnitude
+        // cheaper than incremental per-row B-tree maintenance during the
+        // INSERT loop. Idempotent (`IF NOT EXISTS`) so the incremental-
+        // reparse path (where indexes already exist from the prior run)
+        // is a no-op. An index changes no query result, so building it after
+        // COMMIT does not split the write. See bead `ley-line-open-9ccbc7`.
+        //
+        // `idx_source_file` is intentionally excluded from this hot path —
+        // it's a partial index whose predicate (`source_file IS NOT NULL`)
+        // is false for every ley-line-produced row (only mache populates
+        // `source_file`). Building it on cold parse still costs a full
+        // 535K-row scan (~45 ms on the mache bench) even though the
+        // resulting index is empty; the mache flow paths build their own
+        // schema with the indexes mache needs, so skipping here is safe.
+        // See bead `ley-line-open-cbbedf` Attack 3.
+        if let Err(e) = create_post_load_indexes_skip_unused(conn) {
+            post_commit.push(e.context("building the post-load indexes after a committed parse"));
         }
+        // Unified code-fact IR (ADR-0027): the `symbols`/`fact_edges` traversal
+        // indexes (idx_symbols_node/kind, idx_edges_src/dst) are deferred to here
+        // — same rationale as the other post-load indexes: one sorted scan per
+        // index is cheaper than incremental B-tree maintenance during the insert.
+        // The UNIQUE symbol_id index the FK targets was built earlier (pre-insert)
+        // by create_ir_tables and is not rebuilt here.
+        if let Err(e) = create_ir_indexes(conn) {
+            post_commit.push(e.context("building the IR indexes after a committed parse"));
+        }
+        sub_index_end = std::time::Instant::now();
+
+        insert_elapsed = insert_start.elapsed();
+
+        // Σ root advance (bead `ley-line-open-ce55b1`) — join the worker
+        // thread spawned right after COMMIT to overlap head-write FS work
+        // with post-COMMIT index creation. `:memory:` connections skipped (no
+        // head_handle in that case).
+        //
+        // A head-write failure is reported (bead `ley-line-open-0c8ee7`). It
+        // used to log and return Ok: the rows are committed, so the parse
+        // "worked". But the head is what names what was committed — the run
+        // receipt, and since ADR-0047 D-ii the store identity — and a parse whose
+        // head could not be advanced (a corrupt existing head the chain refuses
+        // to re-root over, an unwritable sidecar, a signing-key error) must say
+        // so, not advertise a head that still describes the previous tree. The
+        // rows stay committed either way: the failure rides beside the result
+        // in `Committed::post_commit`, and a whole-tree parse turns it into its
+        // error (bead `ley-line-open-5db28e`).
+        let head_write_start = std::time::Instant::now();
+        if let Some(h) = head_handle {
+            match h.map(std::thread::JoinHandle::join) {
+            Err(e) => post_commit.push(anyhow::Error::new(e).context(
+                "no thread to write the Σ head after a committed parse; the rows are committed but the head was not advanced",
+            )),
+            Ok(joined) => match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => post_commit.push(e.context(
+                "Σ head write after a committed parse failed; the rows are committed but the head was not advanced",
+            )),
+            Err(_) => post_commit.push(anyhow::anyhow!(
+                "Σ head-write thread panicked after a committed parse; the rows are committed but the head was not advanced"
+            )),
+            },
+        }
+        }
+        head_write_elapsed = head_write_start.elapsed();
     };
-    let head_handle = db_path_for_head.filter(|_| sidecars_in_place).map(|p| {
-        std::thread::spawn(move || -> Result<()> {
-            write_head_for_path(&p, unbound_facts, store_root, parser_id)
-        })
-    });
-
-    // Build secondary indexes in one pass now that all rows are
-    // landed. SQLite materializes each index by a single sorted scan
-    // (~O(rows · log rows)) which is roughly an order of magnitude
-    // cheaper than incremental per-row B-tree maintenance during the
-    // INSERT loop. Idempotent (`IF NOT EXISTS`) so the incremental-
-    // reparse path (where indexes already exist from the prior run)
-    // is a no-op. An index changes no query result, so building it after
-    // COMMIT does not split the write. See bead `ley-line-open-9ccbc7`.
-    //
-    // `idx_source_file` is intentionally excluded from this hot path —
-    // it's a partial index whose predicate (`source_file IS NOT NULL`)
-    // is false for every ley-line-produced row (only mache populates
-    // `source_file`). Building it on cold parse still costs a full
-    // 535K-row scan (~45 ms on the mache bench) even though the
-    // resulting index is empty; the mache flow paths build their own
-    // schema with the indexes mache needs, so skipping here is safe.
-    // See bead `ley-line-open-cbbedf` Attack 3.
-    if let Err(e) = create_post_load_indexes_skip_unused(conn) {
-        post_commit.push(e.context("building the post-load indexes after a committed parse"));
+    if catch_unwind(AssertUnwindSafe(after_commit)).is_err() {
+        post_commit.push(anyhow::anyhow!(
+            "a step after a committed parse panicked; the rows are committed"
+        ));
     }
-    // Unified code-fact IR (ADR-0027): the `symbols`/`fact_edges` traversal
-    // indexes (idx_symbols_node/kind, idx_edges_src/dst) are deferred to here
-    // — same rationale as the other post-load indexes: one sorted scan per
-    // index is cheaper than incremental B-tree maintenance during the insert.
-    // The UNIQUE symbol_id index the FK targets was built earlier (pre-insert)
-    // by create_ir_tables and is not rebuilt here.
-    if let Err(e) = create_ir_indexes(conn) {
-        post_commit.push(e.context("building the IR indexes after a committed parse"));
-    }
-    let sub_index_end = std::time::Instant::now();
-
-    let insert_elapsed = insert_start.elapsed();
 
     if profile_insert {
         // buffer / sql_flush are summed across chunks; the rest still bracket
@@ -2661,43 +2712,14 @@ fn parse_into_conn_with(
             .duration_since(sub_capnp_flush_end)
             .as_millis();
         let index_ms = sub_index_end.duration_since(sub_commit_end).as_millis();
-        eprintln!(
+        trace(format!(
             "  insert-detail: buffer+capnp_write={buf_ms}ms \
              sql_flush={flush_ms}ms capnp_flush={capnp_ms}ms \
              commit={commit_ms}ms index_build={index_ms}ms \
              chunks={} chunk_files={PARSE_CHUNK_FILES}",
             chunk_count_for(to_parse.len())
-        );
+        ));
     }
-
-    // Σ root advance (bead `ley-line-open-ce55b1`) — join the worker
-    // thread spawned right after COMMIT to overlap head-write FS work
-    // with post-COMMIT index creation. `:memory:` connections skipped (no
-    // head_handle in that case).
-    //
-    // A head-write failure is reported (bead `ley-line-open-0c8ee7`). It
-    // used to log and return Ok: the rows are committed, so the parse
-    // "worked". But the head is what names what was committed — the run
-    // receipt, and since ADR-0047 D-ii the store identity — and a parse whose
-    // head could not be advanced (a corrupt existing head the chain refuses
-    // to re-root over, an unwritable sidecar, a signing-key error) must say
-    // so, not advertise a head that still describes the previous tree. The
-    // rows stay committed either way: the failure rides beside the result
-    // in `Committed::post_commit`, and a whole-tree parse turns it into its
-    // error (bead `ley-line-open-5db28e`).
-    let head_write_start = std::time::Instant::now();
-    if let Some(h) = head_handle {
-        match h.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => post_commit.push(e.context(
-                "Σ head write after a committed parse failed; the rows are committed but the head was not advanced",
-            )),
-            Err(_) => post_commit.push(anyhow::anyhow!(
-                "Σ head-write thread panicked after a committed parse; the rows are committed but the head was not advanced"
-            )),
-        }
-    }
-    let head_write_elapsed = head_write_start.elapsed();
 
     // Per-phase timing trace — single line, stderr, surfacing the
     // wall-clock split so the next person debugging cold-parse can see
@@ -2705,7 +2727,7 @@ fn parse_into_conn_with(
     // See bead `ley-line-open-cbbedf` for the 1500ms gate this enables.
     let wall_elapsed = parse_elapsed + insert_elapsed + sweep_close_elapsed + head_write_elapsed;
     if oversized > 0 {
-        eprintln!(
+        trace(format!(
             "{parsed} parsed, {unchanged} unchanged, {deleted} deleted, \
              {errors} errors, {oversized} skipped >{}MB \
              parse={}ms insert={}ms head_write={}ms sweep_close={}ms wall={}ms",
@@ -2715,9 +2737,9 @@ fn parse_into_conn_with(
             head_write_elapsed.as_millis(),
             sweep_close_elapsed.as_millis(),
             wall_elapsed.as_millis(),
-        );
+        ));
     } else {
-        eprintln!(
+        trace(format!(
             "{parsed} parsed, {unchanged} unchanged, {deleted} deleted, {errors} errors \
              parse={}ms insert={}ms head_write={}ms sweep_close={}ms wall={}ms",
             parse_elapsed.as_millis(),
@@ -2725,7 +2747,7 @@ fn parse_into_conn_with(
             head_write_elapsed.as_millis(),
             sweep_close_elapsed.as_millis(),
             wall_elapsed.as_millis(),
-        );
+        ));
     }
 
     // Oversized files count as errors at the result level — they
@@ -2743,6 +2765,19 @@ fn parse_into_conn_with(
         },
         post_commit: combine_post_commit(post_commit),
     })
+}
+
+/// Print a timing line. `eprintln!` panics when nothing reads stderr any
+/// more, which must not fail a write that has committed.
+fn trace(line: String) {
+    let _ = catch_unwind(|| eprintln!("{line}"));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The next pass on this thread panics right after its `COMMIT`.
+    pub(crate) static PANIC_AFTER_COMMIT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// One error for the steps that failed after `COMMIT`, naming each with

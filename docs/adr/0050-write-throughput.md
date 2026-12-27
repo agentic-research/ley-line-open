@@ -1,10 +1,10 @@
 # ADR-0050 — Write throughput: touch only what changed, batch what waits, accept before projecting
 
-**Status:** Proposed (2026-12-26). W1 is built; W2, W3 and W4 are not.
+**Status:** Proposed (2026-12-26). W1 and W2 are built; W3 and W4 are not.
 **Bead:** `ley-line-open-18bfdd` (group commit). Related: `b6c7ce` (parse after the reply), `98d0c3`
 (one durable append), `b18099` and `be495a` (cost gates), `bf80bd` (the share's hop)
-**Would amend:** ADR-0041 (what a publish waits for), ADR-0042 P1 (a proposal may share its
-transaction), ADR-0045 T3 (when the projection runs)
+**Amends:** ADR-0042 P1 (a proposal may share its transaction)
+**Would amend:** ADR-0041 (what a publish waits for), ADR-0045 T3 (when the projection runs)
 
 ______________________________________________________________________
 
@@ -142,14 +142,39 @@ writer waits for nothing.
 - **Each proposal keeps its own outcome.** Members are checked in arrival order. A refused member
   leaves the batch and gets the refusal it gets today; the others are unaffected. A proposal of
   several paths is still all or nothing.
-- **Members do not overlap.** A member that touches a path an earlier member touches, or a path above
-  or below one, waits for the next batch. So does one whose name the checkout's filesystem folds onto
-  another member's (`Foo`, `foo`), or whose files are under another tree root. In the next batch its base meets what the earlier one landed. Two edits
-  of one file therefore merge or refuse exactly as they do today.
+- **Members do not overlap.** A member that touches a path an earlier one touches, or a path above or
+  below one, waits for the next batch. So does one whose name some filesystem folds onto another's
+  (`Foo`, `foo`), whichever filesystem the checkout is on. One that waits holds its paths too, so
+  proposals that overlap land in the order they came. A proposal based on bytes that an earlier one
+  is about to store waits for them. In the next batch its base meets what the
+  earlier one landed: two edits of one file merge or refuse exactly as they do today. A member under
+  another tree root, or with another checkout, runs after the shared pass.
 - **A failure of the shared pass is not shared.** The transaction rolls back and each member runs
-  alone, so only the member at fault sees the error.
+  alone, so only the member at fault sees the error. A step that fails or panics after the commit is
+  reported beside the result (`post_commit_error`) and never runs a member again.
 - **One state.** Every member's reply carries the `storeRoot` of the batch. No state between members
   was ever durable or visible. The head advances once per batch.
+- **Bounds.** At most 256 paths and 16 MiB in a batch, unless one proposal alone is larger.
+
+It is built in `source_write/batch.rs`: `land` runs a batch, and `Queue` (one per `LiveDb`) forms it.
+The daemon's `propose` op and every mount and share go through it.
+
+**Before and after** (`benches/write_path.rs`, the machine above, 2026-12-27, median of three runs):
+several threads each create 8 files, one after another, with the checkout. "In turn" takes the writer
+once per proposal, as before.
+
+| Writers at once | 200 files: in turn / queued | 20,000 files: in turn / queued |
+|---|---|---|
+| 1, all done | 46 / 42 ms | 57 / 54 ms |
+| 8, all done | 432 / 158 ms | 431 / 187 ms |
+| 32, all done | 1,579 / 326 ms | 1,681 / 488 ms |
+| 8, median wait of one create | 52 / 20 ms | 52 / 23 ms |
+| 32, median wait of one create | 191 / 40 ms | 205 / 62 ms |
+
+**What a batch does not hide.** The equivalence takes for granted that the source directory holds no
+edit the store has not taken up. A checkout pass can take one up, and in a batch the later members
+are checked before it does, not after. They then land and the file is recorded as a conflict, where
+one at a time they could be refused.
 
 ### W3 — A mount write is accepted before it is projected
 
@@ -185,7 +210,7 @@ W2. Operations on one handle stay ordered by the handle's lock.
 | Step | Helps | Needs |
 |---|---|---|
 | W1 (built) | every write, a lone writer included | nothing |
-| W2 | several runs, NFS, socket clients | W1, so that a batch is not paying for the repository either |
+| W2 (built) | several runs, NFS, socket clients | W1, so that a batch is not paying for the repository either |
 | W3 | every mount write, a lone writer included | W2's batching of the projection |
 | W4 | parallel writers in one mount | W2; the guest half needs Apple silicon to test |
 
@@ -205,9 +230,9 @@ keep the rule, and decide with W3's numbers in hand.
 |---|---|---|
 | W1a | cost does not grow with the store | SQLite steps taken by one write differ by less than a tenth of the files added, at 50 and at 1,000 files, counted, not timed (`tests/write_cost.rs`) |
 | W1b | the incremental root is the root | random creates, edits, deletes, renames, mode changes and rollbacks: the cached root equals the full fold after each (`store_root/cached.rs`). The same for the count of unresolved references (`cmd_parse/unbound.rs`) |
-| W2a | a batch equals its members run in order | property test: the final rows, root and each outcome equal those of the same proposals run one at a time |
+| W2a | a batch equals its members run in order | property test: the final rows, root, checkout and each outcome equal those of the same proposals run one at a time (`source_write/batch/tests.rs`) |
 | W2b | a refusal is private | a stale member between two good ones: two land, one is `ESTALE` |
-| W2c | a lone writer is not slowed | a batch of one makes the same passes and flushes as today |
+| W2c | a lone writer is not slowed | a batch of one takes the SQLite steps the proposal and its checkout take without a queue (`tests/write_cost.rs`) |
 | W3a | no stale answer | a query sent after a FLUSH answered always sees that write; with the projection stalled, it waits |
 | W3b | an accepted write survives | kill the daemon between acceptance and projection: the bytes are there and the projection catches up before the first query |
 | W3c | the arena is whole | no published image has a `derived_from` that differs from its `_tree` root |

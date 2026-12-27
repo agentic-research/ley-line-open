@@ -301,6 +301,24 @@ impl DaemonContext {
         out
     }
 
+    /// Land a proposal ([`db_pool::LiveDb::propose`]): the write boundary
+    /// for events of a write another op's thread may carry out. The op
+    /// changed state when its own proposal landed, whatever else was in the
+    /// batch. An error means that nothing did, but for one that says the
+    /// outcome is not known, which counts as a change for the reason
+    /// [`WriteMark`] gives.
+    pub fn propose(
+        &self,
+        proposal: crate::source_write::batch::Proposal,
+    ) -> Result<crate::source_write::batch::Landed> {
+        let out = self.live_db.propose(proposal);
+        let unknown = |e: &anyhow::Error| e.is::<crate::source_write::batch::Lost>();
+        if out.as_ref().map_or_else(unknown, |_| true) {
+            op_scope::note_change();
+        }
+        out
+    }
+
     /// The arena's publish boundary for events (bead
     /// `ley-line-open-851f00`): run `publish`, which may replace the
     /// published arena, and mark the enclosing
@@ -573,6 +591,74 @@ mod tests {
         })
         .await;
         assert!(topics.is_empty(), "{topics:?}");
+    }
+
+    /// ADR-0050 W2: a proposal another op's thread lands is still this op's
+    /// change, and one that was refused is not, whichever of them led.
+    #[tokio::test]
+    async fn each_op_of_a_batch_reports_its_own_change() {
+        use crate::source_write::batch::Proposal;
+        use crate::source_write::{Base, Grant, Proposed};
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = socket::tests::test_context(dir.path());
+        let tree = tempfile::TempDir::new().unwrap();
+        std::fs::write(tree.path().join("a.go"), "package a\n").unwrap();
+        ctx.with_write(|c| crate::cmd_parse::parse_into_conn(c, tree.path(), None, None))
+            .unwrap();
+        let topics = topics_of(&ctx, || {
+            std::thread::scope(|threads| {
+                let held = ctx.live_db.writer.lock();
+                for path in ["one.txt", "a.go", "two.txt", "a.go"] {
+                    let ctx = &ctx;
+                    threads.spawn(move || {
+                        // `a.go` is there: creating it with other bytes is
+                        // refused.
+                        let proposal = Proposal {
+                            grant: Grant::Whole,
+                            writes: vec![Proposed::write(path, Base::Absent, b"new\n".to_vec())],
+                            precheck: None,
+                            checkout: None,
+                            scope: Vec::new(),
+                        };
+                        ctx.observe_op(path, || ctx.propose(proposal)).is_ok()
+                    });
+                }
+                while ctx.live_db.proposals_waiting() < 4 {
+                    std::thread::yield_now();
+                }
+                drop(held);
+            })
+        })
+        .await;
+        let topics: std::collections::BTreeSet<String> = topics.into_iter().collect();
+        assert_eq!(
+            topics,
+            ["daemon.one.txt", "daemon.two.txt"]
+                .map(String::from)
+                .into()
+        );
+
+        // Bytes that are already there: what the writer's own mark says of
+        // the same pass.
+        let again = || vec![Proposed::write("one.txt", Base::Any, b"new\n".to_vec())];
+        let topics = topics_of(&ctx, || {
+            ctx.observe_op("marked", || {
+                ctx.with_write(|c| crate::source_write::propose(c, &Grant::Whole, again()))
+                    .unwrap()
+            });
+            ctx.observe_op("queued", || {
+                ctx.propose(Proposal {
+                    grant: Grant::Whole,
+                    writes: again(),
+                    precheck: None,
+                    checkout: None,
+                    scope: Vec::new(),
+                })
+                .unwrap()
+            });
+        })
+        .await;
+        assert_eq!(topics, ["daemon.marked", "daemon.queued"]);
     }
 
     /// An unreadable side of either boundary's comparison counts as a

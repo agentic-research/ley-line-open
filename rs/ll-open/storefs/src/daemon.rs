@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use leyline_cli_lib::daemon::{ContextSlot, DaemonContext};
 use leyline_cli_lib::source_write::Grant;
+use leyline_cli_lib::source_write::batch::{Landed, Proposal};
 use leyline_cli_lib::store_root::DerivedFrom;
 use leyline_runtime::backends::libkrun::share::{FsService, WorkspaceShares};
 use leyline_runtime::{ErrorCode, ExecutionError, WorkspaceGrant, WorkspaceOperation};
@@ -35,6 +36,10 @@ impl Store for DaemonContext {
         f: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         DaemonContext::with_write(self, f)
+    }
+
+    fn propose(&self, proposal: Proposal) -> anyhow::Result<Landed> {
+        DaemonContext::propose(self, proposal)
     }
 
     /// Ask the daemon's publisher to publish the living database, as the

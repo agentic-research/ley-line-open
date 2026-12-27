@@ -173,14 +173,24 @@ impl Reconciled {
     /// The paths this reconcile left out of step, in one line, or `None`
     /// when every path agrees.
     pub fn problems(&self) -> Option<String> {
+        self.problems_at(|_| true)
+    }
+
+    /// [`Reconciled::problems`] of the paths `of` names.
+    pub fn problems_at(&self, of: impl Fn(&str) -> bool) -> Option<String> {
         let mut all: Vec<String> = self
             .unmaterialized
             .iter()
+            .filter(|(path, _)| of(path))
             .map(|(path, why)| {
                 format!("'{path}' was not brought up to the store in the source directory: {why}")
             })
             .collect();
-        all.extend(self.conflicts.iter().map(Conflict::to_string));
+        all.extend(
+            (self.conflicts.iter())
+                .filter(|c| of(&c.path))
+                .map(Conflict::to_string),
+        );
         (!all.is_empty()).then(|| all.join("; "))
     }
 }

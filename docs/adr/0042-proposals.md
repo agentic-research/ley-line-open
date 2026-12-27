@@ -58,6 +58,11 @@ write run after `COMMIT`; the head is written to a temp file, synced and renamed
 reported beside it (`post_commit_error`). A proposal is acknowledged only after its WAL frames are
 synced (`synchronous=FULL`). D3's `write(grant, path, bytes)` is the one-file `Base::Any` case.
 
+**Amendment (2026-12-27, ADR-0050 W2).** Proposals that wait for the writer together, and touch no
+path of one another, share that pass and its transaction. Each is still checked on its own, applied
+whole or refused whole, and answered with its own outcome; all that land carry the `storeRoot` the
+batch left. When the shared pass fails it rolls back and each runs alone.
+
 ### P2 — Bases are compare-and-swap over the bytes the write replaces
 
 - **File** (implemented) — the file's `_source.content_hash` must equal the base. This is HTTP

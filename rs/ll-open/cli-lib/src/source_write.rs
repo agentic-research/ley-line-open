@@ -505,9 +505,17 @@ pub struct Accepted {
 /// writer's connection. They hold against every other writer because the
 /// arena has one writer: the daemon's writer lock, or the one process that
 /// owns a file-backed database.
+///
+/// This is one proposal on a connection the caller holds. A daemon's go
+/// through [`batch::Queue`], which lands the ones that wait together in one
+/// pass (ADR-0050 W2).
 pub fn propose(conn: &Connection, grant: &Grant, writes: Vec<Proposed>) -> Result<Accepted> {
-    granted(grant, &writes)?;
-    propose_checked(conn, writes)
+    let checked = checked(conn, grant, writes)?;
+    let root = checked.root.clone();
+    let mut accepted = land_checked(conn, &root, vec![checked])?;
+    Ok(accepted
+        .pop()
+        .expect("one accepted proposal for one checked"))
 }
 
 /// Whether [`propose`] accepts `writes` now: the same grant check, bases,
@@ -678,47 +686,91 @@ fn decide_one(conn: &Connection, w: Proposed) -> Result<Decided> {
     }
 }
 
-fn propose_checked(conn: &Connection, writes: Vec<Proposed>) -> Result<Accepted> {
-    use leyline_core::ContentAddressed;
+/// A proposal nothing refuses, against the store as it is.
+struct Checked {
+    /// The directory its tree is rooted at.
+    root: PathBuf,
+    plans: Vec<Plan>,
+    /// The paths whose bytes are a merge.
+    merged: BTreeSet<String>,
+}
+
+/// Everything that can refuse `writes` ([`propose`]).
+fn checked(conn: &Connection, grant: &Grant, writes: Vec<Proposed>) -> Result<Checked> {
+    granted(grant, &writes)?;
     let (plans, merged) = decide(conn, writes)?;
     let root = proposal_root(conn, &plans)?;
     check_structure(conn, &plans)?;
+    Ok(Checked {
+        root,
+        plans,
+        merged,
+    })
+}
 
+/// Land `proposals`, all rooted at `root` and none touching a path of
+/// another or one above or below it, in one transaction: all of them, or an
+/// error and none.
+fn land_checked(conn: &Connection, root: &Path, proposals: Vec<Checked>) -> Result<Vec<Accepted>> {
+    use leyline_core::ContentAddressed;
     let mut files = std::collections::BTreeMap::new();
-    let mut blobs = std::collections::BTreeMap::new();
     let mut removed = BTreeSet::new();
     let mut edits = crate::cmd_parse::TreeEdits::default();
-    for plan in plans {
-        match plan.change {
-            Change::Write { bytes, mode } => {
-                if let Some(mode) = mode {
-                    edits.modes.insert(plan.path.clone(), mode);
+    /// What one proposal changes.
+    #[derive(Default)]
+    struct Own {
+        blobs: std::collections::BTreeMap<String, Hash>,
+        removed: BTreeSet<String>,
+        merged: BTreeSet<String>,
+        mkdirs: BTreeSet<String>,
+        rmdirs: BTreeSet<String>,
+    }
+    let mut landing = Vec::with_capacity(proposals.len());
+    for proposal in proposals {
+        let mut own = Own {
+            merged: proposal.merged,
+            ..Own::default()
+        };
+        for plan in proposal.plans {
+            match plan.change {
+                Change::Write { bytes, mode } => {
+                    if let Some(mode) = mode {
+                        edits.modes.insert(plan.path.clone(), mode);
+                    }
+                    own.blobs.insert(plan.path.clone(), bytes.as_slice().hash());
+                    files.insert(plan.path, bytes);
                 }
-                blobs.insert(plan.path.clone(), bytes.as_slice().hash());
-                files.insert(plan.path, bytes);
-            }
-            Change::Delete => {
-                removed.insert(plan.path);
-            }
-            Change::Mkdir => {
-                edits.mkdirs.insert(plan.path);
-            }
-            Change::Rmdir => {
-                edits.rmdirs.insert(plan.path);
+                Change::Delete => {
+                    own.removed.insert(plan.path);
+                }
+                Change::Mkdir => {
+                    own.mkdirs.insert(plan.path);
+                }
+                Change::Rmdir => {
+                    own.rmdirs.insert(plan.path);
+                }
             }
         }
+        removed.extend(own.removed.iter().cloned());
+        edits.mkdirs.extend(own.mkdirs.iter().cloned());
+        edits.rmdirs.extend(own.rmdirs.iter().cloned());
+        landing.push(own);
     }
 
-    let committed = crate::cmd_parse::parse_written_files(conn, &root, &files, &removed, &edits)?;
-    Ok(Accepted {
-        blobs,
-        removed,
-        merged,
-        mkdirs: edits.mkdirs,
-        rmdirs: edits.rmdirs,
-        store_root: committed.result.store_root,
-        post_commit_error: committed.post_commit.map(|e| format!("{e:#}")),
-    })
+    let committed = crate::cmd_parse::parse_written_files(conn, root, &files, &removed, &edits)?;
+    let post_commit_error = committed.post_commit.map(|e| format!("{e:#}"));
+    Ok(landing
+        .into_iter()
+        .map(|own| Accepted {
+            blobs: own.blobs,
+            removed: own.removed,
+            merged: own.merged,
+            mkdirs: own.mkdirs,
+            rmdirs: own.rmdirs,
+            store_root: committed.result.store_root,
+            post_commit_error: post_commit_error.clone(),
+        })
+        .collect())
 }
 
 /// Every path's entry, and every base checked (and merged), before
@@ -998,6 +1050,8 @@ fn tree_root_dir(abs: &Path, rel: &str) -> Result<PathBuf> {
             )
         })
 }
+
+pub mod batch;
 
 #[cfg(test)]
 mod tree_tests;

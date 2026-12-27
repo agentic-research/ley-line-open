@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use leyline_cli_lib::source_write::batch::{self, Checkout, Proposal};
 use leyline_cli_lib::source_write::{self, Base, Grant, Proposed};
 use leyline_cli_lib::tree::Mode;
 use leyline_cli_lib::{checkout, cmd_parse, tree};
@@ -40,8 +41,9 @@ fn fill(root: &Path, files: usize) {
     std::fs::write(root.join("hot/only/Last.go"), source("Last", 0)).unwrap();
 }
 
-/// Each write's cost over a store of `files` files, with its checkout.
-fn costs(files: usize) -> Vec<(&'static str, u64, u64)> {
+/// A store of `files` files checked out in the returned directory's `src`,
+/// and the steps its connection has taken.
+fn store(files: usize) -> (tempfile::TempDir, Connection, Arc<AtomicU64>) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("src");
     fill(&root, files);
@@ -62,7 +64,13 @@ fn costs(files: usize) -> Vec<(&'static str, u64, u64)> {
         .unwrap();
     cmd_parse::parse_into_conn(&conn, &root, None, None).unwrap();
     checkout::reconcile(&conn, &root, None, None).unwrap();
+    (dir, conn, steps)
+}
 
+/// Each write's cost over a store of `files` files, with its checkout.
+fn costs(files: usize) -> Vec<(&'static str, u64, u64)> {
+    let (dir, conn, steps) = store(files);
+    let root = dir.path().join("src");
     let blob = |path: &str| {
         let entry = tree::entry(&conn, path).unwrap().unwrap();
         Base::Blob(entry.blob().unwrap())
@@ -159,4 +167,44 @@ fn a_write_costs_the_same_in_a_store_of_any_size() {
             "{what}: the checkout took {small_out} steps with {few} files and {large_out} with {many}"
         );
     }
+}
+
+/// ADR-0050 W2c: a writer nobody waits with makes the passes it always made.
+#[test]
+fn a_batch_of_one_costs_what_the_proposal_does() {
+    let write = || {
+        vec![Proposed::create(
+            "hot/New.go",
+            source("New", 1).into_bytes(),
+        )]
+    };
+    let scope = ["hot/New.go".to_string()];
+
+    let (dir, conn, steps) = store(50);
+    steps.store(0, Ordering::Relaxed);
+    let root = dir.path().join("src");
+    let fold = checkout::alias::Fold::of(&root).unwrap();
+    checkout::refuse_aliases(&conn, &root, fold, &write()).unwrap();
+    source_write::propose(&conn, &Grant::Whole, write()).unwrap();
+    checkout::reconcile(&conn, &root, None, Some(&scope)).unwrap();
+    let alone = steps.load(Ordering::Relaxed);
+
+    let (dir, conn, steps) = store(50);
+    steps.store(0, Ordering::Relaxed);
+    let proposal = Proposal {
+        grant: Grant::Whole,
+        writes: write(),
+        precheck: None,
+        checkout: Some(Checkout {
+            dir: dir.path().join("src"),
+            lang_filter: None,
+        }),
+        scope: scope.to_vec(),
+    };
+    let landed = batch::land(&conn, vec![proposal]).pop().unwrap().unwrap();
+    assert_eq!(landed.checkout, Ok(None));
+    let batched = steps.load(Ordering::Relaxed);
+    println!("a create and its checkout: {alone} steps, {batched} as a batch of one");
+    // A pass iterates hash sets, which moves a few steps from run to run.
+    assert!(alone > 1_000 && alone.abs_diff(batched) < 50);
 }

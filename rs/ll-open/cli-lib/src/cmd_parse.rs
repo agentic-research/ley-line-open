@@ -2727,7 +2727,13 @@ fn parse_into_conn_with(
     // wall-clock split so the next person debugging cold-parse can see
     // where time goes without rebuilding with custom timing prints.
     // See bead `ley-line-open-cbbedf` for the 1500ms gate this enables.
-    let wall_elapsed = parse_elapsed + insert_elapsed + sweep_close_elapsed + head_write_elapsed;
+    let phases = [
+        parse_elapsed,
+        insert_elapsed,
+        sweep_close_elapsed,
+        head_write_elapsed,
+    ];
+    let wall_elapsed: std::time::Duration = phases.iter().sum();
     // `eprintln!` panics when nothing reads stderr any more, which must not
     // fail a write that has committed.
     let _ = catch_unwind(|| {

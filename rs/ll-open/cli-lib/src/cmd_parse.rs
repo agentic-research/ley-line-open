@@ -2712,13 +2712,15 @@ fn parse_into_conn_with(
             .duration_since(sub_capnp_flush_end)
             .as_millis();
         let index_ms = sub_index_end.duration_since(sub_commit_end).as_millis();
-        trace(format!(
-            "  insert-detail: buffer+capnp_write={buf_ms}ms \
+        let _ = catch_unwind(|| {
+            eprintln!(
+                "  insert-detail: buffer+capnp_write={buf_ms}ms \
              sql_flush={flush_ms}ms capnp_flush={capnp_ms}ms \
              commit={commit_ms}ms index_build={index_ms}ms \
              chunks={} chunk_files={PARSE_CHUNK_FILES}",
-            chunk_count_for(to_parse.len())
-        ));
+                chunk_count_for(to_parse.len())
+            )
+        });
     }
 
     // Per-phase timing trace — single line, stderr, surfacing the
@@ -2726,29 +2728,20 @@ fn parse_into_conn_with(
     // where time goes without rebuilding with custom timing prints.
     // See bead `ley-line-open-cbbedf` for the 1500ms gate this enables.
     let wall_elapsed = parse_elapsed + insert_elapsed + sweep_close_elapsed + head_write_elapsed;
-    if oversized > 0 {
-        trace(format!(
-            "{parsed} parsed, {unchanged} unchanged, {deleted} deleted, \
-             {errors} errors, {oversized} skipped >{}MB \
+    // `eprintln!` panics when nothing reads stderr any more, which must not
+    // fail a write that has committed.
+    let _ = catch_unwind(|| {
+        eprintln!(
+            "{parsed} parsed, {unchanged} unchanged, {deleted} deleted, {errors} errors{} \
              parse={}ms insert={}ms head_write={}ms sweep_close={}ms wall={}ms",
-            MAX_PARSE_FILE_SIZE / (1024 * 1024),
+            skipped(oversized),
             parse_elapsed.as_millis(),
             insert_elapsed.as_millis(),
             head_write_elapsed.as_millis(),
             sweep_close_elapsed.as_millis(),
             wall_elapsed.as_millis(),
-        ));
-    } else {
-        trace(format!(
-            "{parsed} parsed, {unchanged} unchanged, {deleted} deleted, {errors} errors \
-             parse={}ms insert={}ms head_write={}ms sweep_close={}ms wall={}ms",
-            parse_elapsed.as_millis(),
-            insert_elapsed.as_millis(),
-            head_write_elapsed.as_millis(),
-            sweep_close_elapsed.as_millis(),
-            wall_elapsed.as_millis(),
-        ));
-    }
+        )
+    });
 
     // Oversized files count as errors at the result level — they
     // weren't parsed, so the caller's "did this run produce data for
@@ -2767,10 +2760,12 @@ fn parse_into_conn_with(
     })
 }
 
-/// Print a timing line. `eprintln!` panics when nothing reads stderr any
-/// more, which must not fail a write that has committed.
-fn trace(line: String) {
-    let _ = catch_unwind(|| eprintln!("{line}"));
+/// What the timing line says of the files too large to parse.
+fn skipped(oversized: u64) -> String {
+    match oversized {
+        0 => String::new(),
+        n => format!(", {n} skipped >{}MB", MAX_PARSE_FILE_SIZE / (1024 * 1024)),
+    }
 }
 
 #[cfg(test)]
@@ -4618,6 +4613,12 @@ mod tree_tests;
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn the_timing_line_names_files_skipped_by_size_only_when_there_are_some() {
+        assert_eq!(skipped(0), "");
+        assert_eq!(skipped(2), ", 2 skipped >8MB");
+    }
 
     /// Σ (DET), ADR-0047 §5 `det_known_answer_vectors`, the `node_hash` slice
     /// (bead `ley-line-open-10d71a`): the private leaf and internal folds

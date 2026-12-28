@@ -196,8 +196,8 @@ impl LiveDb {
     }
 
     #[cfg(test)]
-    pub(crate) fn proposals_waiting(&self) -> usize {
-        self.proposals.waiting()
+    pub(crate) fn wait_for_proposals(&self, n: usize) {
+        self.proposals.wait_for(n);
     }
 
     /// Ask the daemon's publisher to publish what has committed. Returns at

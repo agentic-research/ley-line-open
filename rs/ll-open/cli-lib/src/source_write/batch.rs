@@ -199,7 +199,6 @@ fn bring_up(
     };
     match reconcile(&scopes.concat()) {
         Ok(reconciled) => scopes.iter().map(|s| Ok(own(&reconciled, s))).collect(),
-        Err(e) if scopes.len() == 1 => vec![Err(format!("{e:#}"))],
         // What stopped one member's paths must not leave another's behind.
         Err(_) => scopes
             .iter()
@@ -373,10 +372,14 @@ impl Queue {
         }
     }
 
-    /// How many proposals wait for a batch.
+    /// Return once `n` proposals wait for a batch.
     #[cfg(test)]
-    pub(crate) fn waiting(&self) -> usize {
-        self.state.lock().waiting.len()
+    pub(crate) fn wait_for(&self, n: usize) {
+        let start = std::time::Instant::now();
+        while self.state.lock().waiting.len() < n {
+            assert!(start.elapsed().as_secs() < 30, "{n} proposals never waited");
+            std::thread::yield_now();
+        }
     }
 }
 

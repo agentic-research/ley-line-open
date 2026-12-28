@@ -146,6 +146,7 @@ fn batched(s: &Store, proposals: Vec<Proposal>) -> (Vec<Result<Landed>>, usize) 
     let mut batches = 0;
     while !waiting.is_empty() {
         let (tickets, batch): (Vec<_>, Vec<_>) = next_batch(&mut waiting).into_iter().unzip();
+        assert!(!batch.is_empty(), "a batch takes the first that waits");
         batches += 1;
         outcomes.extend(tickets.into_iter().zip(land(&s.conn, batch)));
     }
@@ -397,6 +398,23 @@ fn a_checkout_that_fails_for_one_member_is_brought_up_for_the_others() {
     assert!(checkout.as_ref().unwrap_err().contains("no index"));
 }
 
+/// Members of one tree with different checkouts each land in their own.
+#[test]
+fn a_member_with_another_checkout_does_not_share_the_pass() {
+    let s = store();
+    let dir = s.checkout.path();
+    let stored = Proposal {
+        checkout: None,
+        ..create(dir, "stored.txt")
+    };
+    let outcomes = land(&s.conn, vec![create(dir, "both.txt"), stored]);
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    let on_disk = ["both.txt", "stored.txt"].map(|p| dir.join(p).exists());
+    assert_eq!(on_disk, [true, false]);
+    let held = |p: &str| crate::tree::entry(&s.conn, p).unwrap().is_some();
+    assert!(held("both.txt") && held("stored.txt"));
+}
+
 /// A pass has one checkout and one tree root. From a member of another on,
 /// each lands after it, as it would alone: a new file is recorded under the
 /// root the pass before it left.
@@ -539,6 +557,7 @@ fn a_proposal_of_several_paths_is_taken_whole() {
     let mut batches = Vec::new();
     while !waiting.is_empty() {
         let batch: Vec<u64> = next_batch(&mut waiting).iter().map(|(t, _)| *t).collect();
+        assert!(!batch.is_empty(), "a batch takes the first that waits");
         batches.push(batch);
     }
     assert_eq!(batches, [vec![0, 3], vec![1], vec![2]]);
@@ -596,6 +615,7 @@ fn a_batch_is_bounded_in_paths_and_bytes() {
         let mut batches = Vec::new();
         while !waiting.is_empty() {
             batches.push(next_batch(&mut waiting).len());
+            assert_ne!(batches.last(), Some(&0), "it takes the first that waits");
         }
         batches
     };
@@ -629,9 +649,7 @@ fn proposals_that_wait_for_the_writer_land_together() {
             })
         })
         .collect();
-    while queue.waiting() < 8 {
-        std::thread::yield_now();
-    }
+    queue.wait_for(8);
     drop(held);
     let roots: BTreeSet<Hash> = threads.into_iter().map(|t| t.join().unwrap()).collect();
     assert_eq!(roots.len(), 1, "one pass has one root");
@@ -673,9 +691,7 @@ fn writers_of_one_file_all_land() {
                 assert_eq!(landed.checkout, Ok(None));
             });
         }
-        while queue.waiting() < 5 {
-            std::thread::yield_now();
-        }
+        queue.wait_for(5);
         drop(held);
     });
     let all = [0, 2, 4, 6, 8]
@@ -698,4 +714,5 @@ fn a_lost_leader_answers_the_proposals_it_took() {
     assert!(!state.led);
     let lost = state.outcomes.remove(&3).unwrap().unwrap_err();
     assert!(lost.is::<Lost>());
+    assert!(lost.to_string().contains("without its outcome"), "{lost}");
 }

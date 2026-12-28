@@ -623,9 +623,7 @@ mod tests {
                         ctx.observe_op(path, || ctx.propose(proposal)).is_ok()
                     });
                 }
-                while ctx.live_db.proposals_waiting() < 4 {
-                    std::thread::yield_now();
-                }
+                ctx.live_db.wait_for_proposals(4);
                 drop(held);
             })
         })

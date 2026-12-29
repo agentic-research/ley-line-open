@@ -551,9 +551,7 @@ pub fn reconcile(
             agree(rel, *held)?;
         }
         for dir in &above {
-            if crate::tree::entry(conn, dir)? == Some(Entry::Dir)
-                && index_entry(conn, dir)? != Some(Entry::Dir)
-            {
+            if index_entry(conn, dir)? != Some(Entry::Dir) {
                 set_index(conn, dir, Some(Entry::Dir))?;
             }
         }

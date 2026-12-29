@@ -185,8 +185,9 @@ impl ServedConnections {
 
     /// Name the worker process, the only peer the broker then accepts.
     /// Called once, as soon as the worker is spawned and before its request
-    /// is sent, so no guest connection can arrive first. A second call is
-    /// refused: the peer is never changed.
+    /// is sent, so no guest connection can arrive first: this returns once
+    /// the broker has admitted the worker. A second call is refused: the peer
+    /// is never changed.
     pub fn name_worker(&self, pid: u32) -> Result<(), ExecutionError> {
         if self.named.swap(true, Ordering::SeqCst) {
             return Err(ExecutionError::backend(
@@ -200,7 +201,9 @@ impl ServedConnections {
             .ok()
             .filter(|pid| *pid > 0)
             .ok_or_else(|| ExecutionError::backend(format!("{pid} is not a worker process id")))?;
-        self.broker.lock().set_peer(pid)
+        self.broker
+            .lock()
+            .set_peer(pid, crate::broker::supervisor::READY_TIMEOUT)
     }
 }
 

@@ -738,7 +738,9 @@ peer process.
 - **Peer pid.** The broker is spawned before the worker exists (S7 step 3, then step 5),
   so on the microVM tier it starts with `--await-peer`. It refuses every peer until the
   supervisor names the worker's pid once over the control pipe (`{"op":"peer"}`), and the
-  pid can never be changed.
+  pid can never be changed. The broker answers `{"event":"peer"}` once it admits the worker,
+  and the supervisor waits for that before it sends the worker its request (2026-12-29: it
+  used to go on at once, and a connection could arrive before the broker had read the name).
 - **Preflight.** A parent carrying an ACL is refused, and so is any ancestor that someone
   other than root or the daemon's uid owns, or that others can write without the sticky
   bit; either lets another user swap the parent.

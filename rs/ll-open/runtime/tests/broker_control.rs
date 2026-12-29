@@ -623,16 +623,15 @@ fn an_awaiting_broker_refuses_every_peer_until_the_supervisor_names_it() {
         back
     };
     assert!(round_trip().is_empty(), "refused before the peer is named");
-    broker.set_peer(std::process::id() as i32).unwrap();
-    // The naming is asynchronous to the next connect: retry briefly.
-    let started = Instant::now();
-    while round_trip() != b"x" {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the named peer is never admitted"
-        );
-        thread::yield_now();
-    }
+    let me = std::process::id() as i32;
+    broker.set_peer(me, Duration::from_secs(5)).unwrap();
+    assert_eq!(round_trip(), b"x", "admitted once the naming returns");
+    // Named once: the broker's refusal of another is the supervisor's error.
+    let error = broker
+        .set_peer(me + 1, Duration::from_secs(5))
+        .expect_err("the peer is named");
+    assert!(error.detail.contains("peer pid is not awaited"), "{error}");
+    assert_eq!(round_trip(), b"x", "and it changes nothing");
     assert!(broker.drain(Duration::from_secs(5)));
     assert!(broker.events().iter().any(|e| matches!(
         e,
@@ -641,6 +640,40 @@ fn an_awaiting_broker_refuses_every_peer_until_the_supervisor_names_it() {
             ..
         }
     )));
+}
+
+/// The supervisor does not take the naming for done on its own word: only
+/// the broker's report about that process ends the wait, and a broker that is
+/// silent or gone is an error.
+#[test]
+fn a_peer_is_named_only_when_the_broker_says_so() {
+    let _serial = common::serial();
+    let (_keep, dir) = channel_dir();
+    // Each reads one line, the naming. The first keeps its output open and
+    // says nothing more.
+    let script = dir.join("other");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nIFS= read -r _\nprintf '%s\\n' '{\"event\":\"peer\",\"pid\":41}'\nexec cat\n",
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let mut other = BrokerProcess::spawn(&script, PeerPid::Awaiting).expect("spawn");
+    let error = other
+        .set_peer(42, Duration::from_millis(500))
+        .expect_err("another process was admitted");
+    assert!(error.detail.contains("did not admit process 42"), "{error}");
+    assert_eq!(other.events(), [Event::Peer { pid: 41 }]);
+    let mut right = stand_in(&dir, "right", "{\"event\":\"peer\",\"pid\":42}");
+    right.set_peer(42, Duration::from_secs(30)).expect("named");
+
+    let mut gone = BrokerProcess::spawn(Path::new("/bin/true"), PeerPid::Awaiting)
+        .or_else(|_| BrokerProcess::spawn(Path::new("/usr/bin/true"), PeerPid::Awaiting))
+        .expect("spawn");
+    let error = gone
+        .set_peer(42, Duration::from_secs(30))
+        .expect_err("no broker");
+    assert!(error.detail.contains("broker"), "{error}");
 }
 
 /// A ready report is believed only about the document's own endpoints

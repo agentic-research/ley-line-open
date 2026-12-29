@@ -17,7 +17,10 @@
 //! `{"op":"peer","pid":N}` names the one process that may connect, once, when
 //! the broker was started with `--await-peer` (the microVM tier: the worker
 //! exists only after the broker, ADR-0046 S7); until then every peer is
-//! refused.
+//! refused. The broker answers `{"event":"peer","pid":N}` once it admits that
+//! process, and the supervisor waits for the answer before it lets the worker
+//! run: a connection made before the broker read the request would be refused
+//! as a stranger's.
 //!
 //! The broker also holds the read end of a lifeline pipe whose only write end
 //! the supervisor holds (`--lifeline-fd`). End-of-file on it means the
@@ -82,6 +85,10 @@ pub enum Event {
         bytes_to_target: u64,
         bytes_from_target: u64,
         open: bool,
+    },
+    /// The one process named by [`Request::Peer`] is admitted from now on.
+    Peer {
+        pid: i32,
     },
     Drained,
     /// `bound` is what the broker had bound and could not unlink itself
@@ -444,14 +451,13 @@ where
         match requests.next() {
             Some(Ok(text)) => match serde_json::from_str::<Request>(&text) {
                 Ok(Request::Drain) => break,
-                Ok(Request::Peer { pid }) => {
-                    if let Err(detail) = handle.set_peer_pid(pid) {
-                        emit(&Event::Error {
-                            detail,
-                            bound: Vec::new(),
-                        });
-                    }
-                }
+                Ok(Request::Peer { pid }) => match handle.set_peer_pid(pid) {
+                    Ok(()) => emit(&Event::Peer { pid }),
+                    Err(detail) => emit(&Event::Error {
+                        detail,
+                        bound: Vec::new(),
+                    }),
+                },
                 _ => {}
             },
             // End-of-file on the control pipe ends the run without a drain.
@@ -664,9 +670,32 @@ impl BrokerProcess {
     }
 
     /// Name the process that may connect, for a broker spawned with
-    /// [`PeerPid::Awaiting`].
-    pub fn set_peer(&mut self, pid: i32) -> Result<(), ExecutionError> {
-        self.send(&Request::Peer { pid })
+    /// [`PeerPid::Awaiting`], and wait up to `timeout` for the broker to
+    /// admit it: any connection that process makes after this returns is
+    /// relayed.
+    pub fn set_peer(&mut self, pid: i32, timeout: Duration) -> Result<(), ExecutionError> {
+        self.send(&Request::Peer { pid })?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let detail = match self.events.recv_timeout(left) {
+                Ok(Event::Peer { pid: admitted }) if admitted == pid => return Ok(()),
+                Ok(Event::Error { detail, .. }) => detail,
+                Ok(other) => {
+                    self.seen.push(other);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    format!("did not admit process {pid} within the bound")
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    format!("exited before it admitted process {pid}")
+                }
+            };
+            return Err(ExecutionError::backend(format!(
+                "connection broker: {detail}"
+            )));
+        }
     }
 
     /// Every event received so far, without waiting.

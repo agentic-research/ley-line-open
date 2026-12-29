@@ -527,10 +527,10 @@ pub fn reconcile(
     // flush (`crate::durable::commit_unsynced`).
     crate::durable::commit_unsynced(conn, || {
         // A scoped pass names a file and not the directories made for it,
-        // which the two sides hold as surely.
+        // which the two sides hold as surely while the file is there.
         let mut above = BTreeSet::new();
         let mut agree = |rel: &str, entry: Option<Entry>| -> Result<()> {
-            if scope.is_some() && entry.is_some() {
+            if entry.is_some() {
                 above.extend(crate::tree::parents(rel).map(String::from));
             }
             set_index(conn, rel, entry)
@@ -1834,6 +1834,26 @@ mod tests {
                 Some(Entry::Dir)
             );
         }
+    }
+
+    /// A store with nothing in it yet, its tables included, takes in a path
+    /// below a directory.
+    #[test]
+    fn a_scoped_pass_fills_an_empty_store() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/a.go"), A).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        let r = reconcile(&conn, dir.path(), None, Some(&["sub/a.go".to_string()])).unwrap();
+        assert_eq!(r.problems(), None);
+        assert_eq!(
+            crate::tree::entry(&conn, "sub/a.go")
+                .unwrap()
+                .unwrap()
+                .blob(),
+            Some(h(A))
+        );
+        assert_eq!(index_entry(&conn, "sub").unwrap(), Some(Entry::Dir));
     }
 
     /// Nothing is written, made, linked or removed through a link beneath

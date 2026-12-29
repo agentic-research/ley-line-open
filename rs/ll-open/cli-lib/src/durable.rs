@@ -18,7 +18,9 @@
 //!
 //! [`order`] gives that: `F_BARRIERFSYNC` on macOS, which writes the file's
 //! data and orders it before later I/O without flushing the drive's cache.
-//! Elsewhere it is `fsync(2)`, the only ordering POSIX offers.
+//! Elsewhere it is `fsync(2)`, the only ordering POSIX offers, and a flush:
+//! so a pass over many files asks for theirs together ([`order_all`]), then
+//! renames them, then orders each directory once.
 //!
 //! The rows those copies record become durable at the next `F_FULLFSYNC`:
 //! the next proposal's commit or a checkpoint. A power loss before then can
@@ -28,7 +30,9 @@
 use std::fs::File;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Write `file`'s data and order it before any later write, without
 /// flushing the drive's cache: `F_BARRIERFSYNC` on macOS, `fsync(2)`
@@ -45,6 +49,41 @@ pub fn order(file: &File, path: &Path) -> io::Result<()> {
 /// removed from it are ordered before any later write.
 pub fn order_dir(dir: &Path) -> io::Result<()> {
     order(&File::open(dir)?, dir)
+}
+
+/// How many files [`order_all`] orders at once.
+const AT_ONCE: usize = 16;
+
+/// [`order`] on each of `files`, several at once: flushes that are asked for
+/// together are served together, by the file system and by the drive. What
+/// each answered, in the order of `files`.
+pub fn order_all(files: &[(File, PathBuf)]) -> Vec<io::Result<()>> {
+    #[cfg(test)]
+    for (_, path) in files {
+        record(Event::Order(path.clone()));
+    }
+    let next = AtomicUsize::new(0);
+    let answers: Vec<OnceLock<io::Result<()>>> = files.iter().map(|_| OnceLock::new()).collect();
+    let work = || {
+        while let Some(((file, _), answer)) = {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            files.get(i).zip(answers.get(i))
+        } {
+            let _ = answer.set(barrier(file));
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..files.len().min(AT_ONCE) {
+            // One that cannot be started leaves its files to the others,
+            // and this thread takes whatever they do not.
+            let _ = std::thread::Builder::new().spawn_scoped(s, work);
+        }
+        work();
+    });
+    let answers = answers.into_iter().map(OnceLock::into_inner);
+    answers
+        .map(|answer| answer.expect("every file was taken"))
+        .collect()
 }
 
 /// Rename `from` over `to`.
@@ -151,6 +190,30 @@ mod tests {
             ]
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
+    }
+
+    #[test]
+    fn order_all_answers_for_each_file_in_its_place() {
+        let dir = TempDir::new().unwrap();
+        // More than are ordered at once, and one that cannot be.
+        let bad = AT_ONCE + 3;
+        let mut files: Vec<(File, PathBuf)> = (0..2 * AT_ONCE)
+            .map(|i| {
+                let path = dir.path().join(i.to_string());
+                (File::create(&path).unwrap(), path)
+            })
+            .collect();
+        let (_reader, writer) = std::io::pipe().unwrap();
+        files[bad].0 = File::from(std::os::fd::OwnedFd::from(writer));
+        take_events();
+        let answers = order_all(&files);
+        assert_eq!(answers.len(), files.len());
+        for (i, answer) in answers.iter().enumerate() {
+            assert_eq!(answer.is_err(), i == bad, "file {i}: {answer:?}");
+        }
+        let ordered = files.iter().map(|(_, path)| Event::Order(path.clone()));
+        assert_eq!(take_events(), ordered.collect::<Vec<_>>());
+        assert!(order_all(&[]).is_empty());
     }
 
     #[test]

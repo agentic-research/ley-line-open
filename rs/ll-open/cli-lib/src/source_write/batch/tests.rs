@@ -684,6 +684,23 @@ fn a_first_proposal_is_not_undone_by_its_checkout() {
     }
 }
 
+/// A store that is checked out nowhere keeps no record of a checkout: one
+/// made now would say that a directory had held what the store does.
+#[test]
+fn a_landing_without_a_checkout_makes_no_index_of_one() {
+    let s = store();
+    s.conn
+        .execute_batch("DROP TABLE _checkout_index; DROP TABLE _checkout_conflict;")
+        .unwrap();
+    let nowhere = Proposal {
+        checkout: None,
+        ..create(s.checkout.path(), "new.txt")
+    };
+    let landed = land(&s.conn, vec![nowhere]).pop().unwrap().unwrap();
+    assert_eq!(landed.checkout, Ok(None));
+    assert!(!crate::checkout::has_index(&s.conn).unwrap());
+}
+
 /// The queue: proposals that arrive while the writer is held land in one
 /// pass when it is free, each on its own thread with its own outcome.
 #[test]

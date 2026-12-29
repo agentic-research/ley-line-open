@@ -1121,17 +1121,23 @@ pub(crate) fn parse_written_files(
 /// bytes come from `kept` whether or not the directory holds them, and the
 /// files in `removed`, which stay out of the store whether or not it does
 /// (beads `ley-line-open-60f39f`, `ley-line-open-47fb03`). `kept` carries
-/// the stored bytes of each checkout conflict and `removed` each path the
-/// store deleted that the directory still holds, so a pass over the
-/// directory overrides neither side.
+/// the stored bytes of each file whose two sides differ (a conflict, or a
+/// file the directory refused), `dirs` each such directory, and `removed`
+/// each path the store does not hold that the directory still does, so a
+/// pass over the directory overrides neither side.
 pub(crate) fn parse_checkout(
     conn: &Connection,
     source: &Path,
     lang_filter: Option<&str>,
     scope: Option<&[String]>,
     kept: &BTreeMap<String, Vec<u8>>,
+    dirs: BTreeSet<String>,
     removed: &BTreeSet<String>,
 ) -> Result<ParseResult> {
+    let edits = TreeEdits {
+        mkdirs: dirs,
+        ..TreeEdits::default()
+    };
     parse_into_conn_with(
         conn,
         source,
@@ -1140,7 +1146,7 @@ pub(crate) fn parse_checkout(
         Some(InMemory::Written {
             files: kept,
             removed,
-            edits: &TreeEdits::default(),
+            edits: &edits,
         }),
     )?
     .into_result()
@@ -1230,11 +1236,12 @@ fn parse_into_conn_with(
         // Pre-size to scope.len(): we may filter out vanished paths but
         // never grow beyond that bound.
         let mut v: Vec<PathBuf> = Vec::with_capacity(scope.len());
+        let mut on_disk = crate::walk::Entries::new(source);
         for rel in scope {
             let abs = source.join(rel);
             // A symlink on disk is stored by the tree sync, never parsed
             // through to its target (ADR-0045 T3).
-            let regular_file = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_file());
+            let regular_file = matches!(on_disk.at(rel), Ok(Some(m)) if m.is_file());
             if !removed(rel) && (regular_file || written_bytes(rel).is_some()) {
                 v.push(abs);
             }
@@ -1714,6 +1721,19 @@ fn parse_into_conn_with(
     // exactly what it did before: total CPU-wall spent in each phase.
     let mut parse_elapsed = std::time::Duration::ZERO;
 
+    // Canonicalize so `_source.path` matches the LSP-derived file:// URI
+    // (lsp_pass.rs canonicalizes before constructing the URI). Without this,
+    // on macOS `/tmp` vs `/private/tmp` and elsewhere any symlink-rooted path
+    // produces a path mismatch in `lookup_referrer_node_id` — every lookup
+    // misses, every `_lsp_refs.referrer_node_id` is NULL (be6136). The root
+    // alone: no entry lies beneath a link (`crate::walk::Entries`), and what
+    // the directory has at a written file's path may be the entry the write
+    // replaces, whose own path a link would give (bead `ley-line-open-b2e687`).
+    // A root that cannot be resolved (a tree in memory) is recorded as given.
+    let root = source
+        .canonicalize()
+        .unwrap_or_else(|_| source.to_path_buf());
+
     let parse_chunk = |chunk: &[FileToParse]| -> Vec<Result<ParsedFile>> {
         chunk
             .par_iter()
@@ -1732,16 +1752,7 @@ fn parse_into_conn_with(
                     bail!("binary file (null byte in first 8KB): {rel}");
                 }
 
-                // Canonicalize so `_source.path` matches the LSP-derived
-                // file:// URI (lsp_pass.rs canonicalizes before constructing
-                // the URI). Without this, on macOS `/tmp` vs `/private/tmp`
-                // and elsewhere any symlink-rooted path produces a path
-                // mismatch in `lookup_referrer_node_id` — every lookup
-                // misses, every `_lsp_refs.referrer_node_id` is NULL
-                // (be6136). Fall back to the original path if canonicalize
-                // fails (e.g. broken symlink), preserving prior behavior.
-                let canon = abs_path.canonicalize().unwrap_or_else(|_| abs_path.clone());
-                let abs_str = canon.to_string_lossy().to_string();
+                let abs_str = root.join(rel).to_string_lossy().to_string();
                 // `content` is MOVED here — this worker has no further use for it,
                 // and handing over the original allocation is what lets the bytes
                 // reach `source_blobs.blob_bytes` without a copy

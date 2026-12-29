@@ -320,13 +320,38 @@ pub fn reconcile(
     let mut materialize: Vec<(String, Entry)> = Vec::new();
     let mut remove: Vec<String> = Vec::new();
     let mut conflicts = Vec::new();
+    let mut unmaterialized = Vec::new();
+    let mut kept_out = BTreeSet::new();
+    // The file the store put above `rel` since the two last agreed, if any.
+    let file_above = |rel: &str| -> Result<Option<String>> {
+        for above in crate::tree::parents(rel) {
+            let (held, indexed) = match scope {
+                None => (stored.get(above).copied(), index.get(above).copied()),
+                Some(_) if crate::tree::exists(conn) => {
+                    (crate::tree::entry(conn, above)?, index_entry(conn, above)?)
+                }
+                Some(_) => (None, None),
+            };
+            if matches!(held, Some(Entry::File { .. })) && held != indexed {
+                return Ok(Some(above.to_string()));
+            }
+        }
+        Ok(None)
+    };
     let mut hashed = 0usize;
+    let mut on_disk = crate::walk::Entries::new(dir);
     for rel in &paths {
         if !inside(rel) {
             continue;
         }
         let abs = dir.join(rel);
-        let meta = std::fs::symlink_metadata(&abs).ok();
+        let meta = match on_disk.at(rel) {
+            Ok(meta) => meta,
+            Err(e) => {
+                log::warn!("checkout: skip '{rel}': cannot read it: {e}");
+                continue;
+            }
+        };
         // A socket, a fifo or a device is not part of the checkout.
         if let Some(m) = &meta
             && !(m.is_file() || m.is_dir() || m.file_type().is_symlink())
@@ -337,11 +362,19 @@ pub fn reconcile(
         let held = stored.get(rel).copied();
         // A file whose mode and stat match the store's record of it holds
         // the stored entry; an entry new to both the store and the index is
-        // ingested unread.
+        // ingested unread, except beneath a path the store has since made a
+        // file: taking it in would put a directory in that file's place.
         let disk = match (&meta, held, indexed) {
             (None, _, _) => None,
             (Some(_), None, None) => {
-                ingest.push(rel.clone());
+                match file_above(rel)? {
+                    None => ingest.push(rel.clone()),
+                    Some(file) => {
+                        kept_out.insert(rel.clone());
+                        unmaterialized
+                            .push((rel.clone(), format!("the store holds '{file}' as a file")));
+                    }
+                }
                 continue;
             }
             (Some(m), _, _) if m.is_dir() => Some(Entry::Dir),
@@ -402,8 +435,6 @@ pub fn reconcile(
     let mut materialized = Vec::new();
     let mut advanced: Vec<(String, Option<Entry>)> = Vec::new();
     let mut removed = Vec::new();
-    let mut unmaterialized = Vec::new();
-    let mut kept_out = BTreeSet::new();
     remove.sort();
     for rel in remove.into_iter().rev() {
         match remove_from(dir, &rel) {
@@ -419,6 +450,8 @@ pub fn reconcile(
         }
     }
     removed.reverse();
+    // What the store keeps through the parse, whatever the directory holds.
+    let mut keeps: Vec<(String, Option<Entry>)> = Vec::new();
     for (rel, held) in materialize {
         match materialize_entry(conn, dir, &rel, held) {
             Ok(()) => {
@@ -427,24 +460,42 @@ pub fn reconcile(
             }
             Err(e) => {
                 log::warn!("checkout: '{rel}' was not written to the source directory: {e:#}");
+                // Bytes the store cannot give back are not there to keep.
+                let readable = match held {
+                    Entry::File { blob: held, .. } => blob(conn, &rel, held).is_ok(),
+                    Entry::Dir => true,
+                };
+                if readable {
+                    keeps.push((rel.clone(), Some(held)));
+                }
                 unmaterialized.push((rel, format!("{e:#}")));
             }
         }
     }
 
-    // A conflict keeps the store's side through the parse: a file's bytes
-    // (its mode stays the store's), or its deletion. A directory the store
-    // holds stays in the store while the directory side is reported.
-    let mut kept = BTreeMap::new();
+    // A conflict, and an entry the directory refused, keep the store's side
+    // through the parse: a file's bytes (its mode stays the store's), a
+    // directory, or a deletion. An accepted write is never undone by the
+    // directory's older entry.
     for c in &conflicts {
         log::warn!("checkout conflict: {c}");
-        match c.stored {
-            Some(Entry::File { blob: stored, .. }) => {
-                kept.insert(c.path.clone(), blob(conn, &c.path, stored)?);
+        keeps.push((c.path.clone(), c.stored));
+    }
+    let mut kept = BTreeMap::new();
+    let mut kept_dirs = BTreeSet::new();
+    for (rel, held) in keeps {
+        match held {
+            Some(Entry::File { blob: held, .. }) => {
+                let bytes = blob(conn, &rel, held)?;
+                kept.insert(rel, bytes);
             }
-            Some(Entry::Dir) => {}
+            // Whatever is there in the directory is not read.
+            Some(Entry::Dir) => {
+                kept_out.insert(rel.clone());
+                kept_dirs.insert(rel);
+            }
             None => {
-                kept_out.insert(c.path.clone());
+                kept_out.insert(rel);
             }
         }
     }
@@ -455,6 +506,7 @@ pub fn reconcile(
             lang_filter,
             None,
             &kept,
+            kept_dirs,
             &kept_out,
         )?),
         Some(_) if !ingest.is_empty() => Some(crate::cmd_parse::parse_checkout(
@@ -463,6 +515,7 @@ pub fn reconcile(
             lang_filter,
             Some(&ingest),
             &kept,
+            kept_dirs,
             &kept_out,
         )?),
         Some(_) => None,
@@ -473,8 +526,17 @@ pub fn reconcile(
     // behind, which the next reconcile converges. So this commit does not
     // flush (`crate::durable::commit_unsynced`).
     crate::durable::commit_unsynced(conn, || {
+        // A scoped pass names a file and not the directories made for it,
+        // which the two sides hold as surely.
+        let mut above = BTreeSet::new();
+        let mut agree = |rel: &str, entry: Option<Entry>| -> Result<()> {
+            if scope.is_some() && entry.is_some() {
+                above.extend(crate::tree::parents(rel).map(String::from));
+            }
+            set_index(conn, rel, entry)
+        };
         for (rel, entry) in &advanced {
-            set_index(conn, rel, *entry)?;
+            agree(rel, *entry)?;
         }
         // An ingested path's index is what the parse stored from the directory.
         for rel in &ingest {
@@ -483,10 +545,17 @@ pub fn reconcile(
             } else {
                 None
             };
-            set_index(conn, rel, now)?;
+            agree(rel, now)?;
         }
         for (rel, held) in &converge {
-            set_index(conn, rel, *held)?;
+            agree(rel, *held)?;
+        }
+        for dir in &above {
+            if crate::tree::entry(conn, dir)? == Some(Entry::Dir)
+                && index_entry(conn, dir)? != Some(Entry::Dir)
+            {
+                set_index(conn, dir, Some(Entry::Dir))?;
+            }
         }
         match scope {
             None => {
@@ -614,7 +683,17 @@ fn write_file(dir: &Path, rel: &str, bytes: &[u8], mode: Option<Mode>) -> Result
 
 /// Write the store's `entry` at `rel` under `dir` (ADR-0045 T7): a file
 /// with its bytes and permissions, a symlink to its target, or a directory.
+///
+/// What is there of another kind goes first, and was the entry the store
+/// replaced ([`Action::Materialize`]): a directory is never made through a
+/// link, nor a file renamed over a directory. A directory that still holds
+/// something the store does not is kept, and is an error.
 fn materialize_entry(conn: &Connection, dir: &Path, rel: &str, entry: Entry) -> Result<()> {
+    if let Ok(there) = std::fs::symlink_metadata(dir.join(rel))
+        && there.is_dir() != (entry == Entry::Dir)
+    {
+        remove_from(dir, rel)?;
+    }
     match entry {
         Entry::Dir => make_dir(dir, rel),
         Entry::File {
@@ -678,10 +757,18 @@ pub fn link_into(dir: &Path, rel: &str, target: &[u8]) -> Result<()> {
     linked.with_context(|| format!("link '{rel}' in {}", dir.display()))
 }
 
-/// `dir.join(rel)`, refused when `rel` is not a plain relative path.
+/// `dir.join(rel)`, refused when `rel` is not a plain relative path, or lies
+/// beneath a link: what is there is the link's target's, inside the
+/// directory or out of it, and not `rel`'s (`crate::walk::Entries`).
 fn checked_target(dir: &Path, rel: &str, verb: &str) -> Result<PathBuf> {
     if !inside(rel) {
         bail!("refusing to {verb} '{rel}': not a path inside the source directory");
+    }
+    for above in crate::tree::parents(rel) {
+        let link = std::fs::symlink_metadata(dir.join(above)).is_ok_and(|m| m.is_symlink());
+        if link {
+            bail!("refusing to {verb} '{rel}': '{above}' is a link, and may lead outside");
+        }
     }
     Ok(dir.join(rel))
 }
@@ -726,10 +813,7 @@ fn existing_parent(dir: &Path, rel: &str, path: &Path, verb: &str) -> Result<Pat
 /// is not a plain relative path or its directory resolves outside `dir` (a
 /// symlink out of the tree).
 pub fn remove_from(dir: &Path, rel: &str) -> Result<()> {
-    if !inside(rel) {
-        bail!("refusing to remove '{rel}': not a path inside the source directory");
-    }
-    let target = dir.join(rel);
+    let target = checked_target(dir, rel, "remove")?;
     let parent = target
         .parent()
         .with_context(|| format!("refusing to remove '{rel}': it names no directory"))?;
@@ -1541,6 +1625,290 @@ mod tests {
         assert_eq!(indexed(&c, "big.go"), Some(h(&big)));
         let d = crate::tree::diagnostic(&c.conn, "big.go").unwrap().unwrap();
         assert!(!d.projected, "{d:?}");
+    }
+
+    /// An entry the store replaced by one of another kind is replaced in the
+    /// directory: a file by a directory, a directory by a file, and a link to
+    /// a directory by a directory, whose files must not land in the link's
+    /// target.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_changes_kind_is_replaced() {
+        let c = checkout(&[("a.go", A), ("pkg/a.go", A), ("pkg/b.go", B)]);
+        let land = |writes: Vec<Proposed>, whole: bool| {
+            let paths: Vec<String> = writes.iter().map(|w| w.path.clone()).collect();
+            propose(&c.conn, &Grant::Whole, writes).unwrap();
+            let paths = (!whole).then_some(&paths[..]);
+            reconcile(&c.conn, &c.src, None, paths).unwrap()
+        };
+        for whole in [false, true] {
+            let link = Proposed::write_mode("link", Base::Absent, "pkg".into(), Mode::Symlink);
+            assert_eq!(land(vec![link], whole).problems(), None);
+            let r = land(
+                vec![
+                    Proposed::delete("link", Base::Any),
+                    Proposed::create("link/a.go", A2.into()),
+                    Proposed::delete("a.go", Base::Any),
+                    Proposed::create("a.go/deep/b.go", B.into()),
+                ],
+                whole,
+            );
+            assert_eq!(r.problems(), None);
+            assert_eq!(
+                disk(&c, "pkg/a.go").as_deref(),
+                Some(A),
+                "the link's target"
+            );
+            assert_eq!(disk(&c, "link/a.go").as_deref(), Some(A2));
+            assert_eq!(disk(&c, "a.go/deep/b.go").as_deref(), Some(B));
+            // The store recorded it at its own path, though the link was
+            // still there when it was parsed.
+            let recorded: String = c
+                .conn
+                .query_row("SELECT path FROM _source WHERE id = 'link/a.go'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let root = c.src.canonicalize().unwrap();
+            assert_eq!(Path::new(&recorded), root.join("link/a.go"));
+
+            // Back, and the other way round. A directory that holds a file
+            // the store does not is kept, and said so, until it is empty.
+            let mine = c.src.join("a.go/deep/.git");
+            std::fs::create_dir(&mine).unwrap();
+            let paths = ["a.go", "a.go/deep", "a.go/deep/b.go", "link", "link/a.go"];
+            let paths = paths.map(String::from);
+            let gone = vec![
+                Proposed::delete("a.go/deep/b.go", Base::Any),
+                Proposed::rmdir("a.go/deep"),
+                Proposed::rmdir("a.go"),
+                Proposed::delete("link/a.go", Base::Any),
+                Proposed::rmdir("link"),
+            ];
+            propose(&c.conn, &Grant::Whole, gone).unwrap();
+            let back = Proposed::create("a.go", A.into());
+            propose(&c.conn, &Grant::Whole, vec![back]).unwrap();
+            let scope = (!whole).then_some(&paths[..]);
+            let why = reconcile(&c.conn, &c.src, None, scope).unwrap().problems();
+            let why = why.unwrap();
+            assert!(why.contains("'a.go'"), "{why}");
+            assert!(mine.is_dir());
+            std::fs::remove_dir(&mine).unwrap();
+            let r = reconcile(&c.conn, &c.src, None, scope).unwrap();
+            assert_eq!(r.problems(), None);
+            assert_eq!(disk(&c, "a.go").as_deref(), Some(A));
+            assert!(std::fs::symlink_metadata(c.src.join("link")).is_err());
+            assert_eq!(stored(&c, "pkg/a.go"), Some(h(A)));
+        }
+        let quiet = reconcile(&c.conn, &c.src, None, None).unwrap();
+        assert!(quiet.problems().is_none() && quiet.materialized.is_empty());
+    }
+
+    /// What the directory could not be given stays in the store, through a
+    /// whole pass as through a scoped one, and lands once it can.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_the_directory_refuses_stays_in_the_store() {
+        use std::os::unix::fs::PermissionsExt;
+        for whole in [false, true] {
+            let c = checkout(&[("sub/a.go", A), ("b.go", B)]);
+            let writable = |yes: bool| {
+                let mode = if yes { 0o755 } else { 0o555 };
+                std::fs::set_permissions(c.src.join("sub"), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+            };
+            let writes = vec![
+                Proposed::write("sub/a.go", Base::Any, A2.into()),
+                Proposed::create("sub/new.go", B2.into()),
+                Proposed::mkdir("sub/dir"),
+            ];
+            let scope: Vec<String> = writes.iter().map(|w| w.path.clone()).collect();
+            propose(&c.conn, &Grant::Whole, writes).unwrap();
+            writable(false);
+            if std::fs::write(c.src.join("sub/probe"), "").is_ok() {
+                writable(true);
+                eprintln!("SKIPPED (NOT a pass): this user writes to a read-only directory");
+                return;
+            }
+            let scope = (!whole).then_some(&scope[..]);
+            for _ in 0..2 {
+                let r = reconcile(&c.conn, &c.src, None, scope).unwrap();
+                assert_eq!(r.unmaterialized.len(), 3, "whole {whole}: {r:?}");
+                assert_eq!(stored(&c, "sub/a.go"), Some(h(A2)), "whole {whole}: {r:?}");
+                assert_eq!(stored(&c, "sub/new.go"), Some(h(B2)), "whole {whole}");
+                assert_eq!(
+                    crate::tree::entry(&c.conn, "sub/dir").unwrap(),
+                    Some(Entry::Dir)
+                );
+            }
+            writable(true);
+            let r = reconcile(&c.conn, &c.src, None, scope).unwrap();
+            assert_eq!(r.problems(), None);
+            assert_eq!(disk(&c, "sub/a.go").as_deref(), Some(A2));
+            assert_eq!(disk(&c, "sub/new.go").as_deref(), Some(B2));
+            assert!(c.src.join("sub/dir").is_dir());
+        }
+    }
+
+    /// The store made a directory a file, and the reverse, while the
+    /// directory holds something of its own there: each side keeps what it
+    /// has, both are named, and neither pass puts one in the other's place.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_of_each_kind_at_one_path_keeps_both_sides() {
+        for whole in [false, true] {
+            let c = checkout(&[("pkg/a.go", A), ("b.go", B)]);
+            let writes = vec![
+                Proposed::delete("pkg/a.go", Base::Any),
+                Proposed::rmdir("pkg"),
+                Proposed::delete("b.go", Base::Any),
+                Proposed::create("b.go/new.go", B2.into()),
+            ];
+            propose(&c.conn, &Grant::Whole, writes).unwrap();
+            let file = Proposed::create("pkg", "a file\n".into());
+            propose(&c.conn, &Grant::Whole, vec![file]).unwrap();
+            std::fs::write(c.src.join("pkg/mine.go"), A3).unwrap();
+            std::fs::create_dir(c.src.join("pkg/own")).unwrap();
+            std::fs::write(c.src.join("b.go"), A3).unwrap();
+            let held = crate::tree::entries(&c.conn).unwrap();
+            let scope = [
+                "b.go",
+                "b.go/new.go",
+                "pkg",
+                "pkg/a.go",
+                "pkg/mine.go",
+                "pkg/own",
+            ];
+            let scope = scope.map(String::from);
+            let scope = (!whole).then_some(&scope[..]);
+            for _ in 0..2 {
+                let r = reconcile(&c.conn, &c.src, None, scope).unwrap();
+                let why = r.problems().unwrap();
+                for named in ["'pkg'", "'pkg/mine.go'", "'pkg/own'", "'b.go'"] {
+                    assert!(why.contains(named), "whole {whole}: {named}: {why}");
+                }
+                assert!(why.contains("the store holds 'pkg' as a file"), "{why}");
+                let now = crate::tree::entries(&c.conn).unwrap();
+                assert_eq!(now, held, "whole {whole}: {r:?}");
+                assert_eq!(disk(&c, "pkg/mine.go").as_deref(), Some(A3));
+                assert_eq!(disk(&c, "b.go").as_deref(), Some(A3));
+                let projected: Vec<String> = c
+                    .conn
+                    .prepare("SELECT id FROM _source ORDER BY id")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert_eq!(projected, ["b.go/new.go"], "whole {whole}: {r:?}");
+            }
+            // The author clears the way: the store's side lands.
+            std::fs::remove_dir_all(c.src.join("pkg")).unwrap();
+            std::fs::remove_file(c.src.join("b.go")).unwrap();
+            for rel in ["pkg", "b.go", "b.go/new.go"] {
+                set_index(&c.conn, rel, None).unwrap();
+            }
+            let r = reconcile(&c.conn, &c.src, None, scope).unwrap();
+            assert_eq!(r.problems(), None, "whole {whole}");
+            assert_eq!(disk(&c, "pkg").as_deref(), Some("a file\n"));
+            assert_eq!(disk(&c, "b.go/new.go").as_deref(), Some(B2));
+        }
+    }
+
+    /// A new file directly beneath a file the directory made a directory is
+    /// the directory's change, and is taken in.
+    #[test]
+    fn a_file_the_directory_made_a_directory_takes_its_files_in() {
+        for whole in [false, true] {
+            let c = checkout(&[("b.go", B)]);
+            std::fs::remove_file(c.src.join("b.go")).unwrap();
+            std::fs::create_dir(c.src.join("b.go")).unwrap();
+            std::fs::write(c.src.join("b.go/a.go"), A).unwrap();
+            let scope = ["b.go", "b.go/a.go"].map(String::from);
+            let scope = (!whole).then_some(&scope[..]);
+            let r = reconcile(&c.conn, &c.src, None, scope).unwrap();
+            assert_eq!(r.problems(), None, "whole {whole}: {r:?}");
+            assert_eq!(stored(&c, "b.go/a.go"), Some(h(A)), "whole {whole}");
+            assert_eq!(
+                crate::tree::entry(&c.conn, "b.go").unwrap(),
+                Some(Entry::Dir)
+            );
+        }
+    }
+
+    /// Nothing is written, made, linked or removed through a link beneath
+    /// the directory, wherever it leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_beneath_a_link_is_refused_by_every_verb() {
+        let c = checkout(&[("other/a.go", A)]);
+        std::os::unix::fs::symlink("other", c.src.join("pkg")).unwrap();
+        let refused = [
+            write_into(&c.src, "pkg/a.go", A2.as_bytes()),
+            make_dir(&c.src, "pkg/deep/dir"),
+            link_into(&c.src, "pkg/l", b"a.go"),
+            remove_from(&c.src, "pkg/a.go"),
+        ];
+        for (verb, r) in ["write", "make", "link", "remove"].iter().zip(refused) {
+            let why = format!("{:#}", r.unwrap_err());
+            assert!(why.contains(&format!("refusing to {verb}")), "{why}");
+            assert!(why.contains("'pkg' is a link"), "{why}");
+        }
+        let left: Vec<_> = std::fs::read_dir(c.src.join("other")).unwrap().collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(disk(&c, "other/a.go").as_deref(), Some(A));
+    }
+
+    /// The same change made in the directory reaches the store the same way
+    /// from a scoped pass as from a whole one: the paths beneath an entry
+    /// that is no longer a directory are gone. A proposal to one of them is a
+    /// conflict, and is not written through the link that is there now.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_replaced_on_disk_takes_its_paths_with_it() {
+        for whole in [false, true] {
+            for link in [false, true] {
+                let c = checkout(&[("pkg/a.go", A), ("pkg/b.go", B), ("other/a.go", A)]);
+                let new = Proposed::write("pkg/a.go", Base::Any, A2.into());
+                propose(&c.conn, &Grant::Whole, vec![new]).unwrap();
+                std::fs::remove_dir_all(c.src.join("pkg")).unwrap();
+                if link {
+                    std::os::unix::fs::symlink("other", c.src.join("pkg")).unwrap();
+                } else {
+                    std::fs::write(c.src.join("pkg"), "a file\n").unwrap();
+                }
+                let scope: Vec<String> = ["pkg", "pkg/a.go", "pkg/b.go"].map(String::from).into();
+                let paths = (!whole).then_some(&scope[..]);
+                let r = reconcile(&c.conn, &c.src, None, paths).unwrap();
+                let said = format!("whole {whole}, link {link}: {r:?}");
+                assert_eq!(r.conflicts.len(), 1, "{said}");
+                assert_eq!(r.conflicts[0].path, "pkg/a.go", "{said}");
+                assert_eq!(r.conflicts[0].disk, None, "{said}");
+                assert_eq!(disk(&c, "other/a.go").as_deref(), Some(A), "{said}");
+                assert_eq!(stored(&c, "pkg/b.go"), None, "{said}");
+
+                // The author takes the deletion: the store follows the disk.
+                propose(
+                    &c.conn,
+                    &Grant::Whole,
+                    vec![Proposed::delete("pkg/a.go", Base::Any)],
+                )
+                .unwrap();
+                let r = reconcile(&c.conn, &c.src, None, paths).unwrap();
+                let said = format!("whole {whole}, link {link}: {r:?}");
+                assert_eq!(r.problems(), None, "{said}");
+                let held = crate::tree::entries(&c.conn).unwrap();
+                let held: Vec<&str> = held.keys().map(String::as_str).collect();
+                assert_eq!(held, ["other", "other/a.go", "pkg"], "{said}");
+                assert!(
+                    matches!(
+                        crate::tree::entry(&c.conn, "pkg").unwrap(),
+                        Some(Entry::File { mode, .. }) if (mode == Mode::Symlink) == link
+                    ),
+                    "{said}"
+                );
+            }
+        }
     }
 
     /// ADR-0045 T7: the checkout carries modes, symlinks and directories in

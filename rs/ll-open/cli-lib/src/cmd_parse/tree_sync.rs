@@ -132,11 +132,15 @@ pub(super) fn sync(
                 }
             }
             for dir in &walked.dirs {
-                seen.insert(rel_of(source, dir), Seen::Dir);
+                let rel = rel_of(source, dir);
+                if !removes(&rel) {
+                    seen.insert(rel, Seen::Dir);
+                }
             }
         }
         Reach::Tree => {}
         Reach::Paths(paths) => {
+            let mut on_disk = crate::walk::Entries::new(source);
             for rel in paths {
                 if removes(rel) {
                     seen.insert(rel.clone(), Seen::Gone);
@@ -146,14 +150,14 @@ pub(super) fn sync(
                     continue; // taken from memory below
                 }
                 let abs = source.join(rel);
-                match std::fs::symlink_metadata(&abs) {
-                    Ok(m) if m.file_type().is_symlink() => {
+                match on_disk.at(rel) {
+                    Ok(Some(m)) if m.file_type().is_symlink() => {
                         seen.insert(rel.clone(), Seen::Disk { abs, symlink: true });
                     }
-                    Ok(m) if m.is_dir() => {
+                    Ok(Some(m)) if m.is_dir() => {
                         seen.insert(rel.clone(), Seen::Dir);
                     }
-                    Ok(m) if m.is_file() => {
+                    Ok(Some(m)) if m.is_file() => {
                         seen.insert(
                             rel.clone(),
                             Seen::Disk {
@@ -162,11 +166,9 @@ pub(super) fn sync(
                             },
                         );
                     }
-                    // A socket, a fifo or a device is no tree entry.
+                    // Nothing, or a socket, a fifo or a device, which is no
+                    // tree entry.
                     Ok(_) => {
-                        seen.insert(rel.clone(), Seen::Gone);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         seen.insert(rel.clone(), Seen::Gone);
                     }
                     Err(e) => log::warn!("tree: skip '{rel}': {e}"),

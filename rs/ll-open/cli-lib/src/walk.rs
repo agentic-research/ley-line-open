@@ -17,6 +17,8 @@
 //! delegate here so the walk policy lives in exactly one place.
 
 use anyhow::{Context, Result};
+use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::cmd_parse::is_bloat_dir;
@@ -84,6 +86,52 @@ pub fn walk_tree(root: &Path) -> Result<Walked> {
     Ok(walked)
 }
 
+/// The entries of a directory by path, as [`walk_tree`] would list them,
+/// excludes aside: what a pass over named paths reads in place of a walk, so
+/// the two agree about a path. For one pass: it remembers which directories
+/// are links.
+pub struct Entries<'a> {
+    root: &'a Path,
+    links: HashMap<String, bool>,
+}
+
+impl<'a> Entries<'a> {
+    pub fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            links: HashMap::new(),
+        }
+    }
+
+    /// The metadata of the entry at `rel`, a link's own and not its
+    /// target's. `None` where there is nothing, and beneath a file or a
+    /// link: the walk descends into neither, and a path beneath a link is
+    /// its target's under another name.
+    pub fn at(&mut self, rel: &str) -> std::io::Result<Option<std::fs::Metadata>> {
+        let meta = match std::fs::symlink_metadata(self.root.join(rel)) {
+            Ok(meta) => meta,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        for dir in crate::tree::parents(rel) {
+            let link = match self.links.get(dir) {
+                Some(link) => *link,
+                None => {
+                    let link = std::fs::symlink_metadata(self.root.join(dir))?.is_symlink();
+                    self.links.insert(dir.to_string(), link);
+                    link
+                }
+            };
+            if link {
+                return Ok(None);
+            }
+        }
+        Ok(Some(meta))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +157,45 @@ mod tests {
         assert_eq!(rel(&w.files), ["README.md", "sub/a.go"]);
         assert_eq!(rel(&w.symlinks), ["link"]);
         assert_eq!(rel(&w.dirs), ["empty", "sub", "sub/deeper"]);
+    }
+
+    /// A path is what the walk lists there, and nothing where the walk does
+    /// not go: beneath a link, however deep, and beneath a file.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_by_path_is_the_one_the_walk_lists() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        std::fs::create_dir_all(root.join("sub/deeper")).unwrap();
+        std::fs::write(root.join("sub/deeper/a.go"), "package a\n").unwrap();
+        std::os::unix::fs::symlink("sub", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("nowhere", root.join("sub/broken")).unwrap();
+        let w = walk_tree(root).unwrap();
+        let mut entries = Entries::new(root);
+        // Twice: what it remembers answers as what it reads.
+        for _ in 0..2 {
+            for (listed, is) in [
+                (&w.files, std::fs::Metadata::is_file as fn(&_) -> bool),
+                (&w.dirs, std::fs::Metadata::is_dir),
+                (&w.symlinks, std::fs::Metadata::is_symlink),
+            ] {
+                assert!(!listed.is_empty());
+                for path in listed {
+                    let rel = path.strip_prefix(root).unwrap().to_str().unwrap();
+                    assert!(is(&entries.at(rel).unwrap().unwrap()), "{rel}");
+                }
+            }
+            for rel in [
+                "gone",
+                "gone/too",
+                "link/deeper",
+                "link/deeper/a.go",
+                "sub/deeper/a.go/x",
+            ] {
+                assert!(entries.at(rel).unwrap().is_none(), "{rel}");
+            }
+        }
+        // What cannot be read is an error, not an absence.
+        assert!(entries.at(&"n".repeat(5000)).is_err());
     }
 }

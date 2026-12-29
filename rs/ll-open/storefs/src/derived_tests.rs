@@ -132,6 +132,19 @@ fn build_output_under_target_and_node_modules_is_never_a_proposal() {
     assert!(scratch(&f).join("target/debug/app").is_file());
 }
 
+/// What a mount asks to know which requests wait for the store (ADR-0050
+/// W4): build output does not.
+#[test]
+fn a_change_of_build_output_lands_nothing() {
+    let (f, _parent) = derived_fixture(64 * MIB);
+    let debug = mkdir_p(&f, "target/debug");
+    write_new(&f, debug, "app", "binary bytes").unwrap();
+    assert!(!f.fs.lands_name(ROOT_INODE, b"target"));
+    assert!(!f.fs.lands_name(debug, b"app"));
+    assert!(f.fs.lands_name(ROOT_INODE, b"a.go"));
+    assert!(!f.fs.lands_name(u64::MAX, b"app"), "no such directory");
+}
+
 #[test]
 fn an_authored_file_still_lands_beside_derived_ones() {
     let (f, _parent) = derived_fixture(64 * MIB);

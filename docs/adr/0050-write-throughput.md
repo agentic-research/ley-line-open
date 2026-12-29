@@ -1,6 +1,7 @@
 # ADR-0050 — Write throughput: touch only what changed, batch what waits, accept before projecting
 
-**Status:** Proposed (2026-12-26). W1, W2 and W3 are built; W4 is not.
+**Status:** Proposed (2026-12-26). W1, W2, W3 and the host half of W4 are built; the guest half of W4
+is not.
 **Bead:** `ley-line-open-18bfdd` (group commit). Related: `b6c7ce` (parse after the reply), `98d0c3`
 (one durable append), `b18099` and `be495a` (cost gates), `bf80bd` (the share's hop)
 **Amends:** ADR-0042 P1 (a proposal may share its transaction), ADR-0041 (what a publish waits for),
@@ -189,9 +190,9 @@ commit durably. The projection is derived from those rows (ADR-0045), so it foll
   paths in `_projection_behind`, a table private to the daemon. Whatever commits or rolls back, or
   crashes, the two agree.
 - **Every parse pass takes in what is owed** and empties the table in its own transaction, whatever
-  else it is for. It is over every owed path, also one whose bytes it has from elsewhere. `derived_from` and the head move only with a pass, so they are never stamped over a
-  projection that is behind. Several writes are one pass; bytes written and replaced in between are
-  never parsed.
+  else it is for. It is over every owed path, also one whose bytes it has from elsewhere.
+  `derived_from` and the head move only with a pass, so they are never stamped over a projection that
+  is behind. Several writes are one pass; bytes written and replaced in between are never parsed.
 - **The read barrier.** An operation that reads the projection reads one snapshot. If that snapshot is
   behind, it takes the writer, runs the pass and reads again before anything more is accepted. So it
   sees every write accepted before it arrived, and a stream of writes cannot put it off for ever. A
@@ -239,14 +240,59 @@ flush costs more, or through a guest.
 
 ### W4 — Requests overlap
 
-- **Host FUSE:** FLUSH and FSYNC answer from a worker, so the session loop reads the next request.
-  fuser's replies can be sent from another thread.
-- **Guest share:** the frame carries a request number, the daemon answers from a small pool and the
-  worker completes requests in any order. The share's wire belongs to one release, so this breaks no
-  consumer. It needs a patch to the vendored libkrun device, and the hypervisor gate.
+A FUSE mount and a guest's share answered one request at a time, so W2 never saw two saves from one.
+
+- **Host FUSE (built):** a request that lands something is answered from one of 16 workers, so the
+  session thread reads the next one. Those are FLUSH and FSYNC of a file with staged bytes, RENAME,
+  UNLINK, MKDIR, RMDIR, SYMLINK, and a mode or size set by path. The rest are answered at once, as
+  before: reads, WRITE (staged), the FLUSH of a file only read, and build output, which never waits
+  for the store.
+- **Which requests may overlap is `StoreFs`'s rule, not the mount's** (`storefs/src/claims.rs`). Each
+  asks what a path is and then acts on the answer, so each claims its paths and waits for the
+  requests before it that claimed one of them. Two looks at a path never wait for each other; a
+  RENAME or RMDIR claims everything under its paths too. Claims are granted in the order they were
+  made, so none waits for ever and no two wait for each other. The host's NFS mount needed the rule
+  already: its server runs each request as a task of its own on the daemon's runtime. A read of a
+  path that is being changed still waits on the session thread, and so does what comes behind it.
+- **A batch shares its checkout's flushes.** One pass wrote its files one by one, each with a flush of
+  its bytes and one of its directory where the platform has no cheaper barrier (Linux), so a batch of
+  32 flushed 65 times. It now stages every file, flushes them together, renames them and orders each
+  directory once. The rule is as it was: bytes before the rename, the rename before the index row
+  (`durable.rs`).
+- **Guest share (not built):** the frame carries a request number, the daemon answers from a small pool
+  and the worker completes requests in any order. The share's wire belongs to one release, so this
+  breaks no consumer. It needs a patch to the vendored libkrun device, and the hypervisor gate.
 
 This turns parallel work inside one mount (a formatter, `make -j`, several agents) into batches for
 W2. Operations on one handle stay ordered by the handle's lock.
+
+**One change a program can see.** A file made and opened a second time before its first save has two
+writers. The second save was dropped and answered as done. It is now merged with the first or
+answered `ESTALE`, as two edits of any other file are.
+
+Measured through a real FUSE mount on Linux (release build, the machine above, a 200-file store with
+its checkout, the median of 7 runs, and of 3 with the slower flush). Each writer saves 8 files in a
+directory of its own: create, write, `fsync`, close; or the same under another name, then a rename.
+Both columns share the checkout's flushes. The disk here is virtual and its flush costs almost nothing,
+so the last two columns add 5 ms to each `fsync` to show what a disk with a real one gains.
+
+| Writers | Save | One at a time | Overlapping | One at a time, slow flush | Overlapping, slow flush |
+|---|---|---|---|---|---|
+| 1 | create | 16 ms | 23 ms | 199 ms | 188 ms |
+| 8 | create | 88 ms | 52 ms | 1.24 s | 0.33 s |
+| 32 | create | 372 ms | 142 ms | 4.74 s | 0.67 s |
+| 1 | rename | 34 ms | 46 ms | 349 ms | 349 ms |
+| 8 | rename | 204 ms | 118 ms | 2.39 s | 0.65 s |
+| 32 | rename | 733 ms | 303 ms | 9.49 s | 1.33 s |
+
+A lone writer gains nothing. Where the flush is nearly free it pays about 1 ms a file for waking a second
+thread, on this virtual machine; the runs vary by as much. Not measured on macOS, whose host mount is
+NFS by default.
+
+**What a lone write still costs.** On Linux it flushes three times: the store's log, the file in the
+checkout and that file's directory. macOS orders the last two with a barrier and flushes once. Taking
+Linux to one would mean an index that trails the checkout and a rule for what a start does with a file
+the crash left half written. Not proposed here.
 
 ## Order
 
@@ -254,8 +300,8 @@ W2. Operations on one handle stay ordered by the handle's lock.
 |---|---|---|
 | W1 (built) | every write, a lone writer included | nothing |
 | W2 (built) | several runs, NFS, socket clients | W1, so that a batch is not paying for the repository either |
-| W3 | every mount write, a lone writer included | W2's batching of the projection |
-| W4 | parallel writers in one mount | W2; the guest half needs Apple silicon to test |
+| W3 (built) | every mount write, a lone writer included | W2's batching of the projection |
+| W4 (host half built) | parallel writers in one mount | W2; the guest half needs Apple silicon to test |
 
 Each step lands alone, with its before and after numbers at two store sizes.
 
@@ -280,7 +326,8 @@ keep the rule, and decide with W3's numbers in hand.
 | W3b | an accepted write survives | kill the daemon between acceptance and projection: the bytes are there and the projection catches up before the first query (`behind/tests.rs`) |
 | W3c | the arena is whole | no published image has a `derived_from` that differs from its `_tree` root, whatever is accepted while it is made (`behind/tests.rs`) |
 | W3d | accepting first changes only when | property test: random proposals, some projected late, by a reader or by a restart, end with the rows, root, checkout and outcomes of the same proposals projected one by one, whatever is done to the source directory meanwhile, and with the rows of a cold parse (`behind/tests.rs`) |
-| W4a | overlap changes no outcome | the two-writer mount tests pass with replies held and released in any order |
+| W4a | overlap changes no outcome | every pair of a save, rename, removal, creation, read and listing, the first stopped before or after its proposal lands while the second is asked: both answers and everything asked after them are those of one of the two orders (`storefs/src/overlap_tests.rs`) |
+| W4b | a change that waits keeps no other request waiting | through the kernel, four changes that each wait for the other three all land, with reads and a listing answered in between (`storefs/tests/host_mount.rs`) |
 | — | no consumer changes | the wire fixtures, `consumer_fixture_test.go` and the projection ABI tests pass unedited |
 
 ## Prior art

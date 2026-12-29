@@ -57,6 +57,8 @@ fuse = ["mount", "dep:fuser"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# A test stops a query partway (`progress_handler`).
+rusqlite = { workspace = true, features = ["hooks"] }
 # A daemon context's event router spawns its dispatch loop on a runtime.
 tokio = { workspace = true, features = ["rt", "macros"] }
 # The share tests build a DaemonContext as the shipped daemon does, and the

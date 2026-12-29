@@ -36,7 +36,15 @@
 //!
 //! A created file lives in this filesystem's session from CREATE until its
 //! first FLUSH lands it (or UNLINK drops it); every name a guest can make is
-//! a name the store holds.
+//! a name the store holds. A second open of it before then reads what the
+//! session holds. Once either has landed, the other's edit is one made from
+//! what it read: merged, or `ESTALE`.
+//!
+//! **Requests may overlap** (ADR-0050 W4). A caller may ask from as many
+//! threads as it likes; what each is answered, and what they leave, is as if
+//! they had come one after the other. A request claims the paths it looks at
+//! or changes for as long as it takes (`claims.rs`), so it waits only for
+//! others on the same paths. What an open holds has a lock of its own.
 //!
 //! **Read freshness** (ADR-0044 V3): nothing can tell the guest a path
 //! changed, so every OPEN reaches the store and reads the current blob, a
@@ -57,7 +65,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use leyline_cli_lib::daemon::db_pool::LiveDb;
@@ -66,9 +74,10 @@ use leyline_cli_lib::source_write::batch::{self, Landed, Precheck, Proposal};
 use leyline_cli_lib::source_write::{self, Accepted, Base, Change, Grant, Mode, Proposed, Refusal};
 use leyline_cli_lib::tree::{self as store_tree, Entry as StoreEntry};
 use leyline_core::Hash;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension};
 
+mod claims;
 pub mod daemon;
 mod derived;
 #[cfg(feature = "mount")]
@@ -78,12 +87,15 @@ pub use daemon::{DaemonShares, scope_for};
 pub use derived::{DEFAULT_LIMIT as DEFAULT_SCRATCH_LIMIT, Derived};
 pub use share::StoreShare;
 
+use claims::{Claim, Claims, Use};
 use derived::{Scratch, ScratchHandle, ScratchStat, builtin_derived, errno_of};
 
 #[cfg(test)]
 mod daemon_tests;
 #[cfg(test)]
 mod derived_tests;
+#[cfg(test)]
+mod overlap_tests;
 #[cfg(test)]
 mod share_tests;
 #[cfg(test)]
@@ -421,12 +433,34 @@ pub struct SetAttr {
     pub gid: Option<u32>,
 }
 
-/// One open: what it read (its base: a blob, or [`Base::Absent`] for a file
-/// the store does not hold yet), the bytes it serves and stages, and
-/// whether those bytes are still to be proposed.
+/// One open file: the path it has now, and what the open holds.
+struct Open {
+    /// A RENAME changes it, holding the claim on the path it was. Apart from
+    /// what the open holds, whose lock is held while a save waits for the
+    /// store: a RENAME asks every open file for its path.
+    path: Mutex<String>,
+    handle: Mutex<Handle>,
+}
+
+impl Open {
+    fn path(&self) -> String {
+        self.path.lock().clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Handle> {
+        self.handle.lock()
+    }
+}
+
+/// What one open holds: what it read (its base: a blob, or [`Base::Absent`]
+/// for a file the store does not hold yet), the bytes it serves and stages,
+/// and whether those bytes are still to be proposed.
 struct Handle {
-    path: String,
     base: Base,
+    /// The file it opened, when that had not landed, and the bytes it read
+    /// from it: what its edits were made from if another handle lands the
+    /// file first. Only while `base` is [`Base::Absent`].
+    new: Option<(NewFile, Vec<u8>)>,
     /// The blobs this handle served or landed before `base`, since its
     /// client last read after a refusal ([`StoreFs::settle`]). The host NFS
     /// mount has no OPEN and one client serves every process on the host,
@@ -519,13 +553,24 @@ impl Reads {
 /// What this session holds that the store does not yet.
 #[derive(Default)]
 struct Session {
-    /// Files created here and not landed yet, with their bytes (empty from
-    /// CREATE). A file leaves when its first FLUSH lands it, when UNLINK
-    /// drops it, or when RENAME lands it under its new name.
-    pending: BTreeMap<String, Vec<u8>>,
-    /// A mode a `chmod` by path gave a pending file, landed with it.
-    pending_modes: BTreeMap<String, Mode>,
+    /// Files created here and not landed yet. A file leaves when its first
+    /// FLUSH lands it, when UNLINK drops it, or when RENAME lands it under
+    /// its new name.
+    pending: BTreeMap<String, Pending>,
 }
+
+/// A file created here and not landed yet.
+struct Pending {
+    /// Its bytes: empty from CREATE.
+    bytes: Vec<u8>,
+    /// A mode a `chmod` by path gave it, landed with it.
+    mode: Option<Mode>,
+    file: NewFile,
+}
+
+/// One file a CREATE made, whatever its name becomes: whether a FLUSH has
+/// landed it. A later CREATE of the same name makes another.
+type NewFile = Arc<AtomicBool>;
 
 /// Inode numbers, stable per path for the life of the [`StoreFs`]; a
 /// RENAME carries the inode to the new path.
@@ -658,8 +703,11 @@ pub struct StoreFs<S> {
     options: Options,
     clock: Arc<dyn Clock>,
     inodes: Mutex<Inodes>,
-    handles: Mutex<HashMap<u64, Arc<Mutex<Handle>>>>,
+    handles: Mutex<HashMap<u64, Arc<Open>>>,
     next_handle: AtomicU64,
+    /// Which requests may be answered at once ([`Claims`]). Taken before a
+    /// handle's lock, never while one is held.
+    claims: Claims,
     /// Never held across a store call.
     session: Mutex<Session>,
     /// Never held across a store call.
@@ -700,6 +748,7 @@ impl<S: Store> StoreFs<S> {
             }),
             handles: Mutex::new(HashMap::new()),
             next_handle: AtomicU64::new(1),
+            claims: Claims::default(),
             session: Mutex::new(Session::default()),
             scratch: Mutex::new(None),
             scratch_handles: Mutex::new(HashMap::new()),
@@ -719,7 +768,7 @@ impl<S: Store> StoreFs<S> {
 
     /// LOOKUP: the entry `name` names in the directory `parent`.
     pub fn lookup(&self, parent: u64, name: &[u8]) -> Result<Entry, Errno> {
-        let path = self.child(parent, name)?;
+        let (path, _claim) = self.claim_child(parent, name, Use::Look)?;
         let entry = self.entry(&path)?;
         self.tell(&entry.attr);
         Ok(entry)
@@ -727,8 +776,13 @@ impl<S: Store> StoreFs<S> {
 
     /// GETATTR. With a handle, the size is the bytes that handle serves.
     pub fn getattr(&self, inode: u64, handle: Option<u64>) -> Result<(Attr, Duration), Errno> {
-        let path = self.path_of(inode)?;
-        let mut attr = self.attr(&path)?;
+        let (path, _claim) = self.claim_node(inode, Use::Look)?;
+        self.getattr_of(&path, handle)
+    }
+
+    /// [`StoreFs::getattr`] of a claimed path.
+    fn getattr_of(&self, path: &str, handle: Option<u64>) -> Result<(Attr, Duration), Errno> {
+        let mut attr = self.attr(path)?;
         if let Some(open) = handle.and_then(|h| self.handle(h).ok()) {
             attr.size = open.lock().bytes.len() as u64;
         } else if let Some(open) = handle.and_then(|h| self.scratch_handle(h)) {
@@ -736,7 +790,7 @@ impl<S: Store> StoreFs<S> {
             attr.size = stat.size;
         }
         self.tell(&attr);
-        Ok((attr, self.timeout(&path)))
+        Ok((attr, self.timeout(path)))
     }
 
     /// Record the size a reply tells the guest a file has.
@@ -766,6 +820,7 @@ impl<S: Store> StoreFs<S> {
             children.into_iter().enumerate().skip(offset as usize)
         {
             let path = join(&dir, &name);
+            let _claim = self.claims.claim(vec![(path.clone(), Use::Look)]);
             if in_scratch {
                 let Some(stat) = self.scratch_stat(&path)? else {
                     continue;
@@ -849,7 +904,7 @@ impl<S: Store> StoreFs<S> {
     /// OPEN always reaches the store, so every open reads the current blob
     /// (fresh at open). See [`Opened`] for the page-cache flags.
     pub fn open(&self, inode: u64, flags: u32) -> Result<Opened, Errno> {
-        let path = self.path_of(inode)?;
+        let (path, _claim) = self.claim_node(inode, Use::Look)?;
         if self.attr(&path)?.kind == Kind::Directory {
             return Err(Errno::EISDIR);
         }
@@ -872,6 +927,14 @@ impl<S: Store> StoreFs<S> {
             });
         }
         let (base, mut bytes) = self.held(&path)?.ok_or(Errno::ENOENT)?;
+        let new = match &base {
+            Base::Absent => {
+                let session = self.session.lock();
+                let pending = session.pending.get(&path).ok_or(Errno::ENOENT)?;
+                Some((Arc::clone(&pending.file), bytes.clone()))
+            }
+            _ => None,
+        };
         let truncate = writable && flags & open_flags::O_TRUNC != 0;
         if truncate {
             bytes.clear();
@@ -891,16 +954,19 @@ impl<S: Store> StoreFs<S> {
                 told.is_some_and(|size| size != bytes.len() as u64),
             )
         };
-        let handle = self.new_handle(Handle {
+        let handle = self.new_handle(
             path,
-            base,
-            earlier: Reads::new(),
-            bytes,
-            mode: None,
-            dirty: truncate,
-            writable,
-            append: flags & open_flags::O_APPEND != 0,
-        });
+            Handle {
+                base,
+                new,
+                earlier: Reads::new(),
+                bytes,
+                mode: None,
+                dirty: truncate,
+                writable,
+                append: flags & open_flags::O_APPEND != 0,
+            },
+        );
         // The guest bounds a cached read by the size it was last told; the
         // OPEN reply carries none. Serving another size, reads bypass the
         // cache so they reach the whole blob.
@@ -973,7 +1039,7 @@ impl<S: Store> StoreFs<S> {
             return self.write_scratch(&open, offset, data);
         }
         let open = self.handle(handle)?;
-        let mut open = open.lock();
+        let (path, _claim, mut open) = self.claim_open(&open, Use::Look);
         if !open.writable {
             return Err(Errno::EBADF);
         }
@@ -984,17 +1050,17 @@ impl<S: Store> StoreFs<S> {
         }
         let write = match open.mode {
             Some(mode) => {
-                Proposed::write_mode(open.path.as_str(), open.base.clone(), bytes.clone(), mode)
+                Proposed::write_mode(path.as_str(), open.base.clone(), bytes.clone(), mode)
             }
-            None => Proposed::write(open.path.as_str(), open.base.clone(), bytes.clone()),
+            None => Proposed::write(path.as_str(), open.base.clone(), bytes.clone()),
         };
         self.store
             .with_read(|conn| {
                 source_write::check(conn, &self.scope.propose, vec![write])?;
-                agree(conn, &open.path, &open.base, &open.earlier, &bytes)
+                agree(conn, &path, &open.base, &open.earlier, &bytes)
             })
             .map_err(|e| {
-                log::info!("write to '{}' refused: {e:#}", open.path);
+                log::info!("write to '{}' refused: {e:#}", path);
                 errno_for(&e)
             })?;
         open.bytes = bytes;
@@ -1019,12 +1085,12 @@ impl<S: Store> StoreFs<S> {
             return Ok(());
         }
         let open = self.handle(handle)?;
-        let mut open = open.lock();
+        let (path, _claim, mut open) = self.claim_open(&open, Use::Look);
         if open.dirty {
             return Ok(());
         }
         open.earlier.reread = true;
-        let (base, bytes) = self.held(&open.path)?.ok_or(Errno::ENOENT)?;
+        let (base, bytes) = self.held(&path)?.ok_or(Errno::ENOENT)?;
         if base != open.base {
             if let Base::Blob(served) = open.base {
                 open.earlier.remember(served, &base);
@@ -1095,6 +1161,30 @@ impl<S: Store> StoreFs<S> {
         self.commit(handle)
     }
 
+    /// Whether a FLUSH or FSYNC of `handle` has something to land, or waits
+    /// for one that has: what a mount answers apart from the requests after
+    /// it (ADR-0050 W4). Most closes are of files only read, and land
+    /// nothing.
+    pub fn lands(&self, handle: u64) -> bool {
+        self.handle(handle)
+            .is_ok_and(|open| open.handle.try_lock().is_none_or(|open| open.dirty))
+    }
+
+    /// [`StoreFs::lands`] of a SETATTR: with a handle the size and the mode
+    /// are staged on it, and the rest changes nothing.
+    pub fn lands_attr(&self, handle: Option<u64>, set: &SetAttr) -> bool {
+        handle.is_none() && (set.size.is_some() || set.mode.is_some())
+    }
+
+    /// [`StoreFs::lands`] of a RENAME, UNLINK or RMDIR of `name` in
+    /// `parent`: build output changes in the scratch directory, and waits for
+    /// nothing.
+    pub fn lands_name(&self, parent: u64, name: &[u8]) -> bool {
+        self.named(parent, name)
+            .and_then(|path| self.scratch_stat(&path))
+            .is_ok_and(|stat| stat.is_none())
+    }
+
     /// RELEASE: drops the handle and any bytes no FLUSH landed.
     pub fn release(&self, handle: u64) {
         self.handles.lock().remove(&handle);
@@ -1131,13 +1221,13 @@ impl<S: Store> StoreFs<S> {
         handle: Option<u64>,
         set: SetAttr,
     ) -> Result<(Attr, Duration), Errno> {
-        let path = self.path_of(inode)?;
+        let (path, _claim) = self.claim_node(inode, Use::Change)?;
         if set.uid.is_some() || set.gid.is_some() {
             return Err(Errno::EPERM);
         }
         if let Located::Scratch(stat) = self.whereis(&path)? {
             self.setattr_scratch(&path, stat, handle, &set)?;
-            return self.getattr(inode, handle);
+            return self.getattr_of(&path, handle);
         }
         if let Some(bits) = set.mode {
             self.set_mode(&path, handle, bits)?;
@@ -1166,7 +1256,7 @@ impl<S: Store> StoreFs<S> {
                 }
             }
         }
-        self.getattr(inode, handle)
+        self.getattr_of(&path, handle)
     }
 
     /// A SETATTR of a derived path: its permission bits and size, set on the
@@ -1245,10 +1335,9 @@ impl<S: Store> StoreFs<S> {
                 self.propose(vec![Proposed::write_mode(path, base, bytes, mode)])?;
             }
             _ => {
-                self.session
-                    .lock()
-                    .pending_modes
-                    .insert(path.to_string(), mode);
+                if let Some(pending) = self.session.lock().pending.get_mut(path) {
+                    pending.mode = Some(mode);
+                }
                 self.touch(path);
             }
         }
@@ -1260,7 +1349,7 @@ impl<S: Store> StoreFs<S> {
     /// symlink mode (ADR-0045 T4). `EEXIST` when the name exists, `EACCES`
     /// outside the proposal scope.
     pub fn symlink(&self, parent: u64, name: &[u8], target: &[u8]) -> Result<Entry, Errno> {
-        let path = self.child(parent, name)?;
+        let (path, _claim) = self.claim_child(parent, name, Use::Change)?;
         if !matches!(self.whereis(&path)?, Located::Absent) {
             return Err(Errno::EEXIST);
         }
@@ -1291,7 +1380,7 @@ impl<S: Store> StoreFs<S> {
 
     /// READLINK: a symbolic link's target. `EINVAL` for anything else.
     pub fn readlink(&self, inode: u64) -> Result<Vec<u8>, Errno> {
-        let path = self.path_of(inode)?;
+        let (path, _claim) = self.claim_node(inode, Use::Look)?;
         if self.attr(&path)?.kind != Kind::Symlink {
             return Err(Errno::EINVAL);
         }
@@ -1308,7 +1397,7 @@ impl<S: Store> StoreFs<S> {
     /// created the path first. `EEXIST` when the name exists, `EACCES`
     /// outside the proposal scope.
     pub fn create(&self, parent: u64, name: &[u8], flags: u32) -> Result<(Entry, u64), Errno> {
-        let path = self.child(parent, name)?;
+        let (path, _claim) = self.claim_child(parent, name, Use::Change)?;
         if !matches!(self.whereis(&path)?, Located::Absent) {
             return Err(Errno::EEXIST);
         }
@@ -1327,18 +1416,27 @@ impl<S: Store> StoreFs<S> {
             self.tell(&entry.attr);
             return Ok((entry, handle));
         }
-        self.session.lock().pending.insert(path.clone(), Vec::new());
-        self.touch(&path);
-        let handle = self.new_handle(Handle {
-            path: path.clone(),
-            base: Base::Absent,
-            earlier: Reads::new(),
+        let file = NewFile::default();
+        let pending = Pending {
             bytes: Vec::new(),
             mode: None,
-            dirty: true,
-            writable: flags & open_flags::O_ACCMODE != open_flags::O_RDONLY,
-            append: flags & open_flags::O_APPEND != 0,
-        });
+            file: Arc::clone(&file),
+        };
+        self.session.lock().pending.insert(path.clone(), pending);
+        self.touch(&path);
+        let handle = self.new_handle(
+            path.clone(),
+            Handle {
+                base: Base::Absent,
+                new: Some((file, Vec::new())),
+                earlier: Reads::new(),
+                bytes: Vec::new(),
+                mode: None,
+                dirty: true,
+                writable: flags & open_flags::O_ACCMODE != open_flags::O_RDONLY,
+                append: flags & open_flags::O_APPEND != 0,
+            },
+        );
         let entry = self.entry(&path)?;
         self.tell(&entry.attr);
         Ok((entry, handle))
@@ -1347,7 +1445,7 @@ impl<S: Store> StoreFs<S> {
     /// MKDIR: a directory, proposed (ADR-0045 T4). `EEXIST` when the name
     /// exists, `EACCES` when the scope may propose no path under it.
     pub fn mkdir(&self, parent: u64, name: &[u8]) -> Result<Entry, Errno> {
-        let path = self.child(parent, name)?;
+        let (path, _claim) = self.claim_child(parent, name, Use::Change)?;
         if !matches!(self.whereis(&path)?, Located::Absent) {
             return Err(Errno::EEXIST);
         }
@@ -1373,7 +1471,7 @@ impl<S: Store> StoreFs<S> {
     /// in the store too (ADR-0045 T1), until RMDIR. `EISDIR` on a
     /// directory, `EACCES` outside the proposal scope.
     pub fn unlink(&self, parent: u64, name: &[u8]) -> Result<(), Errno> {
-        let path = self.child(parent, name)?;
+        let (path, _claim) = self.claim_child(parent, name, Use::Change)?;
         let in_scratch = match self.whereis(&path)? {
             Located::Absent => return Err(Errno::ENOENT),
             Located::Stored(Stat {
@@ -1403,10 +1501,7 @@ impl<S: Store> StoreFs<S> {
                 self.propose(vec![Proposed::delete(path.as_str(), base)])?;
             }
             _ => {
-                let mut session = self.session.lock();
-                session.pending.remove(&path);
-                session.pending_modes.remove(&path);
-                drop(session);
+                self.session.lock().pending.remove(&path);
                 self.touch(&path);
             }
         }
@@ -1417,7 +1512,7 @@ impl<S: Store> StoreFs<S> {
     /// `ENOTEMPTY` when a file or directory is under it, `ENOTDIR` on a
     /// file, `EACCES` when the scope may propose no path under it.
     pub fn rmdir(&self, parent: u64, name: &[u8]) -> Result<(), Errno> {
-        let path = self.child(parent, name)?;
+        let (path, _claim) = self.claim_child(parent, name, Use::ChangeTree)?;
         let in_scratch = match self.whereis(&path)? {
             Located::Absent => return Err(Errno::ENOENT),
             Located::Stored(Stat {
@@ -1481,8 +1576,7 @@ impl<S: Store> StoreFs<S> {
         if flags & !rename_flags::RENAME_NOREPLACE != 0 {
             return Err(Errno::EINVAL);
         }
-        let from = self.child(olddir, oldname)?;
-        let to = self.child(newdir, newname)?;
+        let (from, to, _claim) = self.claim_move((olddir, oldname), (newdir, newname))?;
         let (kind, from_derived) = match self.whereis(&from)? {
             Located::Absent => return Err(Errno::ENOENT),
             Located::Stored(stat) => (stat.kind, false),
@@ -1568,11 +1662,7 @@ impl<S: Store> StoreFs<S> {
         };
         // The proposal's grant check answers `EACCES` outside the scope.
         self.propose(vec![Proposed::write_mode(to, target_base, bytes, mode)])?;
-        {
-            let mut session = self.session.lock();
-            session.pending.remove(to);
-            session.pending_modes.remove(to);
-        }
+        self.session.lock().pending.remove(to);
         scratch.unlink(from).map_err(|e| errno_of(&e))
     }
 
@@ -1588,16 +1678,8 @@ impl<S: Store> StoreFs<S> {
             return Err(Errno::EACCES);
         }
         let (base, bytes) = self.held(from)?.ok_or(Errno::ENOENT)?;
-        let mode = match self.served(from)?.and_then(|s| s.mode) {
-            Some(mode) => mode,
-            None => self
-                .session
-                .lock()
-                .pending_modes
-                .get(from)
-                .copied()
-                .unwrap_or(Mode::Regular),
-        };
+        let mode = self.served(from)?.and_then(|s| s.mode);
+        let mode = mode.unwrap_or(Mode::Regular);
         let scratch = self.scratch()?;
         if target.is_some() {
             scratch.unlink(to).map_err(|e| errno_of(&e))?;
@@ -1627,10 +1709,7 @@ impl<S: Store> StoreFs<S> {
                 }
             }
             _ => {
-                let mut session = self.session.lock();
-                session.pending.remove(from);
-                session.pending_modes.remove(from);
-                drop(session);
+                self.session.lock().pending.remove(from);
                 self.touch(from);
             }
         }
@@ -1679,19 +1758,14 @@ impl<S: Store> StoreFs<S> {
                 .collect();
             for path in pending {
                 let moved = format!("{to}{}", &path[from.len()..]);
-                if let Some(bytes) = session.pending.remove(&path) {
-                    session.pending.insert(moved.clone(), bytes);
-                }
-                if let Some(mode) = session.pending_modes.remove(&path) {
-                    session.pending_modes.insert(moved, mode);
+                if let Some(file) = session.pending.remove(&path) {
+                    session.pending.insert(moved, file);
                 }
             }
         }
-        for open in self.handles.lock().values() {
-            let mut open = open.lock();
-            if open.path.starts_with(&prefix) {
-                open.path = format!("{to}{}", &open.path[from.len()..]);
-            }
+        for open in self.opened(|path| path.starts_with(&prefix)) {
+            let mut path = open.path.lock();
+            *path = format!("{to}{}", &path[from.len()..]);
         }
         Ok(())
     }
@@ -1705,16 +1779,8 @@ impl<S: Store> StoreFs<S> {
         let stored = matches!(base, Base::Blob(_));
         // The proposal's grant check answers `EACCES` for a path outside
         // the proposal scope at either end.
-        let mode = match self.served(from)?.and_then(|s| s.mode) {
-            Some(mode) => mode,
-            None => self
-                .session
-                .lock()
-                .pending_modes
-                .get(from)
-                .copied()
-                .unwrap_or(Mode::Regular),
-        };
+        let mode = self.served(from)?.and_then(|s| s.mode);
+        let mode = mode.unwrap_or(Mode::Regular);
         let target_base = match self.held(to)? {
             Some((blob @ Base::Blob(_), _)) => blob,
             _ => Base::Absent,
@@ -1725,29 +1791,29 @@ impl<S: Store> StoreFs<S> {
         }
         writes.push(Proposed::write_mode(to, target_base, bytes, mode));
         let accepted = self.propose(writes)?;
-        {
+        let new = {
             let mut session = self.session.lock();
-            for path in [from, to] {
-                session.pending.remove(path);
-                session.pending_modes.remove(path);
-            }
-        }
+            session.pending.remove(to);
+            session.pending.remove(from).map(|pending| pending.file)
+        };
         // The proposal names `from` only when the store held it.
         if !stored {
             self.touch(from);
         }
         let moved = landed(&accepted, to)?;
-        for open in self.handles.lock().values() {
+        for open in self.opened(|path| path == from) {
+            *open.path.lock() = to.to_string();
+            // A handle's base is what it read, wherever the file now is:
+            // taking the moved blob for it would hide what another writer
+            // changed since. A file that had not landed has one only now,
+            // and a handle on one removed before it landed still has none.
             let mut open = open.lock();
-            if open.path == from {
-                open.path = to.to_string();
-                // A handle's base is what it read, wherever the file now
-                // is: taking the moved blob for it would hide what another
-                // writer changed since. A file that had not landed has one
-                // only now.
-                if open.base == Base::Absent {
-                    open.base = moved.clone();
-                }
+            let opened = open.new.as_ref().map(|(file, _)| file);
+            if let (Some(new), Some(opened)) = (&new, opened)
+                && Arc::ptr_eq(new, opened)
+            {
+                open.base = moved.clone();
+                open.new = None;
             }
         }
         Ok(())
@@ -1772,17 +1838,20 @@ impl<S: Store> StoreFs<S> {
             return Ok(());
         }
         let open = self.handle(handle)?;
-        let mut open = open.lock();
+        if !open.lock().dirty {
+            return Ok(());
+        }
+        let (path, _claim, mut open) = self.claim_open(&open, Use::Change);
         if !open.dirty {
             return Ok(());
         }
-        let (base, merged) = self.land(
-            &open.path,
-            open.base.clone(),
-            &open.earlier,
-            open.bytes.clone(),
-            open.mode,
-        )?;
+        let Some(read) = self.read_from(&path, &open)? else {
+            open.dirty = false;
+            open.mode = None;
+            return Ok(());
+        };
+        let (base, merged) =
+            self.land(&path, read, &open.earlier, open.bytes.clone(), open.mode)?;
         let base = match merged {
             Some(merged) if open.earlier.reread => {
                 open.bytes = merged;
@@ -1801,6 +1870,7 @@ impl<S: Store> StoreFs<S> {
         // A reread handle keeps the base the save replaced: one NFS client
         // serves every process on the host, and another may still hold it.
         let replaced = std::mem::replace(&mut open.base, base);
+        open.new = None;
         let landed = open.base.clone();
         open.earlier.landed(&replaced, &landed);
         open.mode = None;
@@ -1808,15 +1878,39 @@ impl<S: Store> StoreFs<S> {
         Ok(())
     }
 
+    /// What the edits of `open`, on `path`, were made from, for the store to
+    /// check them against. A file that had not landed when it was opened is
+    /// still not there ([`Base::Absent`]), or has landed through another
+    /// handle: then it is the bytes this one read, so the two are merged or
+    /// refused as two edits of any file are. `None` when it was removed or
+    /// replaced before it landed: no name reaches it, and its bytes go with
+    /// it.
+    fn read_from(&self, path: &str, open: &Handle) -> Result<Option<Base>, Errno> {
+        let Some((file, read)) = open.new.as_ref().filter(|_| open.base == Base::Absent) else {
+            return Ok(Some(open.base.clone()));
+        };
+        let here = |pending: &Pending| Arc::ptr_eq(&pending.file, file);
+        if self.session.lock().pending.get(path).is_some_and(here) {
+            return Ok(Some(Base::Absent));
+        }
+        if !file.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        self.store
+            .with_write(|conn| store_tree::store_blob(conn, read))
+            .map(|blob| Some(Base::Blob(blob)))
+            .map_err(|e| errno_for(&e))
+    }
+
     /// Land `bytes` (with `mode`, when set) at `path` against `base`,
     /// answering the base a later write is checked against and, when the
     /// store merged them with another writer's change, the merged bytes. A
     /// blob base is a replace. A file not landed yet ([`Base::Absent`])
     /// takes the bytes in the session (what a later open or rename of it
-    /// carries) and is proposed as a create; one unlinked since it was
-    /// created lands nothing. `earlier` are the handle's earlier reads
-    /// ([`Handle::earlier`]): the bytes must mean the same against each of
-    /// them as against `base`, decided under the writer with the proposal.
+    /// carries) and is proposed as a create. `earlier` are the handle's
+    /// earlier reads ([`Handle::earlier`]): the bytes must mean the same
+    /// against each of them as against `base`, decided under the writer with
+    /// the proposal.
     fn land(
         &self,
         path: &str,
@@ -1828,11 +1922,9 @@ impl<S: Store> StoreFs<S> {
         let mut mode = mode;
         if base == Base::Absent {
             let mut session = self.session.lock();
-            let Some(held) = session.pending.get_mut(path) else {
-                return Ok((Base::Absent, None));
-            };
-            held.clone_from(&bytes);
-            mode = mode.or_else(|| session.pending_modes.get(path).copied());
+            let pending = session.pending.get_mut(path).ok_or(Errno::EIO)?;
+            pending.bytes.clone_from(&bytes);
+            mode = mode.or(pending.mode);
         }
         let precheck: Precheck = {
             let (base, earlier) = (base.clone(), earlier.clone());
@@ -1848,10 +1940,8 @@ impl<S: Store> StoreFs<S> {
             None => Proposed::write(path, base, bytes),
         };
         let accepted = self.propose_after(vec![write], Some(precheck))?;
-        {
-            let mut session = self.session.lock();
-            session.pending.remove(path);
-            session.pending_modes.remove(path);
+        if let Some(pending) = self.session.lock().pending.remove(path) {
+            pending.file.store(true, Ordering::Release);
         }
         let landed = landed(&accepted, path)?;
         let merged = match (&landed, accepted.merged.contains(path)) {
@@ -1990,10 +2080,38 @@ impl<S: Store> StoreFs<S> {
         Ok(stat)
     }
 
-    fn new_handle(&self, handle: Handle) -> u64 {
+    fn new_handle(&self, path: String, handle: Handle) -> u64 {
         let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.handles.lock().insert(id, Arc::new(Mutex::new(handle)));
+        let open = Open {
+            path: Mutex::new(path),
+            handle: Mutex::new(handle),
+        };
+        self.handles.lock().insert(id, Arc::new(open));
         id
+    }
+
+    /// The files open now on the paths `on` answers for.
+    fn opened(&self, on: impl Fn(&str) -> bool) -> Vec<Arc<Open>> {
+        let handles = self.handles.lock();
+        let opened = handles.values().filter(|open| on(&open.path.lock()));
+        opened.cloned().collect()
+    }
+
+    /// The path of `open`, claimed for `used`, and what it holds. The claim
+    /// comes before the lock: a RENAME holds its claim while it takes the
+    /// lock of each file open on the path.
+    fn claim_open<'a>(
+        &'a self,
+        open: &'a Open,
+        used: Use,
+    ) -> (String, Claim<'a>, MutexGuard<'a, Handle>) {
+        loop {
+            let path = open.path();
+            let claim = self.claims.claim(vec![(path.clone(), used)]);
+            if open.path() == path {
+                return (path, claim, open.lock());
+            }
+        }
     }
 
     /// What `path` holds: the stored blob, or a file this session created
@@ -2007,7 +2125,7 @@ impl<S: Store> StoreFs<S> {
             .lock()
             .pending
             .get(path)
-            .map(|bytes| (Base::Absent, bytes.clone())))
+            .map(|pending| (Base::Absent, pending.bytes.clone())))
     }
 
     /// The path `name` names in the directory `parent`. `ENOENT` for an
@@ -2019,6 +2137,60 @@ impl<S: Store> StoreFs<S> {
             return Err(Errno::ENOENT);
         }
         Ok(join(&dir, name))
+    }
+
+    /// [`StoreFs::child`], claimed for `used`: what the request learns of the
+    /// path stays so until the claim is dropped. The directory is asked for
+    /// under the claim, since it may move or go before it is granted.
+    fn claim_child(
+        &self,
+        parent: u64,
+        name: &[u8],
+        used: Use,
+    ) -> Result<(String, Claim<'_>), Errno> {
+        loop {
+            let named = self.named(parent, name)?;
+            let claim = self.claims.claim(vec![(named.clone(), used)]);
+            let path = self.child(parent, name)?;
+            if path == named {
+                return Ok((path, claim));
+            }
+        }
+    }
+
+    /// Both ends of a rename, claimed at once with what is under them.
+    fn claim_move(
+        &self,
+        from: (u64, &[u8]),
+        to: (u64, &[u8]),
+    ) -> Result<(String, String, Claim<'_>), Errno> {
+        loop {
+            let named = [self.named(from.0, from.1)?, self.named(to.0, to.1)?];
+            let spans = named.iter().map(|p| (p.clone(), Use::ChangeTree));
+            let claim = self.claims.claim(spans.collect());
+            let paths = [self.child(from.0, from.1)?, self.child(to.0, to.1)?];
+            if paths == named {
+                let [from, to] = paths;
+                return Ok((from, to, claim));
+            }
+        }
+    }
+
+    /// The path `name` would have in `parent`, whatever `parent` is.
+    fn named(&self, parent: u64, name: &[u8]) -> Result<String, Errno> {
+        let dir = self.path_of(parent)?;
+        Ok(join(&dir, &String::from_utf8_lossy(name)))
+    }
+
+    /// The path of `inode`, claimed for `used`.
+    fn claim_node(&self, inode: u64, used: Use) -> Result<(String, Claim<'_>), Errno> {
+        loop {
+            let path = self.path_of(inode)?;
+            let claim = self.claims.claim(vec![(path.clone(), used)]);
+            if self.path_of(inode)? == path {
+                return Ok((path, claim));
+            }
+        }
     }
 
     fn entry(&self, path: &str) -> Result<Entry, Errno> {
@@ -2066,7 +2238,7 @@ impl<S: Store> StoreFs<S> {
         }
     }
 
-    fn handle(&self, handle: u64) -> Result<Arc<Mutex<Handle>>, Errno> {
+    fn handle(&self, handle: u64) -> Result<Arc<Open>, Errno> {
         self.handles
             .lock()
             .get(&handle)
@@ -2204,17 +2376,11 @@ impl<S: Store> StoreFs<S> {
             _ => {}
         }
         let session = self.session.lock();
-        Ok(session.pending.get(path).map(|bytes| Stat {
+        Ok(session.pending.get(path).map(|pending| Stat {
             kind: Kind::File,
-            size: bytes.len() as u64,
+            size: pending.bytes.len() as u64,
             blob: None,
-            mode: Some(
-                session
-                    .pending_modes
-                    .get(path)
-                    .copied()
-                    .unwrap_or(Mode::Regular),
-            ),
+            mode: Some(pending.mode.unwrap_or(Mode::Regular)),
         }))
     }
 
@@ -2222,6 +2388,18 @@ impl<S: Store> StoreFs<S> {
     /// the scope sees, and this session's files not landed yet.
     fn children(&self, conn: &Connection, dir: &str) -> anyhow::Result<BTreeMap<String, Kind>> {
         let prefix = join(dir, "");
+        // The session before the store: a file lands in the store and then
+        // leaves the session, so one that lands meanwhile is in one of the
+        // two. The session's paths are never empty and never end in `/`, so
+        // a path under `prefix` is longer than it.
+        let pending: Vec<String> = self
+            .session
+            .lock()
+            .pending
+            .keys()
+            .filter(|p| p.starts_with(&prefix))
+            .cloned()
+            .collect();
         let mut stmt = conn.prepare_cached(
             "SELECT path, mode, blob_hash FROM _tree WHERE substr(path, 1, length(?1)) = ?1",
         )?;
@@ -2265,13 +2443,12 @@ impl<S: Store> StoreFs<S> {
                 }
             }
         }
-        let session = self.session.lock();
-        // The session's paths are never empty and never end in `/`, so a
-        // path under `prefix` is longer than it.
-        for path in session.pending.keys().filter(|p| p.starts_with(&prefix)) {
+        for path in pending {
             match path[prefix.len()..].split_once('/') {
-                Some((name, _)) => out.insert(name.to_string(), Kind::Directory),
-                None => out.insert(path[prefix.len()..].to_string(), Kind::File),
+                Some((name, _)) => out.entry(name.to_string()).or_insert(Kind::Directory),
+                None => out
+                    .entry(path[prefix.len()..].to_string())
+                    .or_insert(Kind::File),
             };
         }
         Ok(out)

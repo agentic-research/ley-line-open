@@ -8,6 +8,12 @@
 //! built in a unit test, so it is exercised through the kernel
 //! (`tests/host_mount.rs`, `tools/cli_smoke.sh --mount`) and every decision it
 //! makes lives in `fuse_abi.rs`, which is.
+//!
+//! The session thread answers what it can at once. A request that lands
+//! something in the store is answered from a worker (ADR-0050 W4), so others
+//! are read while it waits for the disk, and those that wait together land
+//! together. Which requests may overlap is [`StoreFs`]'s to decide, not this
+//! file's.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -25,6 +31,7 @@ use super::fuse_abi::{
     create_mode, file_attr, file_type, host_errno, linux_open_flags, linux_rename_flags,
     owner_change, process_owner,
 };
+use super::workers::Workers;
 use crate::share::fopen_bits;
 use crate::{Attr, Entry, Errno, SetAttr, Store, StoreFs};
 
@@ -32,11 +39,33 @@ use crate::{Attr, Entry, Errno, SetAttr, Store, StoreFs};
 /// inode; the root is inode 1 in both.
 pub struct HostFuse<S> {
     fs: Arc<StoreFs<S>>,
+    landing: Workers,
 }
 
-impl<S: Store> HostFuse<S> {
-    pub fn new(fs: Arc<StoreFs<S>>) -> Self {
-        Self { fs }
+/// How many requests of one mount wait for the store at once. Those that
+/// wait together share one flush of the disk, so this bounds what one flush
+/// can carry.
+const LANDING: usize = 16;
+
+impl<S: Store + 'static> HostFuse<S> {
+    /// Fails when the threads that wait for the store cannot be started.
+    pub fn new(fs: Arc<StoreFs<S>>) -> std::io::Result<Self> {
+        Ok(Self {
+            fs,
+            landing: Workers::start("storefs-landing", LANDING)?,
+        })
+    }
+
+    /// Answer a request from a worker when it `lands` something, and here
+    /// otherwise. One that panics on a worker drops its reply, which answers
+    /// `EIO`.
+    fn answer(&self, lands: bool, request: impl FnOnce(&StoreFs<S>) + Send + 'static) {
+        if lands {
+            let fs = Arc::clone(&self.fs);
+            self.landing.run(move || request(&fs));
+        } else {
+            request(&self.fs);
+        }
     }
 }
 
@@ -106,7 +135,8 @@ impl<S: Store + 'static> Filesystem for HostFuse<S> {
             uid,
             gid,
         };
-        reply_attr(reply, self.fs.setattr(ino, fh, set));
+        let lands = self.fs.lands_attr(fh, &set);
+        self.answer(lands, move |fs| reply_attr(reply, fs.setattr(ino, fh, set)));
     }
 
     fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
@@ -125,15 +155,26 @@ impl<S: Store + 'static> Filesystem for HostFuse<S> {
         _umask: u32,
         reply: ReplyEntry,
     ) {
-        reply_entry(reply, self.fs.mkdir(parent, name.as_bytes()));
+        let name = name.to_owned();
+        self.answer(true, move |fs| {
+            reply_entry(reply, fs.mkdir(parent, name.as_bytes()));
+        });
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        reply_empty(reply, self.fs.unlink(parent, name.as_bytes()));
+        let lands = self.fs.lands_name(parent, name.as_bytes());
+        let name = name.to_owned();
+        self.answer(lands, move |fs| {
+            reply_empty(reply, fs.unlink(parent, name.as_bytes()));
+        });
     }
 
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        reply_empty(reply, self.fs.rmdir(parent, name.as_bytes()));
+        let lands = self.fs.lands_name(parent, name.as_bytes());
+        let name = name.to_owned();
+        self.answer(lands, move |fs| {
+            reply_empty(reply, fs.rmdir(parent, name.as_bytes()));
+        });
     }
 
     fn symlink(
@@ -144,8 +185,11 @@ impl<S: Store + 'static> Filesystem for HostFuse<S> {
         target: &Path,
         reply: ReplyEntry,
     ) {
-        let target = target.as_os_str().as_bytes();
-        reply_entry(reply, self.fs.symlink(parent, link_name.as_bytes(), target));
+        let (name, target) = (link_name.to_owned(), target.to_owned());
+        self.answer(true, move |fs| {
+            let target = target.as_os_str().as_bytes();
+            reply_entry(reply, fs.symlink(parent, name.as_bytes(), target));
+        });
     }
 
     fn rename(
@@ -158,14 +202,13 @@ impl<S: Store + 'static> Filesystem for HostFuse<S> {
         flags: u32,
         reply: ReplyEmpty,
     ) {
-        let renamed = self.fs.rename(
-            parent,
-            name.as_bytes(),
-            newparent,
-            newname.as_bytes(),
-            linux_rename_flags(flags),
-        );
-        reply_empty(reply, renamed);
+        let lands = self.fs.lands_name(parent, name.as_bytes());
+        let (name, newname) = (name.to_owned(), newname.to_owned());
+        self.answer(lands, move |fs| {
+            let (from, to) = (name.as_bytes(), newname.as_bytes());
+            let flags = linux_rename_flags(flags);
+            reply_empty(reply, fs.rename(parent, from, newparent, to, flags));
+        });
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
@@ -219,11 +262,15 @@ impl<S: Store + 'static> Filesystem for HostFuse<S> {
     /// FLUSH (each `close`) lands the handle's staged bytes; the kernel
     /// returns its refusal to `close`.
     fn flush(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _lock: u64, reply: ReplyEmpty) {
-        reply_empty(reply, self.fs.flush(fh));
+        self.answer(self.fs.lands(fh), move |fs| {
+            reply_empty(reply, fs.flush(fh))
+        });
     }
 
     fn fsync(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _data: bool, reply: ReplyEmpty) {
-        reply_empty(reply, self.fs.fsync(fh));
+        self.answer(self.fs.lands(fh), move |fs| {
+            reply_empty(reply, fs.fsync(fh))
+        });
     }
 
     fn release(

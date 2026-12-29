@@ -20,6 +20,8 @@ pub mod fuse_abi;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod nfs;
+#[cfg(feature = "fuse")]
+mod workers;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -237,7 +239,7 @@ pub fn mount_fuse<S: Store + 'static>(
 ) -> Result<FuseSession> {
     let options = vec![::fuser::MountOption::FSName("leyline".into())];
     Ok(::fuser::spawn_mount2(
-        fuse::HostFuse::new(fs),
+        fuse::HostFuse::new(fs)?,
         mountpoint,
         &options,
     )?)

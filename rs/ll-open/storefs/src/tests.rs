@@ -75,10 +75,40 @@ impl Clock for TestClock {
     }
 }
 
-/// The daemon's living database, counting the proposals that land in it.
+/// The daemon's living database, counting the proposals that land in it,
+/// and stopping the next one where a test asks.
 pub(crate) struct Counted {
     live: LiveDb,
     landed: std::sync::atomic::AtomicUsize,
+    pub(crate) stop: parking_lot::Mutex<Option<Stop>>,
+}
+
+/// Where the next proposal stops: before it reaches the store, or once it
+/// has landed and before the filesystem hears so.
+pub(crate) struct Stop {
+    pub(crate) landed: bool,
+    /// Sent when it stops.
+    pub(crate) reached: std::sync::mpsc::Sender<()>,
+    /// It goes on when this answers or its sender goes.
+    pub(crate) go: std::sync::mpsc::Receiver<()>,
+}
+
+impl Stop {
+    fn wait(&self) {
+        let _ = self.reached.send(());
+        let _ = self.go.recv();
+    }
+}
+
+impl Counted {
+    /// The store `live.db` of `dir` holds, made empty when there is none.
+    fn open(dir: &TempDir) -> Arc<Counted> {
+        Arc::new(Counted {
+            live: LiveDb::open_fresh_for_test(&dir.path().join("live.db")),
+            landed: Default::default(),
+            stop: Default::default(),
+        })
+    }
 }
 
 impl std::ops::Deref for Counted {
@@ -99,7 +129,15 @@ impl Store for Counted {
     }
 
     fn propose(&self, proposal: Proposal) -> anyhow::Result<Landed> {
-        let landed = Store::propose(&self.live, proposal)?;
+        let stop = self.stop.lock().take();
+        if let Some(stop) = stop.as_ref().filter(|stop| !stop.landed) {
+            stop.wait();
+        }
+        let landed = Store::propose(&self.live, proposal);
+        if let Some(stop) = stop.as_ref().filter(|stop| stop.landed) {
+            stop.wait();
+        }
+        let landed = landed?;
         self.landed
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(landed)
@@ -151,10 +189,7 @@ pub(crate) fn fixture_derived(
         std::fs::write(p, text).unwrap();
     }
     let db_dir = tempfile::tempdir().unwrap();
-    let live = Arc::new(Counted {
-        live: LiveDb::open_fresh_for_test(&db_dir.path().join("live.db")),
-        landed: Default::default(),
-    });
+    let live = Counted::open(&db_dir);
     live.with_write(|conn| {
         leyline_cli_lib::cmd_parse::parse_into_conn(conn, src.path(), None, None)?;
         leyline_cli_lib::checkout::ensure_tables(conn)
@@ -179,6 +214,32 @@ pub(crate) fn fixture_derived(
 
 pub(crate) fn fixture(scope: Scope) -> Fixture {
     fixture_with(scope, false, A)
+}
+
+/// What [`fixture`] makes for the whole tree, parsed once and copied: for a
+/// test that makes hundreds. Its source tree is empty.
+pub(crate) fn fixture_copied() -> Fixture {
+    static PARSED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let parsed = PARSED.get_or_init(|| {
+        let f = fixture(whole());
+        let mut reader = f.fs.store().reader_pool.get().unwrap();
+        reader.serialize("main").unwrap().to_vec()
+    });
+    let db_dir = tempfile::tempdir().unwrap();
+    std::fs::write(db_dir.path().join("live.db"), parsed).unwrap();
+    let options = Options {
+        freshness: freshness(),
+        checkout: None,
+        derived: None,
+    };
+    let clock = Arc::new(TestClock::default());
+    let live = Counted::open(&db_dir);
+    Fixture {
+        _db_dir: db_dir,
+        src: tempfile::tempdir().unwrap(),
+        fs: StoreFs::with_clock(live, whole(), options, clock.clone()),
+        clock,
+    }
 }
 
 /// What the daemon's `read_source` answers for `path`: the bytes of the
@@ -1140,6 +1201,57 @@ fn a_created_file_unlinked_before_its_flush_lands_nothing() {
     assert_eq!(f.fs.flush(h), Ok(()));
     assert!(!stored(&f, "gone.go"));
     assert_eq!(f.fs.lookup(ROOT_INODE, b"gone.go"), Err(Errno::ENOENT));
+}
+
+/// Two handles on a file that has not landed are two writers of it, as on
+/// any other file: the second to save is merged with the first or refused,
+/// and never answered as saved with its edit gone.
+#[test]
+fn a_second_writer_of_a_new_file_is_merged_or_refused() {
+    let f = fixture(whole());
+    let made = |name: &str| {
+        let (_, first) = f.fs.create(ROOT_INODE, name.as_bytes(), O_RDWR).unwrap();
+        let second = f.fs.open(ino(&f, name), O_RDWR).unwrap().handle;
+        assert_eq!(f.fs.write(first, 0, b"first\n"), Ok(6));
+        assert_eq!(f.fs.flush(first), Ok(()));
+        second
+    };
+    // It wrote nothing of its own: the first save stands.
+    let second = made("read.txt");
+    assert_eq!(f.fs.flush(second), Ok(()));
+    assert_eq!(read_source(&f, "read.txt").0, b"first\n");
+    // The same edit twice is one.
+    let second = made("same.txt");
+    assert_eq!(f.fs.write(second, 0, b"first\n"), Ok(6));
+    assert_eq!(f.fs.flush(second), Ok(()));
+    assert_eq!(read_source(&f, "same.txt").0, b"first\n");
+    let second = made("other.txt");
+    assert_eq!(f.fs.write(second, 0, b"other\n"), Ok(6));
+    assert_eq!(f.fs.flush(second), Err(Errno::ESTALE));
+    assert_eq!(read_source(&f, "other.txt").0, b"first\n");
+    assert_eq!(read_all(&f, second), b"other\n");
+}
+
+/// A handle on a file removed before it landed belongs to no other file of
+/// that name, wherever that one goes: its save is no change to it.
+#[test]
+fn a_handle_on_a_removed_new_file_never_saves_over_the_next_one() {
+    let f = fixture(whole());
+    let (_, removed) = f.fs.create(ROOT_INODE, b"tmp", O_RDWR).unwrap();
+    assert_eq!(f.fs.write(removed, 0, b"removed\n"), Ok(8));
+    assert_eq!(f.fs.unlink(ROOT_INODE, b"tmp"), Ok(()));
+    let (_, next) = f.fs.create(ROOT_INODE, b"tmp", O_RDWR).unwrap();
+    assert_eq!(f.fs.flush(removed), Ok(()));
+    assert!(!stored(&f, "tmp"));
+
+    assert_eq!(f.fs.write(removed, 0, b"REMOVED\n"), Ok(8));
+    let renamed = f.fs.rename(ROOT_INODE, b"tmp", ROOT_INODE, b"kept", 0);
+    assert_eq!(renamed, Ok(()));
+    assert_eq!(f.fs.flush(removed), Ok(()));
+    assert_eq!(read_source(&f, "kept").0, b"");
+    assert_eq!(f.fs.write(next, 0, b"next\n"), Ok(5));
+    assert_eq!(f.fs.flush(next), Ok(()));
+    assert_eq!(read_source(&f, "kept").0, b"next\n");
 }
 
 #[test]

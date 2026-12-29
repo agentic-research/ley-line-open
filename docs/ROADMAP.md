@@ -121,11 +121,12 @@ v0.34.0 is the next release. Its work:
 - `18bfdd` — group commit: writes that land close together become one proposal,
   one parse pass, one durable flush and one publish, with each file keeping its
   own base, merge and `ESTALE`. ADR-0050 (Proposed) measures the write path and
-  orders the work. Three steps are built: a write's cost no longer grows with
-  the repository (W1), proposals that wait for the writer together land in one
-  pass (W2), and a mount's write is accepted before it is projected (W3).
-  Letting one mount's requests overlap (W4) is next, without which one guest's
-  writers never wait together.
+  orders the work. Built: a write's cost no longer grows with the repository
+  (W1), proposals that wait for the writer together land in one pass (W2), a
+  mount's write is accepted before it is projected (W3), and the requests of a
+  host mount overlap (W4). Left is the guest half of W4, without which one
+  guest's writers never wait together: it changes the share's frame and the
+  vendored libkrun device, so it needs the hypervisor gate.
 - `5c2040` — VM tests on Linux/KVM. Apple silicon is a manual release gate
   instead of CI (hosted macOS runners lack nested Hypervisor.framework):
   `task release:hypervisor:record` writes the receipt `tools/tag_release.sh`

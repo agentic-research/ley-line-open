@@ -30,6 +30,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use leyline_cli_lib::daemon::db_pool::LiveDb;
+use leyline_cli_lib::source_write::batch::{Landed, Proposal};
 use leyline_cli_lib::source_write::{self, Base, Grant, Proposed};
 use leyline_cli_lib::tree::{self as store_tree, Entry, Mode};
 use leyline_storefs::host::{self, Mounted};
@@ -226,14 +227,14 @@ impl Fixture {
 
 /// A mount made the way the daemon makes one, attached before it is
 /// returned; on a panic the mountpoint is force-unmounted first.
-struct TestMount {
-    mounted: Option<Mounted<Arc<LiveDb>>>,
+struct TestMount<S: Store + 'static = Arc<LiveDb>> {
+    mounted: Option<Mounted<S>>,
     path: PathBuf,
     _dir: TempDir,
 }
 
-impl TestMount {
-    async fn new(fs: Arc<StoreFs<Arc<LiveDb>>>) -> TestMount {
+impl<S: Store + 'static> TestMount<S> {
+    async fn new(fs: Arc<StoreFs<S>>) -> TestMount<S> {
         let dir = TempDir::new().expect("create mountpoint");
         let path = dir.path().canonicalize().expect("canonical mountpoint");
         let backend = leyline_cli_lib::lifecycle::default_backend();
@@ -260,7 +261,7 @@ impl TestMount {
     }
 }
 
-impl Drop for TestMount {
+impl<S: Store + 'static> Drop for TestMount<S> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             eprintln!(
@@ -362,10 +363,24 @@ async fn a_host_process_edits_the_store_through_the_mount() {
             fs::rename(root.join("NOTES.txt"), root.join("pkg/NOTES.txt")).unwrap();
         },
     );
+
+    // And out again.
+    let root = m.path.clone();
+    with_kernel_deadline("mkdir, rmdir, unlink", &m.path, move || {
+        fs::create_dir(root.join("gone")).unwrap();
+        fs::write(root.join("gone/file.txt"), "gone\n").unwrap();
+        assert!(fs::remove_dir(root.join("gone")).is_err(), "not empty");
+        fs::remove_file(root.join("gone/file.txt")).unwrap();
+        fs::remove_dir(root.join("gone")).unwrap();
+        fs::remove_file(root.join("pkg/b.go")).unwrap();
+        assert!(!root.join("gone").exists() && !root.join("pkg/b.go").exists());
+    });
     m.unmount();
 
     assert_eq!(f.stored("pkg/NOTES.txt").as_deref(), Some("notes\n"));
-    assert_eq!(f.entry("NOTES.txt"), None);
+    for removed in ["NOTES.txt", "gone", "gone/file.txt", "pkg/b.go"] {
+        assert_eq!(f.entry(removed), None, "{removed}");
+    }
     assert_eq!(f.entry("empty"), Some(Entry::Dir));
     assert!(matches!(
         f.entry("run.sh"),
@@ -542,6 +557,118 @@ async fn a_second_process_on_one_mount_never_loses_an_edit() {
             stored.contains("package z"),
             "A's save reported success but did not land: {stored:?}"
         );
+    }
+}
+
+/// A store whose proposals each wait until `want` of them are waiting, or
+/// give up and say so.
+#[cfg(not(target_os = "macos"))]
+struct Together {
+    live: Arc<LiveDb>,
+    want: usize,
+    waiting: std::sync::Mutex<usize>,
+    came: std::sync::Condvar,
+    alone: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Store for Together {
+    fn with_read<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.live.with_read(f)
+    }
+
+    fn with_write<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.live.with_write(f)
+    }
+
+    fn propose(&self, proposal: Proposal) -> anyhow::Result<Landed> {
+        let mut waiting = self.waiting.lock().unwrap();
+        *waiting += 1;
+        self.came.notify_all();
+        let (waiting, waited) = self
+            .came
+            .wait_timeout_while(waiting, Duration::from_secs(10), |n| *n < self.want)
+            .unwrap();
+        drop(waiting);
+        if waited.timed_out() {
+            self.alone.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Store::propose(&self.live, proposal)
+    }
+}
+
+/// ADR-0050 W4: a program waiting for the store keeps no other waiting. Four
+/// changes land by proposals that each wait for the other three, and between
+/// the third and the fourth the mount answers everything else. FUSE only,
+/// whose session is one thread.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_waits_keeps_no_other_request_waiting() {
+    let f = fixture();
+    let together = Arc::new(Together {
+        live: Arc::clone(f.fs.store()),
+        want: 4,
+        waiting: Default::default(),
+        came: Default::default(),
+        alone: Default::default(),
+    });
+    let scope = Scope {
+        see: Grant::Whole,
+        propose: Grant::Whole,
+    };
+    let fs = StoreFs::new(Arc::clone(&together), scope, Options::default());
+    let mut m = TestMount::new(Arc::new(fs)).await;
+    let root = m.path.clone();
+    let store = Arc::clone(&together);
+    with_kernel_deadline("changes that wait for each other", &m.path, move || {
+        let save = |name: &str, sync: bool| {
+            let mut file = fs::File::create(root.join(name)).unwrap();
+            file.write_all(name.as_bytes()).unwrap();
+            // A `File` closed by its drop reports no error; `sync_all` does,
+            // and the store is asked for the bytes below.
+            if sync {
+                file.sync_all().unwrap();
+            }
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| save("one.txt", true));
+            s.spawn(|| save("two.txt", false));
+            s.spawn(|| fs::rename(root.join("pkg/b.go"), root.join("pkg/moved.go")).unwrap());
+            let waiting = store.waiting.lock().unwrap();
+            let (waiting, late) = store
+                .came
+                .wait_timeout_while(waiting, Duration::from_secs(10), |n| *n < 3)
+                .unwrap();
+            assert!(!late.timed_out(), "{} of 3 changes came", *waiting);
+            drop(waiting);
+            assert_eq!(fs::read_to_string(root.join("a.go")).unwrap(), A);
+            let names: Vec<_> = fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            for name in ["a.go", "pkg", "one.txt", "two.txt"] {
+                assert!(names.iter().any(|n| n == name), "{name} of {names:?}");
+            }
+            save("three.txt", true);
+        });
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            let path = root.join(name);
+            assert_eq!(fs::metadata(&path).unwrap().len(), name.len() as u64);
+            assert_eq!(fs::read_to_string(&path).unwrap(), name);
+        }
+    });
+    m.unmount();
+    assert_eq!(f.stored("pkg/moved.go").as_deref(), Some("package pkg\n"));
+    assert_eq!(f.entry("pkg/b.go"), None);
+    assert!(!together.alone.load(std::sync::atomic::Ordering::SeqCst));
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        assert_eq!(f.stored(name).as_deref(), Some(name));
     }
 }
 

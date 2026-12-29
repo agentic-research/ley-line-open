@@ -1,6 +1,7 @@
 //! ADR-0050: what one write costs, by kind and by store size, and what the
 //! same files cost as one proposal, and what writers that work at once wait
-//! when their proposals queue and when they take the writer in turn.
+//! when they take the writer in turn, when their proposals queue, and when
+//! they are answered before the projection is built, as a mount's are.
 //! Reproduces the ADR's tables.
 //!
 //! `cargo bench -p leyline-cli-lib --bench write_path [-- <files>...]`
@@ -13,6 +14,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use leyline_cli_lib::cmd_daemon::{live_db_path_for, publish_if_dirty};
 use leyline_cli_lib::daemon::db_pool::LiveDb;
 use leyline_cli_lib::source_write::batch::{self, Checkout, Proposal};
 use leyline_cli_lib::source_write::{self, Base, Grant, Proposed};
@@ -55,9 +57,20 @@ fn land(conn: &Connection, root: &Path, writes: Vec<Proposed>) -> (f64, f64) {
     (propose, check_out)
 }
 
+/// How a writer's proposals reach the store.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    /// Each takes the writer for itself.
+    InTurn,
+    /// Those that wait together share a pass (ADR-0050 W2).
+    Queued,
+    /// As queued, and answered before they are projected (W3).
+    Ahead,
+}
+
 /// `writers` threads each create `EACH` files, one after another: the
 /// milliseconds until all are done, and the median one create took.
-fn at_once(live: &LiveDb, root: &Path, writers: usize, first: usize, queued: bool) -> (f64, f64) {
+fn at_once(live: &LiveDb, root: &Path, writers: usize, first: usize, how: How) -> (f64, f64) {
     const EACH: usize = 8;
     let start = std::sync::Barrier::new(writers + 1);
     let (each, all) = std::thread::scope(|threads| {
@@ -79,12 +92,13 @@ fn at_once(live: &LiveDb, root: &Path, writers: usize, first: usize, queued: boo
                                     dir: root.to_path_buf(),
                                     lang_filter: None,
                                 }),
+                                ahead: how == How::Ahead,
                             };
-                            let (landed, ms) = time(|| match queued {
-                                true => live.propose(proposal),
-                                false => batch::land(&live.writer.lock(), vec![proposal])
+                            let (landed, ms) = time(|| match how {
+                                How::InTurn => batch::land(&live.writer.lock(), vec![proposal])
                                     .pop()
                                     .unwrap(),
+                                How::Queued | How::Ahead => live.propose(proposal),
                             });
                             assert_eq!(landed.unwrap().checkout, Ok(None));
                             ms
@@ -117,7 +131,9 @@ fn main() {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, source(i, 0)).unwrap();
         }
-        let conn = Connection::open(dir.path().join("live.db")).unwrap();
+        let ctrl = dir.path().join("d.ctrl");
+        let live_db = live_db_path_for(&ctrl);
+        let conn = Connection::open(&live_db).unwrap();
         let _: String = conn
             .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
             .unwrap();
@@ -176,18 +192,51 @@ fn main() {
             );
         }
 
-        let live = LiveDb::new(conn, &dir.path().join("live.db"), 2).unwrap();
+        const ARENA: u64 = 2 * 1024 * 1024;
+        let arena = ctrl.with_extension("arena");
+        leyline_core::create_arena(&arena, ARENA).unwrap();
+        leyline_core::Controller::open_or_create(&ctrl)
+            .unwrap()
+            .set_arena(&arena.to_string_lossy(), ARENA)
+            .unwrap();
+        let live = LiveDb::new(conn, &live_db, 2).unwrap();
         next += 1;
         for writers in [1, 8, 32] {
-            let mut run = |queued| {
-                let out = at_once(&live, &root, writers, next, queued);
+            let mut run = |how| {
+                let out = at_once(&live, &root, writers, next, how);
                 next += writers * 8;
                 out
             };
-            let ((turns, turn), (queue, wait)) = (run(false), run(true));
+            let ((turns, turn), (queue, wait)) = (run(How::InTurn), run(How::Queued));
             println!(
                 "WRITE {files} files, {writers} writers of 8 creates: in turn {turns:.0} ms \
                  ({turn:.1} ms each), queued {queue:.0} ms ({wait:.1} ms each)"
+            );
+            let (ahead, answer) = run(How::Ahead);
+            let (_, caught_up) = time(|| drop(live.projected_writer().unwrap()));
+            // As in the daemon: the publisher projects what is owed and
+            // copies the image while the writers go on.
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let (published, beside) = std::thread::scope(|threads| {
+                let (live, ctrl) = (&live, &ctrl);
+                let publisher = threads.spawn(move || {
+                    let tick = std::time::Duration::from_millis(1);
+                    let mut last = 0;
+                    let mut images = 0;
+                    while wait.recv_timeout(tick).is_err() {
+                        images += usize::from(publish_if_dirty(live, ctrl, &mut last).unwrap());
+                    }
+                    images
+                });
+                let beside = run(How::Ahead);
+                done.send(()).unwrap();
+                (publisher.join().unwrap(), beside)
+            });
+            println!(
+                "WRITE {files} files, {writers} writers of 8 creates, answered ahead: {ahead:.0} ms \
+                 ({answer:.1} ms each), then projected in {caught_up:.0} ms; beside a publisher \
+                 {:.0} ms ({:.1} ms each, {published} images)",
+                beside.0, beside.1
             );
         }
     }

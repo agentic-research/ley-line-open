@@ -53,7 +53,7 @@ fn other_writer(f: &Fixture, path: &str, text: &str) {
 
 /// A second filesystem over the same store: what the guest sees after the
 /// session that made a change is gone.
-fn next_session(f: &Fixture) -> StoreFs<Arc<leyline_cli_lib::daemon::db_pool::LiveDb>> {
+fn next_session(f: &Fixture) -> StoreFs<Arc<super::tests::Counted>> {
     StoreFs::new(f.fs.store().clone(), whole(), Options::default())
 }
 
@@ -249,7 +249,7 @@ fn a_half_written_file_lands_with_a_diagnostic() {
     assert_eq!(stored_text(&f, "a.go").as_deref(), Some(A_BROKEN));
     let d =
         f.fs.store()
-            .with_read(|conn| store_tree::diagnostic(conn, "a.go"))
+            .projected(|conn| store_tree::diagnostic(conn, "a.go"))
             .unwrap()
             .unwrap();
     assert!(d.projected, "{d:?}");
@@ -492,12 +492,12 @@ fn a_checked_write_that_merges_is_staged_and_its_flush_lands_the_merge() {
 #[test]
 fn a_checked_write_of_the_bytes_held_stages_nothing() {
     let f = fixture(whole());
-    super::tests::count_passes(&f);
+    super::tests::count_landed(&f);
     let h = f.fs.open(ino(&f, "a.go"), O_RDWR).unwrap().handle;
     assert_eq!(f.fs.write_checked(h, 0, &A.as_bytes()[..4]), Ok(4));
     assert_eq!(f.fs.flush(h), Ok(()));
     assert_eq!(
-        super::tests::passes(&f),
+        super::tests::landed(&f),
         0,
         "an unchanged file lands nothing"
     );

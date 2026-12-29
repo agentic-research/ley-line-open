@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use leyline_cli_lib::daemon::db_pool::LiveDb;
 use leyline_cli_lib::source_write::{self, Base, Grant, Proposed};
 use leyline_cli_lib::tree::{self as store_tree, Entry as StoreEntry, Mode};
 use nfsserve::nfs::{
@@ -17,7 +16,7 @@ use tempfile::TempDir;
 
 use super::nfs::{COMMIT_IDLE, HostNfs};
 use super::*;
-use crate::tests::{A, A_BROKEN, A_OTHER, Fixture, fixture};
+use crate::tests::{A, A_BROKEN, A_OTHER, Counted, Fixture, fixture};
 use crate::{ROOT_INODE, StoreFs};
 
 /// A tail line under `A`'s function: a one-line edit that lands alone, or
@@ -36,8 +35,8 @@ const A_MERGED: &str = "// head\npackage a\n\nfunc A() int { return 3 }\n";
 struct Host {
     _db_dir: TempDir,
     _src: TempDir,
-    fs: Arc<StoreFs<Arc<LiveDb>>>,
-    nfs: HostNfs<Arc<LiveDb>>,
+    fs: Arc<StoreFs<Arc<Counted>>>,
+    nfs: HostNfs<Arc<Counted>>,
 }
 
 fn host() -> Host {
@@ -772,7 +771,7 @@ async fn an_unparseable_save_lands_with_its_diagnostic() {
     assert_eq!(h.stored_text("a.go").as_deref(), Some(A_BROKEN));
     let diagnosed: i64 =
         h.fs.store()
-            .with_read(|conn| {
+            .projected(|conn| {
                 Ok(conn.query_row(
                     "SELECT count(*) FROM _parse_diagnostics WHERE path = 'a.go'",
                     [],

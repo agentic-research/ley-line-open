@@ -198,7 +198,7 @@ fn an_empty_create_lands_a_zero_byte_file() {
         Vec::<u8>::new()
     );
     let cold = [("a.go", A), ("e.go", ""), ("docs/e.txt", "")];
-    assert_eq!(accepted.store_root, cold_root(&cold));
+    assert_eq!(accepted.store_root.unwrap(), cold_root(&cold));
     let cold_store = store(&cold);
     assert_eq!(
         ast_rows(&s.conn, "e.go"),
@@ -234,7 +234,7 @@ fn a_replace_to_empty_and_back_lands_each_side() {
         assert_empty_file(&s, "b.txt");
         assert_eq!(source_hash(&s.conn, "a.go"), Some(empty()));
         let cold = [("a.go", ""), ("b.txt", "")];
-        assert_eq!(accepted.store_root, cold_root(&cold));
+        assert_eq!(accepted.store_root.unwrap(), cold_root(&cold));
         assert_eq!(
             ast_rows(&s.conn, "a.go"),
             ast_rows(&store(&cold).conn, "a.go")
@@ -247,7 +247,10 @@ fn a_replace_to_empty_and_back_lands_each_side() {
         .unwrap();
         assert_eq!(back.blobs["a.go"], h(A));
         assert_eq!(stored(&s, "a.go").as_deref(), Some(A.as_bytes()));
-        assert_eq!(back.store_root, cold_root(&[("a.go", A), ("b.txt", "")]));
+        assert_eq!(
+            back.store_root.unwrap(),
+            cold_root(&[("a.go", A), ("b.txt", "")])
+        );
     }
 }
 
@@ -262,7 +265,7 @@ fn delete_then_recreate_empty_lands_and_the_empty_file_deletes() {
     assert_empty_file(&s, "a.go");
     assert_eq!(source_hash(&s.conn, "a.go"), Some(empty()));
     assert_eq!(
-        recreated.store_root,
+        recreated.store_root.unwrap(),
         cold_root(&[("a.go", ""), ("b.go", "package a\n")])
     );
 
@@ -270,7 +273,7 @@ fn delete_then_recreate_empty_lands_and_the_empty_file_deletes() {
     // accepted and changes nothing; a create of bytes over the empty file
     // is stale against the empty blob.
     let same = propose_whole(&s, vec![Proposed::create("a.go", Vec::new())]).unwrap();
-    assert_eq!(same.store_root, recreated.store_root);
+    assert_eq!(same.store_root.unwrap(), recreated.store_root.unwrap());
     let Refusal::Stale(moved) =
         refused(propose_whole(&s, vec![Proposed::create("a.go", A.into())]).unwrap_err())
     else {
@@ -289,7 +292,10 @@ fn delete_then_recreate_empty_lands_and_the_empty_file_deletes() {
     assert_eq!(deleted.removed, BTreeSet::from(["a.go".to_string()]));
     assert_eq!(crate::tree::entry(&s.conn, "a.go").unwrap(), None);
     assert_eq!(source_hash(&s.conn, "a.go"), None);
-    assert_eq!(deleted.store_root, cold_root(&[("b.go", "package a\n")]));
+    assert_eq!(
+        deleted.store_root.unwrap(),
+        cold_root(&[("b.go", "package a\n")])
+    );
 }
 
 /// An empty file in each projected language parses: its `_source` row
@@ -522,5 +528,5 @@ fn a_moved_base_with_an_empty_side_merges_or_refuses_typed() {
     assert_eq!(accepted.blobs["f.txt"], empty());
     assert!(accepted.merged.is_empty(), "what landed is what was sent");
     assert_empty_file(&s, "f.txt");
-    assert_eq!(accepted.store_root, cold_root(&[("f.txt", "")]));
+    assert_eq!(accepted.store_root.unwrap(), cold_root(&[("f.txt", "")]));
 }

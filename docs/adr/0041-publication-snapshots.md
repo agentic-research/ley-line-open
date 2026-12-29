@@ -109,6 +109,12 @@ Until then a power loss can roll the checkout or the head back to its predecesso
 brought forward by the next reconcile, and the head by the next parse over the durable rows.
 Sidecar segment files are renamed without a sync, as before; that is unchanged here.
 
+**Amendment (2026-12-29, ADR-0050 W3).** A mount's proposal is accepted before its projection is
+built, so the projection is one more copy of the durable rows: its commit is not flushed, and the
+paths it owes are named in the transaction that accepts them. A publish waits for it. The publisher
+projects what is owed, then copies one state in which the projection matches `_tree`, and
+`snapshot_to_arena` refuses any other.
+
 Falsifiers: `a_materialized_file_is_ordered_before_its_rename_and_its_index_row`,
 `a_removal_is_ordered_before_its_index_row`, `a_crash_before_the_write_materializes_the_accepted_bytes_at_restart`,
 `configure_wal_activates_wal_on_file_backed_connection` (`fullfsync`, `checkpoint_fullfsync`),

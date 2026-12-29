@@ -69,6 +69,12 @@ pub struct Proposal {
     pub checkout: Option<Checkout>,
     /// The paths of the checkout that are brought up to the proposal.
     pub scope: Vec<String>,
+    /// The outcome does not wait for the projection (ADR-0050 W3): the
+    /// proposal is accepted, durably, and whoever reads the projection next
+    /// waits for it ([`crate::behind`]). Only for a proposer that answers
+    /// nothing about the projection. A batch with a member that needs it is
+    /// projected whole.
+    pub ahead: bool,
 }
 
 /// A proposal that landed.
@@ -133,7 +139,19 @@ pub fn land(conn: &Connection, batch: Vec<Proposal>) -> Vec<Result<Landed>> {
         }
     }
     if let Some((root, checkout)) = pass {
-        match caught(|| super::land_checked(conn, &root, plans)) {
+        let ahead = members
+            .iter()
+            .all(|&i| batch[i].as_ref().is_some_and(|p| p.ahead));
+        let landed = caught(|| {
+            // Where the two sides last agreed is before this lands. An index
+            // first made after it takes what lands for that, and the
+            // directory's older bytes for an edit to it.
+            if checkout.is_some() && !crate::checkout::has_index(conn)? {
+                crate::checkout::ensure_tables(conn)?;
+            }
+            super::land_checked(conn, &root, plans, ahead)
+        });
+        match landed {
             Ok(accepted) => {
                 let scopes: Vec<&[String]> = members
                     .iter()
@@ -403,4 +421,4 @@ impl Drop for Lead<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -605,6 +605,10 @@ pub enum Verification {
     /// arena's. Checked first: `storeRoot` needs no parser, so it is
     /// comparable whatever binary reads it.
     StoreRootMismatch { stamped: Hash, recomputed: Hash },
+    /// The store accepted writes that it has not projected yet (ADR-0050
+    /// W3): a daemon stopped between the two. The next one projects them and
+    /// writes the head. The roots can agree all the same.
+    Behind { stamped: Hash, recomputed: Hash },
     /// The store matches, and the stamped `parserId` is not this binary's
     /// against this arena's query overrides: same store, different
     /// derivation.
@@ -654,10 +658,19 @@ pub fn verify_with(db_path: &Path, policy: &crate::head_claim::HeadPolicy) -> Re
     // The stamps become typed only by re-derivation from their witnesses
     // (ADR-0047 §2.3): the arena's store, then this binary's parser inputs.
     let tree = store_tree(&conn)?;
+    let (stamped, recomputed) = (stamped_store, tree.root());
+    // Whether or not the roots agree: the head is durable before the
+    // projection it was written after, so a power loss can keep it alone.
+    if crate::behind::is_behind(&conn)? {
+        return Ok(Verification::Behind {
+            stamped,
+            recomputed,
+        });
+    }
     if Ref::<StoreRoot>::verified(stamped_store, &tree).is_none() {
         return Ok(Verification::StoreRootMismatch {
-            stamped: stamped_store,
-            recomputed: tree.root(),
+            stamped,
+            recomputed,
         });
     }
     let trusted = crate::cmd_parse::trusted_query_hashes_from_env();
@@ -713,6 +726,12 @@ pub fn cmd_verify_head(db: &Path) -> Result<()> {
             recomputed,
         } => bail!(
             "storeRoot mismatch: head stamped {stamped}, the arena's _tree folds to {recomputed}; the store changed after the head was written or the head is not this arena's"
+        ),
+        Verification::Behind {
+            stamped,
+            recomputed,
+        } => bail!(
+            "head stamped {stamped}, the arena's _tree folds to {recomputed}; the store accepted writes it has not projected yet: start the daemon on it, which projects them and writes the head"
         ),
         Verification::ParserIdMismatch {
             stamped,

@@ -130,7 +130,7 @@ fn a_create_of_any_bytes_lands_in_the_store() {
     );
     assert!(!projected(&s, "docs/notes.txt"));
     assert_eq!(
-        accepted.store_root,
+        accepted.store_root.unwrap(),
         cold_root(&[
             ("a.go", Node::File(A, Mode::Regular)),
             ("docs/notes.txt", Node::File(notes, Mode::Regular)),
@@ -154,7 +154,7 @@ fn an_unparseable_write_lands_with_a_diagnostic() {
     let d = crate::tree::diagnostic(&s.conn, "a.go").unwrap().unwrap();
     assert!(d.projected && d.blob == h(half), "{d:?}");
     assert_eq!(
-        accepted.store_root,
+        accepted.store_root.unwrap(),
         cold_root(&[("a.go", Node::File(half, Mode::Regular))])
     );
 }
@@ -187,7 +187,7 @@ fn a_moved_base_with_disjoint_edits_lands_the_merge() {
     assert_eq!(accepted.blobs["a.go"], h(&both));
     assert_eq!(stored_text(&s, "a.go").as_deref(), Some(both.as_str()));
     assert_eq!(
-        accepted.store_root,
+        accepted.store_root.unwrap(),
         cold_root(&[("a.go", Node::File(&*both.leak(), Mode::Regular))])
     );
 }
@@ -286,7 +286,11 @@ fn deletes_and_creates_against_a_moved_path() {
         .unwrap()
         .store_root;
     let same = tree_propose(&s, vec![Proposed::create("a.go", moved.clone().into())]).unwrap();
-    assert_eq!(same.store_root, root, "an identical create changes nothing");
+    assert_eq!(
+        same.store_root.unwrap(),
+        root,
+        "an identical create changes nothing"
+    );
     let err = tree_propose(&s, vec![Proposed::create("a.go", A.into())]).unwrap_err();
     assert_eq!(
         refused(err),
@@ -335,7 +339,7 @@ fn modes_and_symlinks_are_proposals() {
     );
     assert!(!projected(&s, "link.go"), "a symlink is never projected");
     assert_eq!(
-        accepted.store_root,
+        accepted.store_root.unwrap(),
         cold_root(&[
             ("a.go", Node::File(A, Mode::Regular)),
             ("link.go", Node::Link("a.go")),
@@ -465,7 +469,7 @@ fn mkdir_and_rmdir_are_proposals() {
         Some(Entry::Dir)
     );
     assert_eq!(
-        accepted.store_root,
+        accepted.store_root.unwrap(),
         cold_root(&[
             ("a.go", Node::File(A, Mode::Regular)),
             ("empty/inner", Node::Dir),
@@ -562,7 +566,7 @@ fn mkdir_and_rmdir_are_proposals() {
     .unwrap();
     assert_eq!(crate::tree::entry(&s.conn, "sub").unwrap(), None);
     assert_eq!(
-        accepted.store_root,
+        accepted.store_root.unwrap(),
         cold_root(&[("a.go", Node::File(A, Mode::Regular)), ("empty", Node::Dir)])
     );
 }
@@ -596,7 +600,7 @@ fn a_directory_rename_is_one_proposal() {
     );
     assert!(projected(&s, "lib/b.go") && !projected(&s, "pkg/b.go"));
     assert_eq!(
-        accepted.store_root,
+        accepted.store_root.unwrap(),
         cold_root(&[
             ("a.go", Node::File(A, Mode::Regular)),
             ("lib/b.go", Node::File(A, Mode::Regular)),

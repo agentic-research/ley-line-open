@@ -22,20 +22,22 @@ use crate::{Checkout, Derived, Freshness, Options, Scope, Store, StoreFs, StoreS
 
 /// The daemon's living database: the share reads on its reader pool and
 /// proposes on its one writer, the same connections the socket's `propose`
-/// and `read_source` use.
+/// and `read_source` use. It reads the manifest and the bytes, never the
+/// projection, so it does not wait for one that is behind (ADR-0050 W3) as
+/// [`DaemonContext::with_read`] does.
 impl Store for DaemonContext {
     fn with_read<T>(
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        DaemonContext::with_read(self, f)
+        Store::with_read(&self.live_db, f)
     }
 
     fn with_write<T>(
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        DaemonContext::with_write(self, f)
+        Store::with_write(&self.live_db, f)
     }
 
     fn propose(&self, proposal: Proposal) -> anyhow::Result<Landed> {
@@ -141,7 +143,8 @@ impl WorkspaceShares for DaemonShares {
                 "the daemon serving workspace shares has not started".into(),
             )
         })?;
-        let store_root = Store::with_read(ctx.as_ref(), |conn| {
+        // The projection's root is the store's: this waits until it is.
+        let store_root = DaemonContext::with_read(ctx, |conn| {
             Ok(DerivedFrom::read(conn)?.map(|derived| derived.store_root))
         })
         .map_err(|error| {

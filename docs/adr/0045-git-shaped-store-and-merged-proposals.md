@@ -147,6 +147,12 @@ The row is a function of the bytes and the grammar, so a proposal and a cold par
 tree write the same rows. A file whose next version parses cleanly loses its row in the same
 transaction.
 
+**Amendment (2026-12-29, ADR-0050 W3).** A write through a mount is accepted before it is projected.
+Until the pass that takes it in commits, its `_source` rows are those of the bytes it replaced and
+its diagnostic is absent, in `live.db` only: whoever reads the projection waits for that pass, and
+no published arena holds such a state. A file is also not projectable when the parser panics on it
+or it has more nodes than one file's ordinals can name; both failed the whole pass before.
+
 `projection-v7` adds `_tree` and `_parse_diagnostics`. A v6 arena is refused at parse open and
 rebuilt cold, as every earlier shape change was.
 

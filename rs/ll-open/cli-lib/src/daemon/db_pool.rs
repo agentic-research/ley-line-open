@@ -60,7 +60,23 @@ impl r2d2::ManageConnection for ReaderManager {
     }
 
     fn has_broken(&self, conn: &mut Connection) -> bool {
-        super::sql_read_only::temp_is_open(conn)
+        // One returned inside a transaction (its reader panicked) would
+        // serve that snapshot to the next.
+        !conn.is_autocommit() || super::sql_read_only::temp_is_open(conn)
+    }
+}
+
+/// Run `f`, which may wait for the writer, without holding up the tasks of
+/// the async runtime whose worker this is. Whoever has the writer may be
+/// waiting for one of those (an enrichment, for its language server), so
+/// readers parked on every worker would never be let go.
+fn off_the_runtime<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
     }
 }
 
@@ -192,12 +208,92 @@ impl LiveDb {
     /// Land a proposal on the writer, in one pass with the others waiting
     /// for it (ADR-0050 W2). Blocks as taking the writer does.
     pub fn propose(&self, proposal: Proposal) -> Result<Landed> {
-        self.proposals.submit(&self.writer, proposal)
+        off_the_runtime(|| self.proposals.submit(&self.writer, proposal))
     }
 
     #[cfg(test)]
     pub(crate) fn wait_for_proposals(&self, n: usize) {
         self.proposals.wait_for(n);
+    }
+
+    /// Run `f` on a reader held to one snapshot, in which the projection is
+    /// not behind what the store had accepted when this was called (ADR-0050
+    /// W3). Where it is behind, this takes the writer and catches it up; the
+    /// snapshot is then taken before anything more is accepted, so a stream
+    /// of writes does not put a reader off for ever.
+    ///
+    /// Not from a thread that holds `writer`.
+    pub fn projected<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let writer = || Ok(self.writer.lock());
+        self.read_projected(self.reader_pool.connection_timeout(), writer, f)
+    }
+
+    /// [`LiveDb::projected`], waiting no longer than `wait` for a reader, nor
+    /// for the writer where the projection is behind.
+    pub fn projected_within<T>(
+        &self,
+        wait: std::time::Duration,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        let writer = || {
+            self.writer.try_lock_for(wait).with_context(|| {
+                format!("the projection is behind, and the writer was busy for {wait:?}")
+            })
+        };
+        self.read_projected(wait, writer, f)
+    }
+
+    fn read_projected<'a, T>(
+        &'a self,
+        wait: std::time::Duration,
+        writer: impl FnOnce() -> Result<parking_lot::MutexGuard<'a, Connection>>,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        let reader = || {
+            let conn = self
+                .reader_pool
+                .get_timeout(wait)
+                .map_err(|e| anyhow::anyhow!("reader pool checkout failed: {e}"))?;
+            conn.execute_batch("BEGIN")?;
+            // The snapshot is the one this reads.
+            let behind = crate::behind::is_behind(&conn)?;
+            anyhow::Ok((conn, behind))
+        };
+        let (mut conn, behind) = reader()?;
+        if behind {
+            // Back to the pool first: a thread that waits for the writer
+            // holds no reader, which the mounts take without waiting.
+            conn.execute_batch("ROLLBACK")?;
+            drop(conn);
+            (conn, _) = off_the_runtime(|| {
+                let writer = writer()?;
+                crate::behind::catch_up(&writer)?;
+                reader()
+            })?;
+        }
+        let out = f(&mut conn);
+        // The transaction only read, so how it ends changes nothing, and an
+        // error of `f` may have ended it.
+        if !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK")?;
+        }
+        out
+    }
+
+    /// The writer, with the projection caught up: what a pass that reads or
+    /// extends the projection takes.
+    pub fn projected_writer(&self) -> Result<parking_lot::MutexGuard<'_, Connection>> {
+        off_the_runtime(|| {
+            let writer = self.writer.lock();
+            crate::behind::catch_up(&writer)?;
+            Ok(writer)
+        })
+    }
+
+    /// The writer, whatever the projection owes: what a parse pass takes,
+    /// which takes in what is owed itself.
+    pub(crate) fn unprojected_writer(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        off_the_runtime(|| self.writer.lock())
     }
 
     /// Ask the daemon's publisher to publish what has committed. Returns at

@@ -53,7 +53,10 @@ pub fn rebuild(from: &Connection, into: &Connection, grant: &Grant) -> Result<Re
          before ADR-0040 D6); reparse it with this binary first",
     )?;
     let tree = crate::store_root::store_tree(from)?;
-    if Ref::<StoreRoot>::verified(stamp.store_root, &tree).is_none() {
+    // A store that accepted writes it has not projected yet (ADR-0050 W3) is
+    // stamped with the tree before them, and this projects its own.
+    let behind = crate::behind::is_behind(from)?;
+    if !behind && Ref::<StoreRoot>::verified(stamp.store_root, &tree).is_none() {
         bail!(
             "refusing to rebuild: the arena's _tree manifest folds to storeRoot {}, \
              but derived_from names {}",
@@ -120,11 +123,11 @@ pub fn rebuild(from: &Connection, into: &Connection, grant: &Grant) -> Result<Re
     crate::cmd_parse::parse_tree_from_memory(into, Path::new(&source_root), &files, &edits)?;
     let derived_from = DerivedFrom::read(into)?
         .context("the rebuilt arena records no derived_from; the parse did not stamp it")?;
-    if *grant == Grant::Whole && derived_from.store_root != stamp.store_root {
+    if *grant == Grant::Whole && derived_from.store_root != tree.root() {
         bail!(
-            "rebuild landed storeRoot {}, but the arena it was rebuilt from names {}",
+            "rebuild landed storeRoot {}, but the arena it was rebuilt from folds to {}",
             derived_from.store_root,
-            stamp.store_root
+            tree.root()
         );
     }
     Ok(Rebuilt {

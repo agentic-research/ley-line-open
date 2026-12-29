@@ -10,20 +10,21 @@ use super::*;
 use crate::source_write::{Base, Refusal};
 
 /// A store, its writer, and the directory it is checked out in.
-struct Store {
-    conn: Connection,
-    checkout: TempDir,
+pub(crate) struct Store {
+    pub conn: Connection,
+    pub checkout: TempDir,
     _db: TempDir,
 }
 
-const START: [(&str, &str); 4] = [
+const START: [(&str, &str); 5] = [
+    ("a/half.go", "package a\n\nfunc Half( {\n"),
     ("a/one.go", "package a\n\nfunc One() { Two() }\n"),
     ("a/two.go", "package a\n\nfunc Two() {}\n"),
     ("b/note.txt", "first\nsecond\nthird\n"),
     ("top.go", "package top\n\nfunc Top() { One() }\n"),
 ];
 
-fn store() -> Store {
+pub(crate) fn store() -> Store {
     let checkout = TempDir::new().unwrap();
     for (path, text) in START {
         let at = checkout.path().join(path);
@@ -41,20 +42,28 @@ fn store() -> Store {
     }
 }
 
-fn proposal(checkout: &Path, writes: Vec<Proposed>) -> Proposal {
+/// Checked out as a mount asks: each path and the directories it is in.
+pub(crate) fn proposal(checkout: &Path, writes: Vec<Proposed>) -> Proposal {
+    let mut scope: Vec<String> = writes.iter().map(|w| w.path.clone()).collect();
+    let above: BTreeSet<String> = scope
+        .iter()
+        .flat_map(|p| crate::tree::parents(p).map(String::from))
+        .collect();
+    scope.extend(above);
     Proposal {
         grant: Grant::Whole,
-        scope: writes.iter().map(|w| w.path.clone()).collect(),
+        scope,
         writes,
         precheck: None,
         checkout: Some(Checkout {
             dir: checkout.to_path_buf(),
             lang_filter: None,
         }),
+        ahead: false,
     }
 }
 
-fn create(checkout: &Path, path: &str) -> Proposal {
+pub(crate) fn create(checkout: &Path, path: &str) -> Proposal {
     proposal(
         checkout,
         vec![Proposed::create(path, format!("{path}\n").into_bytes())],
@@ -63,7 +72,7 @@ fn create(checkout: &Path, path: &str) -> Proposal {
 
 /// What the proposer is told, but for where `s` is checked out and the state
 /// it landed in: a batch has one, and members run alone have one each.
-fn told(s: &Store, outcome: &Result<Landed>) -> String {
+pub(crate) fn told(s: &Store, outcome: &Result<Landed>) -> String {
     let told = match outcome {
         Ok(Landed { accepted, checkout }) => {
             let a = accepted;
@@ -89,15 +98,14 @@ fn rows(conn: &Connection, sql: &str) -> Vec<String> {
     .collect()
 }
 
-/// Everything a reader can tell two stores apart by, with each row named by
-/// its file and ordinal: the row ids are the arena's own.
-fn contents(s: &Store) -> Vec<Vec<String>> {
+/// Everything a reader can tell two projections apart by, with each row named
+/// by its file and ordinal: the row ids are the arena's own.
+pub(crate) fn projection(conn: &Connection) -> Vec<Vec<String>> {
     let mask = leyline_schema::NID_ORDINAL_MASK;
     let mut all: Vec<Vec<String>> = [
         "SELECT path, mode, blob_hash FROM _tree ORDER BY path".to_owned(),
-        "SELECT path FROM _parse_diagnostics ORDER BY path".to_owned(),
-        "SELECT path, blob_hash, mode FROM _checkout_index ORDER BY path".to_owned(),
-        "SELECT path FROM _checkout_conflict ORDER BY path".to_owned(),
+        "SELECT path, blob_hash, projected, message FROM _parse_diagnostics ORDER BY path"
+            .to_owned(),
         "SELECT value FROM _meta WHERE key IN ('unbound_facts', 'derived_from') ORDER BY key"
             .to_owned(),
         "SELECT id, content_hash FROM _source ORDER BY id".to_owned(),
@@ -106,7 +114,7 @@ fn contents(s: &Store) -> Vec<Vec<String>> {
             .to_owned(),
     ]
     .iter()
-    .map(|sql| rows(&s.conn, sql))
+    .map(|sql| rows(conn, sql))
     .collect();
     for (table, columns) in [
         ("v_ast_hash", "start_byte, end_byte"),
@@ -114,12 +122,31 @@ fn contents(s: &Store) -> Vec<Vec<String>> {
         ("v_node_refs_hash", "token"),
     ] {
         all.push(rows(
-            &s.conn,
+            conn,
             &format!(
                 "SELECT s.id, t.nid & {mask}, t.node_hash, {columns} FROM {table} t \
                    JOIN _source s ON s.file_id = t.nid >> 24 ORDER BY 1, 2, 3, 4"
             ),
         ));
+    }
+    all
+}
+
+/// The projection a cold parse of what the store holds would make.
+pub(crate) fn projected_cold(conn: &Connection) -> Vec<Vec<String>> {
+    let cold = Connection::open_in_memory().unwrap();
+    crate::cmd_rebuild::rebuild(conn, &cold, &Grant::Whole).unwrap();
+    projection(&cold)
+}
+
+/// [`projection`], and what the checkout holds and is recorded to hold.
+pub(crate) fn contents(s: &Store) -> Vec<Vec<String>> {
+    let mut all = projection(&s.conn);
+    for sql in [
+        "SELECT path, blob_hash, mode FROM _checkout_index ORDER BY path",
+        "SELECT path FROM _checkout_conflict ORDER BY path",
+    ] {
+        all.push(rows(&s.conn, sql));
     }
     let mut disk = Vec::new();
     let walked = crate::walk::walk_tree(s.checkout.path()).unwrap();
@@ -154,7 +181,7 @@ fn batched(s: &Store, proposals: Vec<Proposal>) -> (Vec<Result<Landed>>, usize) 
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Read {
+pub(crate) enum Read {
     Nothing,
     /// What the store held at the start.
     Start,
@@ -162,14 +189,15 @@ enum Read {
 }
 
 #[derive(Clone, Debug)]
-enum Step {
+pub(crate) enum Step {
     Write(&'static str, u8, Read, bool),
     Delete(&'static str, Read),
     Mkdir(&'static str),
     Rmdir(&'static str),
 }
 
-const PATHS: [&str; 12] = [
+const PATHS: [&str; 13] = [
+    "a/half.go",
     "a/one.go",
     "a/two.go",
     "a/new.go",
@@ -184,11 +212,11 @@ const PATHS: [&str; 12] = [
     "new/file.txt",
 ];
 
-fn step() -> impl Strategy<Value = Step> {
+pub(crate) fn step() -> impl Strategy<Value = Step> {
     let path = prop::sample::select(PATHS.to_vec());
     let read = prop::sample::select(vec![Read::Nothing, Read::Start, Read::Start, Read::Any]);
     prop_oneof![
-        5 => (path.clone(), 0..4u8, read.clone(), any::<bool>())
+        5 => (path.clone(), 0..5u8, read.clone(), any::<bool>())
             .prop_map(|(p, v, r, x)| Step::Write(p, v, r, x)),
         2 => (path.clone(), read).prop_map(|(p, r)| Step::Delete(p, r)),
         1 => path.clone().prop_map(Step::Mkdir),
@@ -198,7 +226,7 @@ fn step() -> impl Strategy<Value = Step> {
 
 /// The proposal a step makes. Its bases are what the store held at the
 /// start, so a later one is often stale, or merges.
-fn write_of(step: &Step) -> Proposed {
+pub(crate) fn write_of(step: &Step) -> Proposed {
     let held = |path: &str| {
         START
             .iter()
@@ -216,6 +244,8 @@ fn write_of(step: &Step) -> Proposed {
                 // Edits of different lines, so that some of them merge.
                 (Some(text), 0) => format!("{text}// at the end\n"),
                 (Some(text), 1) => format!("// at the start\n{text}"),
+                (Some(text), 2) => text.to_string(),
+                (_, 3) => "package v3\n\nfunc V3( {\n".to_string(),
                 (_, v) => format!("package v{v}\n\nfunc V{v}() {{ One() }}\n"),
             };
             let mode = if *executable {
@@ -281,7 +311,7 @@ fn a_refusal_is_the_members_own() {
     );
     assert_eq!(batches, 1);
     let roots: Vec<_> = [&outcomes[0], &outcomes[2]]
-        .map(|o| o.as_ref().unwrap().accepted.store_root)
+        .map(|o| o.as_ref().unwrap().accepted.store_root.unwrap())
         .to_vec();
     assert_eq!(roots[0], roots[1]);
     assert_eq!(roots[0], crate::store_root::store_root(&s.conn).unwrap());
@@ -457,7 +487,7 @@ fn members_after_one_of_another_root_land_as_they_would_alone() {
         };
         let roots: Vec<Hash> = outcomes
             .iter()
-            .map(|o| o.as_ref().unwrap().accepted.store_root)
+            .map(|o| o.as_ref().unwrap().accepted.store_root.unwrap())
             .collect();
         assert_eq!(roots[0] == roots[1], together, "the first two share a pass");
         let under = rows(&s.conn, "SELECT id, path FROM _source ORDER BY id")
@@ -628,6 +658,32 @@ fn a_batch_is_bounded_in_paths_and_bytes() {
     );
 }
 
+/// The first proposal to a checkout that no reconcile has seen is accepted
+/// like any other: the directory's older bytes are no edit to it.
+#[test]
+fn a_first_proposal_is_not_undone_by_its_checkout() {
+    for ahead in [false, true] {
+        let s = store();
+        s.conn
+            .execute_batch("DROP TABLE _checkout_index; DROP TABLE _checkout_conflict;")
+            .unwrap();
+        let text = b"package top\n\nfunc First() {}\n".to_vec();
+        let write = Proposed::write("top.go", Base::Any, text.clone());
+        let proposal = Proposal {
+            ahead,
+            ..proposal(s.checkout.path(), vec![write])
+        };
+        let landed = land(&s.conn, vec![proposal]).pop().unwrap().unwrap();
+        assert_eq!(landed.checkout, Ok(None));
+        assert_eq!(
+            std::fs::read(s.checkout.path().join("top.go")).unwrap(),
+            text
+        );
+        let held = crate::tree::entry(&s.conn, "top.go").unwrap().unwrap();
+        assert_eq!(held.blob(), Some(landed.accepted.blobs["top.go"]));
+    }
+}
+
 /// The queue: proposals that arrive while the writer is held land in one
 /// pass when it is free, each on its own thread with its own outcome.
 #[test]
@@ -645,7 +701,7 @@ fn proposals_that_wait_for_the_writer_land_together() {
                 let landed = queue.submit(&writer, create(&dir, &path)).unwrap();
                 assert!(landed.accepted.blobs.contains_key(&path));
                 assert!(dir.join(&path).exists(), "checked out before the answer");
-                landed.accepted.store_root
+                landed.accepted.store_root.unwrap()
             })
         })
         .collect();

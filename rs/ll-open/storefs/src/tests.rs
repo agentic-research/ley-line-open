@@ -75,10 +75,41 @@ impl Clock for TestClock {
     }
 }
 
+/// The daemon's living database, counting the proposals that land in it.
+pub(crate) struct Counted {
+    live: LiveDb,
+    landed: std::sync::atomic::AtomicUsize,
+}
+
+impl std::ops::Deref for Counted {
+    type Target = LiveDb;
+
+    fn deref(&self) -> &LiveDb {
+        &self.live
+    }
+}
+
+impl Store for Counted {
+    fn with_read<T>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        self.live.with_read(f)
+    }
+
+    fn with_write<T>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        self.live.with_write(f)
+    }
+
+    fn propose(&self, proposal: Proposal) -> anyhow::Result<Landed> {
+        let landed = Store::propose(&self.live, proposal)?;
+        self.landed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(landed)
+    }
+}
+
 pub(crate) struct Fixture {
     pub(crate) _db_dir: TempDir,
     pub(crate) src: TempDir,
-    pub(crate) fs: StoreFs<Arc<LiveDb>>,
+    pub(crate) fs: StoreFs<Arc<Counted>>,
     pub(crate) clock: Arc<TestClock>,
 }
 
@@ -120,7 +151,10 @@ pub(crate) fn fixture_derived(
         std::fs::write(p, text).unwrap();
     }
     let db_dir = tempfile::tempdir().unwrap();
-    let live = Arc::new(LiveDb::open_fresh_for_test(&db_dir.path().join("live.db")));
+    let live = Arc::new(Counted {
+        live: LiveDb::open_fresh_for_test(&db_dir.path().join("live.db")),
+        landed: Default::default(),
+    });
     live.with_write(|conn| {
         leyline_cli_lib::cmd_parse::parse_into_conn(conn, src.path(), None, None)?;
         leyline_cli_lib::checkout::ensure_tables(conn)
@@ -191,27 +225,18 @@ fn stored(f: &Fixture, path: &str) -> bool {
         .unwrap()
 }
 
-/// Count the projection passes (one per landed proposal) from here on: a
-/// temp trigger on the writer's connection counts each `derived_from`
-/// stamp, which every pass writes once.
-pub(crate) fn count_passes(f: &Fixture) {
+/// Count [`landed`] from here.
+pub(crate) fn count_landed(f: &Fixture) {
     f.fs.store()
-        .with_write(|conn| {
-            conn.execute_batch(
-                "CREATE TEMP TABLE passes (n INTEGER);
-                 CREATE TEMP TRIGGER count_pass AFTER INSERT ON main._meta
-                   WHEN NEW.key = 'derived_from'
-                 BEGIN INSERT INTO passes VALUES (1); END;",
-            )?;
-            Ok(())
-        })
-        .unwrap();
+        .landed
+        .store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub(crate) fn passes(f: &Fixture) -> i64 {
+/// The proposals that landed since [`count_landed`].
+pub(crate) fn landed(f: &Fixture) -> usize {
     f.fs.store()
-        .with_write(|conn| Ok(conn.query_row("SELECT count(*) FROM passes", [], |r| r.get(0))?))
-        .unwrap()
+        .landed
+        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 pub(crate) fn on_disk(f: &Fixture, path: &str) -> Option<String> {
@@ -420,7 +445,7 @@ fn an_accepted_flush_lands_in_the_store_and_advances_the_handles_base() {
 
 /// A store that counts [`Store::request_publish`] calls.
 struct Publishing {
-    inner: Arc<LiveDb>,
+    inner: Arc<Counted>,
     published: std::sync::atomic::AtomicUsize,
 }
 
@@ -1070,11 +1095,11 @@ fn a_created_file_that_does_not_parse_lands_and_its_fix_lands_over_it() {
 #[test]
 fn a_file_in_no_projected_language_lands_in_the_store() {
     let f = fixture(whole());
-    count_passes(&f);
+    count_landed(&f);
     let (h, flushed) = create_file(&f, ROOT_INODE, "notes.txt", "hello\n");
     assert_eq!(flushed, Ok(()));
     f.fs.release(h);
-    assert_eq!(passes(&f), 1, "the flush was one proposal");
+    assert_eq!(landed(&f), 1, "the flush was one proposal");
     assert!(stored(&f, "notes.txt"));
     let notes = ino(&f, "notes.txt");
     assert_eq!(f.fs.getattr(notes, None).unwrap().0.size, 6);
@@ -1150,11 +1175,11 @@ fn unlink_answers_its_errnos() {
 fn write_temp_then_rename_over_the_original_is_one_proposal() {
     let f = fixture_with(whole(), true, A);
     let a = ino(&f, "a.go");
-    count_passes(&f);
+    count_landed(&f);
     let (h, flushed) = create_file(&f, ROOT_INODE, "a.go.tmp.4242.1700000000", A_EDIT);
     assert_eq!(flushed, Ok(()));
     f.fs.release(h);
-    assert_eq!(passes(&f), 1, "the temp file's flush");
+    assert_eq!(landed(&f), 1, "the temp file's flush");
     assert_eq!(
         f.fs.rename(
             ROOT_INODE,
@@ -1165,7 +1190,7 @@ fn write_temp_then_rename_over_the_original_is_one_proposal() {
         ),
         Ok(())
     );
-    assert_eq!(passes(&f), 2, "the rename is one proposal");
+    assert_eq!(landed(&f), 2, "the rename is one proposal");
     assert_eq!(read_source(&f, "a.go").0, A_EDIT.as_bytes());
     assert_eq!(on_disk(&f, "a.go").as_deref(), Some(A_EDIT));
     assert_eq!(
@@ -1184,13 +1209,13 @@ fn rename_moves_a_stored_file_in_one_proposal_and_its_handle_follows() {
     let f = fixture_with(whole(), true, A);
     let a = ino(&f, "a.go");
     let h = f.fs.open(a, O_RDWR).unwrap().handle;
-    count_passes(&f);
+    count_landed(&f);
     let pkg = ino(&f, "pkg");
     assert_eq!(
         f.fs.rename(ROOT_INODE, b"a.go", pkg, b"moved.go", 0),
         Ok(())
     );
-    assert_eq!(passes(&f), 1);
+    assert_eq!(landed(&f), 1);
     assert!(!stored(&f, "a.go"));
     assert_eq!(read_source(&f, "pkg/moved.go").0, A.as_bytes());
     assert_eq!(on_disk(&f, "a.go"), None);
@@ -1215,7 +1240,7 @@ fn rename_over_an_existing_file_replaces_it() {
     f.fs.release(h);
     assert!(stored(&f, "b-new.go"));
     let pkg = ino(&f, "pkg");
-    count_passes(&f);
+    count_landed(&f);
     let replaced = format!("{B}// replaced\n");
     let h = f.fs.open(ino(&f, "b-new.go"), O_RDWR).unwrap().handle;
     assert_eq!(f.fs.write(h, 0, replaced.as_bytes()), Ok(replaced.len()));
@@ -1224,7 +1249,7 @@ fn rename_over_an_existing_file_replaces_it() {
         f.fs.rename(ROOT_INODE, b"b-new.go", pkg, b"b.go", 0),
         Ok(())
     );
-    assert_eq!(passes(&f), 2, "the flush and the rename");
+    assert_eq!(landed(&f), 2, "the flush and the rename");
     assert!(!stored(&f, "b-new.go"));
     assert_eq!(read_source(&f, "pkg/b.go").0, replaced.as_bytes());
     assert_eq!(on_disk(&f, "pkg/b.go").as_deref(), Some(replaced.as_str()));

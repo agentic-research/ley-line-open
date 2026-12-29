@@ -795,7 +795,7 @@ fn op_reparse(
         .as_deref()
         .filter(|dir| same_directory(dir, &source_dir));
     ctx.state.write().phase = DaemonPhase::Parsing;
-    let parsed = ctx.with_write(|conn| match checkout {
+    let parsed = ctx.with_pass(|conn| match checkout {
         Some(dir) => {
             let reconciled = crate::checkout::reconcile(conn, dir, lang, scope)?;
             if let Some(problems) = reconciled.problems() {
@@ -1247,25 +1247,20 @@ fn op_read_content(ctx: &DaemonContext, id: &str) -> Result<String> {
 fn op_read_source(ctx: &DaemonContext, req: &ReadSourceRequest) -> Result<String> {
     let path = req.path.as_str();
     ctx.with_read(|conn| {
-        conn.execute_batch("BEGIN")?;
-        let read = (|| -> Result<(String, String, String, Option<leyline_core::Hash>)> {
-            // The manifest entry (ADR-0045 T1) is what `propose` checks a
-            // base against, so the hash is read from the same row.
-            let entry = crate::tree::entry(conn, path)?
-                .with_context(|| format!("read_source: no stored source for '{path}'"))?;
-            let crate::tree::Entry::File { blob, mode } = entry else {
-                anyhow::bail!("read_source: '{path}' is a directory");
-            };
-            let bytes = crate::tree::blob_bytes(conn, blob)?.with_context(|| {
-                format!("read_source: the store holds no blob {blob} for '{path}'")
-            })?;
-            let store_root = crate::store_root::DerivedFrom::read(conn)?.map(|d| d.store_root);
-            let content = String::from_utf8(bytes)
-                .with_context(|| format!("read_source: '{path}' is not UTF-8"))?;
-            Ok((content, blob.to_string(), mode.octal(), store_root))
-        })();
-        conn.execute_batch("COMMIT")?;
-        let (content, blob_hash, mode, store_root) = read?;
+        // The manifest entry (ADR-0045 T1) is what `propose` checks a
+        // base against, so the hash is read from the same row, and the root
+        // from the same snapshot ([`DaemonContext::with_read`]).
+        let entry = crate::tree::entry(conn, path)?
+            .with_context(|| format!("read_source: no stored source for '{path}'"))?;
+        let crate::tree::Entry::File { blob, mode } = entry else {
+            anyhow::bail!("read_source: '{path}' is a directory");
+        };
+        let bytes = crate::tree::blob_bytes(conn, blob)?
+            .with_context(|| format!("read_source: the store holds no blob {blob} for '{path}'"))?;
+        let store_root = crate::store_root::DerivedFrom::read(conn)?.map(|d| d.store_root);
+        let content = String::from_utf8(bytes)
+            .with_context(|| format!("read_source: '{path}' is not UTF-8"))?;
+        let (blob_hash, mode) = (blob.to_string(), mode.octal());
 
         let mut builder = capnp::message::Builder::new_default();
         let mut root: leyline_public_schema::daemon_capnp::read_source_response::Builder =
@@ -1391,6 +1386,8 @@ fn op_propose(ctx: &DaemonContext, req: ProposeRequest) -> Result<String> {
                 dir,
                 lang_filter: ctx.lang_filter.clone(),
             }),
+            // The reply names the root the projection was built from.
+            ahead: false,
         })
     });
 
@@ -1413,7 +1410,10 @@ fn op_propose(ctx: &DaemonContext, req: ProposeRequest) -> Result<String> {
             // `ley-line-open-8c8ded`); `snapshot` publishes on demand.
             ctx.live_db.request_publish();
             root.set_ok(true);
-            root.set_store_root(accepted.store_root.to_string());
+            let store_root = accepted
+                .store_root
+                .context("a proposal that waits for its projection has its root")?;
+            root.set_store_root(store_root.to_string());
             let mut blobs = root.reborrow().init_blobs(accepted.blobs.len() as u32);
             for (i, (path, hash)) in accepted.blobs.iter().enumerate() {
                 let mut b = blobs.reborrow().get(i as u32);
@@ -9135,6 +9135,50 @@ mod tests {
             );
             topics.push(ev.topic);
         }
+    }
+
+    /// ADR-0050 W3: where an accepted write cannot be projected as the store
+    /// holds it, a query says so instead of answering from before it, and a
+    /// reparse of the tree is the way out.
+    #[tokio::test]
+    async fn a_reparse_recovers_a_store_that_cannot_catch_up() {
+        use crate::source_write::{Base, Proposed};
+        let (dir, ctx) = setup();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.go"), PROPOSE_A).unwrap();
+        let reparse = json!({"op": "reparse", "source": src.to_string_lossy()});
+        let query =
+            json!({"op": "query", "sql": "SELECT token FROM node_defs WHERE token = 'New'"});
+        let response = request(&ctx, Transport::Socket, reparse.clone()).await;
+        assert_eq!(response["ok"], true, "{response}");
+
+        let new = b"package a\n\nfunc New() {}\n".to_vec();
+        let write = Proposed::write("a.go", Base::Any, new);
+        let root = src.canonicalize().unwrap();
+        let landed = ctx
+            .propose(crate::source_write::batch::Proposal {
+                ahead: true,
+                ..crate::source_write::batch::tests::proposal(&root, vec![write])
+            })
+            .unwrap();
+        assert_eq!(landed.accepted.store_root, None, "accepted ahead");
+        let blob = landed.accepted.blobs["a.go"];
+        ctx.live_db
+            .writer
+            .lock()
+            .execute(
+                "UPDATE source_blobs SET blob_bytes = X'00' WHERE blob_hash = ?1",
+                [blob.as_bytes().as_slice()],
+            )
+            .unwrap();
+        let response = request(&ctx, Transport::Socket, query.clone()).await;
+        assert!(response["error"].to_string().contains("a.go"), "{response}");
+
+        let response = request(&ctx, Transport::Socket, reparse).await;
+        assert_eq!(response["ok"], true, "{response}");
+        let response = request(&ctx, Transport::Socket, query).await;
+        assert!(response.to_string().contains("New"), "{response}");
     }
 
     /// The table of requests and the exact events each must emit. Run in

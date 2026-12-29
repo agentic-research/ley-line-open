@@ -206,6 +206,16 @@ pub fn staging_path(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}.leyline-checkout"))
 }
 
+/// Whether the store has a checkout index. Asked before every landing, so it
+/// reads the schema only where there may be none.
+pub(crate) fn has_index(conn: &Connection) -> Result<bool> {
+    match conn.prepare_cached("SELECT 1 FROM _checkout_index") {
+        Ok(_) => Ok(true),
+        Err(_) if !table_exists(conn, "_checkout_index")? => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Create the checkout's tables. An index created over a store that already
 /// holds entries starts as the store: the agreement every parse before the
 /// index existed left behind, so an edit made while an upgraded daemon was
@@ -296,10 +306,37 @@ pub fn reconcile(
         }
     }
 
+    // A directory that left the source directory took what was in it, and
+    // each of those paths is judged as itself: one the store has changed
+    // since is a conflict, and the rest leave the projection with it.
+    let mut on_disk = crate::walk::Entries::new(dir);
+    let mut within: Vec<String> = Vec::new();
+    if scope.is_some() {
+        for (rel, held) in &stored {
+            if *held == Entry::Dir
+                && inside(rel)
+                && !matches!(on_disk.at(rel), Ok(Some(m)) if m.is_dir())
+            {
+                within.extend(crate::tree::under(conn, rel)?.into_iter().map(|(p, _)| p));
+            }
+        }
+        for rel in &within {
+            if let Some(entry) = crate::tree::entry(conn, rel)? {
+                stored.insert(rel.clone(), entry);
+            }
+            if let Some(stat) = crate::tree::stat(conn, rel)? {
+                stats.insert(rel.clone(), stat);
+            }
+            if let Some(entry) = index_entry(conn, rel)? {
+                index.insert(rel.clone(), entry);
+            }
+        }
+    }
+
     // Every path the store holds is the checkout's: `--language` narrows the
     // projection, not the checkout (ADR-0045 T3).
     let paths: BTreeSet<String> = match scope {
-        Some(paths) => paths.iter().cloned().collect(),
+        Some(paths) => paths.iter().cloned().chain(within).collect(),
         None => {
             let walked = crate::walk::walk_tree(dir)?;
             walked
@@ -339,7 +376,6 @@ pub fn reconcile(
         Ok(None)
     };
     let mut hashed = 0usize;
-    let mut on_disk = crate::walk::Entries::new(dir);
     for rel in &paths {
         if !inside(rel) {
             continue;
@@ -480,6 +516,18 @@ pub fn reconcile(
     for c in &conflicts {
         log::warn!("checkout conflict: {c}");
         keeps.push((c.path.clone(), c.stored));
+    }
+    // And so do the directories it is in, which the source directory may
+    // have lost or replaced: one that left the store would take it along.
+    let in_dirs: BTreeSet<String> = keeps
+        .iter()
+        .filter(|(_, held)| held.is_some())
+        .flat_map(|(rel, _)| crate::tree::parents(rel).map(String::from))
+        .collect();
+    for dir in in_dirs {
+        if !matches!(on_disk.at(&dir), Ok(Some(m)) if m.is_dir()) {
+            keeps.push((dir, Some(Entry::Dir)));
+        }
     }
     let mut kept = BTreeMap::new();
     let mut kept_dirs = BTreeSet::new();
@@ -860,7 +908,7 @@ fn stat_pair(meta: &std::fs::Metadata) -> (i64, i64) {
     (mtime, meta.len() as i64)
 }
 
-fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -1058,6 +1106,38 @@ mod tests {
         assert_eq!(classify(Some(z), y, Some(x)), Action::Conflict);
         assert_eq!(classify(None, y, Some(x)), Action::Conflict);
         assert_eq!(classify(Some(z), y, None), Action::Conflict);
+    }
+
+    /// A directory that is gone takes the files the store holds as they were
+    /// there, with their rows, though the scope names only the directory. One
+    /// the store has changed since is a conflict, and stays.
+    #[test]
+    fn each_file_of_a_directory_that_is_gone_is_judged_as_itself() {
+        use crate::source_write::batch::tests::{projected_cold, projection, proposal, store};
+        use crate::source_write::batch::{Proposal, land};
+        use crate::source_write::{Base, Proposed};
+        let s = store();
+        let at = s.checkout.path();
+        let kept = b"package a\n\nfunc Kept() {}\n".to_vec();
+        // Nothing checks this one out.
+        let write = Proposed::write("a/two.go", Base::Any, kept.clone());
+        let unseen = Proposal {
+            checkout: None,
+            ..proposal(at, vec![write])
+        };
+        let landed = land(&s.conn, vec![unseen]).pop().unwrap().unwrap();
+        std::fs::remove_dir_all(at.join("a")).unwrap();
+
+        let reconciled = reconcile(&s.conn, at, None, Some(&["a".to_string()])).unwrap();
+        let conflicts: Vec<_> = reconciled.conflicts.iter().map(|c| &c.path[..]).collect();
+        assert_eq!(conflicts, ["a/two.go"]);
+        let left: Vec<_> = crate::tree::under(&s.conn, "a").unwrap();
+        let [(path, entry)] = &left[..] else {
+            panic!("one file is left: {left:?}")
+        };
+        assert_eq!(path, "a/two.go");
+        assert_eq!(entry.blob(), Some(landed.accepted.blobs["a/two.go"]));
+        assert_eq!(projection(&s.conn), projected_cold(&s.conn));
     }
 
     /// A path the store does not hold: the same table with the store's side

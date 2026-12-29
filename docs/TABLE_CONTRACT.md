@@ -448,6 +448,7 @@ carries them.
 | Table | Purpose |
 |-------|---------|
 | `_checkout_index` | `path TEXT PRIMARY KEY` → `blob_hash BLOB`, `mode INTEGER NOT NULL` (git mode, default `0o100644`): the entry last written into the source directory or read from it — git's index. A directory's `blob_hash` is empty (`X''`). Startup, the watcher, `reparse` and every accepted proposal compare the directory and `_source.content_hash` each against it. |
+| `_projection_behind` | `path TEXT PRIMARY KEY`: the paths a mount wrote whose projection is not built yet (ADR-0050 W3, `rs/ll-open/cli-lib/src/behind.rs`). Written in the transaction that accepts them and emptied by the parse pass that projects them. Always empty in a published arena: a publish waits for that pass. |
 | `_checkout_conflict` | Paths whose directory bytes and stored bytes both moved, to different bytes, since the index: `disk_hash` (NULL when deleted on disk), `stored_hash` (NULL when a proposal deleted the file), `index_hash`. Neither side is overwritten; the row leaves when the two agree. |
 
 `_tree` paths are byte-distinct, and a checkout keeps them distinct on disk: a proposal that

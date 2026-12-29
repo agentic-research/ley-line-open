@@ -465,8 +465,9 @@ pub struct Accepted {
     /// The directories the proposal made, and removed.
     pub mkdirs: BTreeSet<String>,
     pub rmdirs: BTreeSet<String>,
-    /// The arena's `storeRoot` after the proposal.
-    pub store_root: Hash,
+    /// The arena's `storeRoot` after the proposal; `None` when it was
+    /// accepted ahead of its projection (ADR-0050 W3), which names the root.
+    pub store_root: Option<Hash>,
     /// A step after `COMMIT` that failed (moving the sidecars into place,
     /// an index build, the head write). The proposal is applied either
     /// way; the arena's head and sidecars may describe the previous state
@@ -512,7 +513,7 @@ pub struct Accepted {
 pub fn propose(conn: &Connection, grant: &Grant, writes: Vec<Proposed>) -> Result<Accepted> {
     let checked = checked(conn, grant, writes)?;
     let root = checked.root.clone();
-    let mut accepted = land_checked(conn, &root, vec![checked])?;
+    let mut accepted = land_checked(conn, &root, vec![checked], false)?;
     Ok(accepted
         .pop()
         .expect("one accepted proposal for one checked"))
@@ -710,8 +711,14 @@ fn checked(conn: &Connection, grant: &Grant, writes: Vec<Proposed>) -> Result<Ch
 
 /// Land `proposals`, all rooted at `root` and none touching a path of
 /// another or one above or below it, in one transaction: all of them, or an
-/// error and none.
-fn land_checked(conn: &Connection, root: &Path, proposals: Vec<Checked>) -> Result<Vec<Accepted>> {
+/// error and none. `ahead` asks for them to be accepted ahead of their
+/// projection ([`crate::behind`]), where the store has one to follow.
+fn land_checked(
+    conn: &Connection,
+    root: &Path,
+    proposals: Vec<Checked>,
+    ahead: bool,
+) -> Result<Vec<Accepted>> {
     use leyline_core::ContentAddressed;
     let mut files = std::collections::BTreeMap::new();
     let mut removed = BTreeSet::new();
@@ -757,8 +764,20 @@ fn land_checked(conn: &Connection, root: &Path, proposals: Vec<Checked>) -> Resu
         landing.push(own);
     }
 
-    let committed = crate::cmd_parse::parse_written_files(conn, root, &files, &removed, &edits)?;
-    let post_commit_error = committed.post_commit.map(|e| format!("{e:#}"));
+    // The projection of an accepted write is built under the root the last
+    // pass recorded, so one under another root is not accepted ahead of it.
+    let ahead = ahead && recorded_root(conn)?.as_deref() == Some(root);
+    let (store_root, post_commit_error) = if ahead {
+        crate::behind::accept(conn, root, &files, &removed, &edits)?;
+        (None, None)
+    } else {
+        let committed =
+            crate::cmd_parse::parse_written_files(conn, root, &files, &removed, &edits)?;
+        (
+            Some(committed.result.store_root),
+            committed.post_commit.map(|e| format!("{e:#}")),
+        )
+    };
     Ok(landing
         .into_iter()
         .map(|own| Accepted {
@@ -767,7 +786,7 @@ fn land_checked(conn: &Connection, root: &Path, proposals: Vec<Checked>) -> Resu
             merged: own.merged,
             mkdirs: own.mkdirs,
             rmdirs: own.rmdirs,
-            store_root: committed.result.store_root,
+            store_root,
             post_commit_error: post_commit_error.clone(),
         })
         .collect())
@@ -1008,7 +1027,7 @@ fn plain_relative(path: &str) -> bool {
 }
 
 /// The tree root the store's last parse recorded (`_meta.source_root`).
-fn recorded_root(conn: &Connection) -> Result<Option<PathBuf>> {
+pub(crate) fn recorded_root(conn: &Connection) -> Result<Option<PathBuf>> {
     let root: Option<String> = conn
         .query_row(
             "SELECT value FROM _meta WHERE key = 'source_root'",
@@ -1025,7 +1044,7 @@ pub fn write(conn: &Connection, grant: &Grant, path: &str, bytes: Vec<u8>) -> Re
     let accepted = propose(conn, grant, vec![Proposed::write(path, Base::Any, bytes)])?;
     Ok(Written {
         source_blob_hash: accepted.blobs[path],
-        store_root: accepted.store_root,
+        store_root: (accepted.store_root).expect("the pass that projected it named the root"),
         post_commit_error: accepted.post_commit_error,
     })
 }
@@ -1499,7 +1518,7 @@ mod tests {
         else {
             panic!("a cold parse stamps a valid head");
         };
-        assert_eq!(w.store_root, cold_root);
+        assert_eq!(w.store_root, Some(cold_root));
     }
 
     /// A proposal is applied whole or not at all: one change the store
@@ -1922,8 +1941,8 @@ mod tests {
             leyline_ts::splice::source_bytes(&a.conn, file_id(&a.conn, "sub/c.go")).unwrap(),
             C.as_bytes()
         );
-        assert_eq!(accepted.store_root, verified_root(&a.db));
-        assert_eq!(accepted.store_root, verified_root(&cold.db));
+        assert_eq!(accepted.store_root.unwrap(), verified_root(&a.db));
+        assert_eq!(accepted.store_root.unwrap(), verified_root(&cold.db));
         assert!(
             !a._src.path().join("sub/c.go").exists(),
             "a proposal writes no file"
@@ -1959,8 +1978,8 @@ mod tests {
         assert_eq!(defs, 0, "b.go's definition left with it");
         let cold = arena(&[("a.go", A)]);
         assert_eq!(image(&a.conn, "a.go"), image(&cold.conn, "a.go"));
-        assert_eq!(accepted.store_root, verified_root(&a.db));
-        assert_eq!(accepted.store_root, verified_root(&cold.db));
+        assert_eq!(accepted.store_root.unwrap(), verified_root(&a.db));
+        assert_eq!(accepted.store_root.unwrap(), verified_root(&cold.db));
         assert!(
             a._src.path().join("b.go").exists(),
             "a proposal removes no file from disk"
@@ -2071,7 +2090,7 @@ mod tests {
             image(&a.conn, "moved/a.go"),
             image(&cold.conn, "moved/a.go")
         );
-        assert_eq!(accepted.store_root, verified_root(&cold.db));
+        assert_eq!(accepted.store_root.unwrap(), verified_root(&cold.db));
     }
 
     /// A rename over an existing file replaces it against the blob the

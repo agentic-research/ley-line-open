@@ -1,10 +1,10 @@
 # ADR-0050 — Write throughput: touch only what changed, batch what waits, accept before projecting
 
-**Status:** Proposed (2026-12-26). W1 and W2 are built; W3 and W4 are not.
+**Status:** Proposed (2026-12-26). W1, W2 and W3 are built; W4 is not.
 **Bead:** `ley-line-open-18bfdd` (group commit). Related: `b6c7ce` (parse after the reply), `98d0c3`
 (one durable append), `b18099` and `be495a` (cost gates), `bf80bd` (the share's hop)
-**Amends:** ADR-0042 P1 (a proposal may share its transaction)
-**Would amend:** ADR-0041 (what a publish waits for), ADR-0045 T3 (when the projection runs)
+**Amends:** ADR-0042 P1 (a proposal may share its transaction), ADR-0041 (what a publish waits for),
+ADR-0045 T3 (when the projection runs)
 
 ______________________________________________________________________
 
@@ -179,20 +179,63 @@ one at a time they could be refused.
 ### W3 — A mount write is accepted before it is projected
 
 Acceptance is what needs the writer: check the base, merge, store the blob, set the `_tree` entry and
-commit durably. The projection is derived from those rows (ADR-0045), so it follows in batches.
+commit durably. The projection is derived from those rows (ADR-0045), so it follows.
 
-- FLUSH answers after acceptance and the checkout's files, not the projection. It is still durable: this does not weaken `close`.
-- `propose` waits for the projection as it does now, so its reply keeps its meaning. It gains from W1
-  and W2.
-- **The read barrier.** Each accepted write takes the next sequence number. An operation that reads
-  projection tables waits until the projection covers the last number accepted before it arrived. An
-  operation that reads only bytes or the manifest (a mount read, `read_source`) does not wait.
-- The publisher copies only a state in which the projection has caught up. The head and `derived_from`
-  move with the projection.
-- **Restart.** `derived_from` names the `storeRoot` the projection was built from. When it differs
-  from the store's, the daemon projects the difference before it answers a query.
-- A file the projection cannot take gets a diagnostic, as an unparseable one does today. The bytes
-  stay accepted.
+- **FLUSH answers after acceptance and the checkout's files**, not the projection. It is still durable:
+  this does not weaken `close`.
+- **`propose` waits for the projection as it did**, so its reply keeps its meaning. A batch with one
+  such member is projected whole. It gains from W1 and W2.
+- **What is owed is written with what is accepted.** The transaction that accepts a write names its
+  paths in `_projection_behind`, a table private to the daemon. Whatever commits or rolls back, or
+  crashes, the two agree.
+- **Every parse pass takes in what is owed** and empties the table in its own transaction, whatever
+  else it is for. It is over every owed path, also one whose bytes it has from elsewhere. `derived_from` and the head move only with a pass, so they are never stamped over a
+  projection that is behind. Several writes are one pass; bytes written and replaced in between are
+  never parsed.
+- **The read barrier.** An operation that reads the projection reads one snapshot. If that snapshot is
+  behind, it takes the writer, runs the pass and reads again before anything more is accepted. So it
+  sees every write accepted before it arrived, and a stream of writes cannot put it off for ever. A
+  mount reads `_tree` and the bytes, and does not wait. `read_source` waits: its reply names the
+  `storeRoot`, which moves with the projection.
+- **The publisher copies only a state in which the projection has caught up**, and refuses any other.
+  It wakes on each landed write, so it is also what projects when nobody asks. There is no other
+  thread and no timer.
+- **Restart.** A daemon that finds paths owed projects them before it publishes or answers.
+- **A file the projection cannot take gets a diagnostic**, as an unparseable one does. That now
+  includes one the parser panics on, and one with more nodes than a file's ordinals can name, which
+  both failed the whole pass. It also includes one nested more than 4,096 levels deep. The fold
+  recurses, and overflowed its stack at a smaller depth than that, which ended the daemon. With the
+  bytes accepted first, it would have ended every restart too.
+- **Waiting is off the runtime.** A reader that waits for the writer gives its async worker away, since
+  whoever holds the writer may be waiting for a task that needs one.
+
+It is built in `behind.rs`; `LiveDb::projected` is the barrier.
+
+The proposal this replaces numbered the writes and compared sequence numbers. The table says the same
+thing with nothing to keep in step, and says which paths.
+
+**What it does not promise.** The projection's own commit is not flushed: a power cut can lose it, and
+the next start finds the paths still owed. If a pass cannot run at all (a full disk), a query fails
+rather than answer from the old projection, and the mount goes on. `reparse` does not wait for the
+owed paths: a whole one projects the tree as it is, so it is the way out where one of them cannot be
+projected. `leyline verify-head` on the store of a daemon that was killed in between says that the
+store is behind, and `leyline rebuild` projects what the store holds. A file that takes all the memory
+there is while it is parsed still ends the daemon, now after its bytes are accepted: names of nodes
+are paths, so their size grows with the square of the nesting.
+
+Measured on Linux (`benches/write_path.rs`, release, one machine, a 200-file store: the range of three
+runs; a 20,000-file store: one run). Each writer creates 8 files, through the queue in both columns.
+
+| Writers | 200 files: projected first (W2) | 200 files: accepted first | 20,000 files: W2 | 20,000 files: accepted first |
+|---|---|---|---|---|
+| 1 | 50–56 ms | 9–14 ms | 60 ms | 11 ms |
+| 8 | 169–198 ms | 50–64 ms | 271 ms | 75 ms |
+| 32 | 357–436 ms | 161–190 ms | 627 ms | 187 ms |
+
+One create by a lone writer waits 0.9–1.4 ms instead of about 7 ms; 1.6 ms while a publisher runs beside
+it. In database steps, which do not vary, an accepted create is 680 against 6,925 for its projection,
+the same at 50 files and at 1,000 (`tests/write_cost.rs`). It is not measured on macOS, where the
+flush costs more, or through a guest.
 
 ### W4 — Requests overlap
 
@@ -233,9 +276,10 @@ keep the rule, and decide with W3's numbers in hand.
 | W2a | a batch equals its members run in order | property test: the final rows, root, checkout and each outcome equal those of the same proposals run one at a time (`source_write/batch/tests.rs`) |
 | W2b | a refusal is private | a stale member between two good ones: two land, one is `ESTALE` |
 | W2c | a lone writer is not slowed | a batch of one takes the SQLite steps the proposal and its checkout take without a queue (`tests/write_cost.rs`) |
-| W3a | no stale answer | a query sent after a FLUSH answered always sees that write; with the projection stalled, it waits |
-| W3b | an accepted write survives | kill the daemon between acceptance and projection: the bytes are there and the projection catches up before the first query |
-| W3c | the arena is whole | no published image has a `derived_from` that differs from its `_tree` root |
+| W3a | no stale answer | a query sent after a FLUSH answered always sees that write; with the projection stalled, it waits (`behind/tests.rs`, and through a share in `storefs/src/daemon_tests.rs`) |
+| W3b | an accepted write survives | kill the daemon between acceptance and projection: the bytes are there and the projection catches up before the first query (`behind/tests.rs`) |
+| W3c | the arena is whole | no published image has a `derived_from` that differs from its `_tree` root, whatever is accepted while it is made (`behind/tests.rs`) |
+| W3d | accepting first changes only when | property test: random proposals, some projected late, by a reader or by a restart, end with the rows, root, checkout and outcomes of the same proposals projected one by one, whatever is done to the source directory meanwhile, and with the rows of a cold parse (`behind/tests.rs`) |
 | W4a | overlap changes no outcome | the two-writer mount tests pass with replies held and released in any order |
 | — | no consumer changes | the wire fixtures, `consumer_fixture_test.go` and the projection ABI tests pass unedited |
 

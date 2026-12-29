@@ -121,11 +121,11 @@ v0.34.0 is the next release. Its work:
 - `18bfdd` — group commit: writes that land close together become one proposal,
   one parse pass, one durable flush and one publish, with each file keeping its
   own base, merge and `ESTALE`. ADR-0050 (Proposed) measures the write path and
-  orders the work. Two steps are built: a write's cost no longer grows with the
-  repository (W1), and proposals that wait for the writer together land in one
-  pass (W2). Accepting a mount write before it is projected (W3) is next, then
-  letting one mount's requests overlap (W4), without which one guest's writers
-  never wait together.
+  orders the work. Three steps are built: a write's cost no longer grows with
+  the repository (W1), proposals that wait for the writer together land in one
+  pass (W2), and a mount's write is accepted before it is projected (W3).
+  Letting one mount's requests overlap (W4) is next, without which one guest's
+  writers never wait together.
 - `5c2040` — VM tests on Linux/KVM. Apple silicon is a manual release gate
   instead of CI (hosted macOS runners lack nested Hypervisor.framework):
   `task release:hypervisor:record` writes the receipt `tools/tag_release.sh`
@@ -140,10 +140,10 @@ v0.34.0 is the next release. Its work:
   Counts are deterministic, so `b18099`'s regression gate asserts on them as
   well as on timings, at two store sizes (per-write cost must not grow with the
   store).
-- `b6c7ce` — parse after the reply: since ADR-0045 an unparseable file lands
-  with a diagnostic, so the parse no longer gates acceptance; the projection
-  follows like publication (most of the ~17 ms write that remains after
-  `98d0c3`).
+- `b6c7ce` — parse after the reply: built as ADR-0050 W3 for a mount's write.
+  A query still sees every write accepted before it. What is left is to measure
+  the guest's write on Apple silicon (~17 ms after `98d0c3`), and the owner's
+  decision ADR-0050 names, whether `close` may answer before the flush.
 - `bf80bd` — collapse the worker-to-daemon hop on the share's hot path.
 
 **Then**
@@ -167,7 +167,7 @@ guest only; `docs/benchmarks/2026-10-20-share-path.md`):
 
 | Operation | VM share | APFS | Target |
 |---|---|---|---|
-| Small-file write in the guest | 17 ms on a quiet machine, 22 ms median of five interleaved runs (47 ms after `8c8ded`, ~15 s before) | 0.07 ms | < 50 ms (v1); `18bfdd` lands writes that wait together in one pass |
+| Small-file write in the guest | 17 ms on a quiet machine, 22 ms median of five interleaved runs (47 ms after `8c8ded`, ~15 s before) | 0.07 ms | < 50 ms (v1); `18bfdd` lands writes that wait together in one pass and answers a mount before the projection |
 | Build-output write in the guest (`target/`, derived, `39998b`) | 7.06 ms (loaded machine, before `98d0c3`; an authored write measured 56.6 ms in the same run) | 0.41 ms | near APFS after `2354c3` (scratch inside the guest) |
 | open, read, close | 200–280 µs | ~20 µs | within 2× of APFS after `e0893c` (post-v1) |
 | `git status`, warm | 163–182 ms | 32–90 ms | |

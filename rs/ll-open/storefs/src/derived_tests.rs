@@ -7,7 +7,7 @@ use leyline_cli_lib::tree::{self as store_tree, Entry as StoreEntry, Mode};
 use tempfile::TempDir;
 
 use super::open_flags::{O_RDONLY, O_RDWR, O_TRUNC};
-use super::tests::{A, Fixture, count_passes, fixture_derived, ino, on_disk, passes, whole};
+use super::tests::{A, Fixture, count_landed, fixture_derived, ino, landed, on_disk, whole};
 use super::*;
 
 /// A filesystem with derived paths enabled, its scratch under a fresh
@@ -51,7 +51,7 @@ fn tree_paths(f: &Fixture) -> Vec<String> {
 
 fn store_root(f: &Fixture) -> Option<String> {
     f.fs.store()
-        .with_read(|conn| {
+        .projected(|conn| {
             Ok(leyline_cli_lib::store_root::DerivedFrom::read(conn)?
                 .map(|d| d.store_root.to_string()))
         })
@@ -102,14 +102,14 @@ fn build_output_under_target_and_node_modules_is_never_a_proposal() {
     let (f, _parent) = derived_fixture(64 * MIB);
     let root_before = store_root(&f);
     let tree_before = tree_paths(&f);
-    count_passes(&f);
+    count_landed(&f);
 
     let debug = mkdir_p(&f, "target/debug");
     write_new(&f, debug, "app", "binary bytes").unwrap();
     let pkg = mkdir_p(&f, "node_modules/left-pad");
     write_new(&f, pkg, "index.js", "module.exports = 1;\n").unwrap();
 
-    assert_eq!(passes(&f), 0, "no proposal landed");
+    assert_eq!(landed(&f), 0, "no proposal landed");
     assert_eq!(tree_paths(&f), tree_before, "the store holds no new entry");
     assert_eq!(store_root(&f), root_before);
     assert_eq!(

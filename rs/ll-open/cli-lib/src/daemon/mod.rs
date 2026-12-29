@@ -223,6 +223,20 @@ pub struct DaemonContext {
     pub sheaf: Arc<sheaf_ops::SheafState>,
 }
 
+/// Run `f` on the writer, noting for the op it is part of whether it changed
+/// the store.
+fn note_writes<T>(
+    writer: &rusqlite::Connection,
+    f: impl FnOnce(&rusqlite::Connection) -> Result<T>,
+) -> Result<T> {
+    let before = WriteMark::of(writer);
+    let out = f(writer);
+    if WriteMark::of(writer).differs_from(before) {
+        op_scope::note_change();
+    }
+    out
+}
+
 impl DaemonContext {
     /// Acquire a read-scoped connection from the reader pool.
     ///
@@ -236,6 +250,10 @@ impl DaemonContext {
     ///
     /// Use `with_read` for pure SELECT queries. Use `with_write` for
     /// anything that mutates (INSERT/UPDATE/DELETE/BEGIN/COMMIT/DDL).
+    ///
+    /// The closure reads one snapshot, and in it the projection holds every
+    /// write accepted before this was called ([`db_pool::LiveDb::projected`]):
+    /// it is inside a transaction and opens none.
     ///
     /// **Locking discipline (5fea4e)**: the returned `Connection` is
     /// held under a `!Send` guard for the closure's lifetime — do NOT
@@ -259,14 +277,9 @@ impl DaemonContext {
         // Pool checkout blocks up to r2d2's default `connection_timeout`
         // (30s) if all readers are in-flight. That's structurally
         // impossible in practice (pool size ≥ 2, connections return on
-        // Drop at closure exit), but `?` surfaces the timeout cleanly
+        // Drop at closure exit), but the timeout surfaces cleanly
         // if it ever hits — better than a silent hang.
-        let mut conn = self
-            .live_db
-            .reader_pool
-            .get()
-            .map_err(|e| anyhow::anyhow!("reader pool checkout failed: {e}"))?;
-        f(&mut conn)
+        self.live_db.projected(f)
     }
 
     /// Acquire the exclusive writer connection.
@@ -292,13 +305,21 @@ impl DaemonContext {
     where
         F: FnOnce(&rusqlite::Connection) -> Result<T>,
     {
-        let guard = self.live_db.writer.lock();
-        let before = WriteMark::of(&guard);
-        let out = f(&guard);
-        if WriteMark::of(&guard).differs_from(before) {
-            op_scope::note_change();
-        }
-        out
+        // A pass over the projection starts from one that is not behind
+        // (ADR-0050 W3). Catching it up is no change of this op's.
+        let writer = self.live_db.projected_writer()?;
+        note_writes(&writer, f)
+    }
+
+    /// [`with_write`](Self::with_write) for a parse pass over the source
+    /// tree, which takes in what the projection owes itself. A whole one
+    /// projects the tree as it is, so it is also the way out for a store
+    /// whose owed paths cannot be projected as they stand.
+    pub(crate) fn with_pass<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&rusqlite::Connection) -> Result<T>,
+    {
+        note_writes(&self.live_db.unprojected_writer(), f)
     }
 
     /// Land a proposal ([`db_pool::LiveDb::propose`]): the write boundary
@@ -619,6 +640,7 @@ mod tests {
                             precheck: None,
                             checkout: None,
                             scope: Vec::new(),
+                            ahead: false,
                         };
                         ctx.observe_op(path, || ctx.propose(proposal)).is_ok()
                     });
@@ -651,6 +673,7 @@ mod tests {
                     precheck: None,
                     checkout: None,
                     scope: Vec::new(),
+                    ahead: false,
                 })
                 .unwrap()
             });

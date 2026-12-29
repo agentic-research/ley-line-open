@@ -1901,6 +1901,8 @@ impl<S: Store> StoreFs<S> {
                 precheck,
                 checkout: self.options.checkout.clone(),
                 scope: paths,
+                // Nothing a mount answers reads the projection.
+                ahead: true,
             })
             .map_err(|e| {
                 log::info!("proposal to '{named}' not applied: {e:#}");

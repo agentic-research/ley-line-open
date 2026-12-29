@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use leyline_cli_lib::source_write::batch::{self, Checkout, Proposal};
 use leyline_cli_lib::source_write::{self, Base, Grant, Proposed};
 use leyline_cli_lib::tree::Mode;
-use leyline_cli_lib::{checkout, cmd_parse, tree};
+use leyline_cli_lib::{behind, checkout, cmd_parse, tree};
 use rusqlite::Connection;
 
 /// A file whose references are shared with every other file, defined in one
@@ -88,7 +88,7 @@ fn costs(files: usize) -> Vec<(&'static str, u64, u64)> {
         assert_eq!(done.problems(), None);
         let checked_out = steps.load(Ordering::Relaxed);
         assert_eq!(
-            accepted.store_root,
+            accepted.store_root.unwrap(),
             leyline_cli_lib::store_root::store_root(&conn).unwrap(),
             "the reply names the store's root"
         );
@@ -169,6 +169,77 @@ fn a_write_costs_the_same_in_a_store_of_any_size() {
     }
 }
 
+/// ADR-0050 W3: what a mount's write waits for does not grow with the store
+/// either, and leaves out most of what the projection costs.
+#[test]
+fn an_accepted_write_costs_the_same_in_a_store_of_any_size_and_less_than_its_projection() {
+    let cost = |files: usize| {
+        let (dir, conn, steps) = store(files);
+        let run = |path: &str, writes: Vec<Proposed>| {
+            let proposal = Proposal {
+                grant: Grant::Whole,
+                writes,
+                precheck: None,
+                checkout: Some(Checkout {
+                    dir: dir.path().join("src"),
+                    lang_filter: None,
+                }),
+                scope: vec![path.to_string()],
+                ahead: true,
+            };
+            steps.store(0, Ordering::Relaxed);
+            let landed = batch::land(&conn, vec![proposal]).pop().unwrap().unwrap();
+            assert_eq!(landed.checkout, Ok(None));
+            let accepted = steps.swap(0, Ordering::Relaxed);
+            assert!(behind::catch_up(&conn).unwrap());
+            (accepted, steps.swap(0, Ordering::Relaxed))
+        };
+        let new = "hot/deep/er/New.go";
+        // The first write after a whole pass folds every directory once.
+        run(
+            "hot/first.go",
+            vec![Proposed::create(
+                "hot/first.go",
+                source("First", 1).into_bytes(),
+            )],
+        );
+        [
+            (
+                "create",
+                run(
+                    new,
+                    vec![Proposed::create(new, source("New", 1).into_bytes())],
+                ),
+            ),
+            (
+                "edit",
+                run(
+                    new,
+                    vec![Proposed::write(
+                        new,
+                        Base::Any,
+                        source("New", 2).into_bytes(),
+                    )],
+                ),
+            ),
+            ("delete", run(new, vec![Proposed::delete(new, Base::Any)])),
+        ]
+    };
+    let (few, many) = (50, 1000);
+    let slack = (many - few) as u64 / 10;
+    for ((what, small), (_, large)) in cost(few).into_iter().zip(cost(many)) {
+        println!("{what}: {small:?} steps, then {large:?} (accepted, projected)");
+        assert!(small.0.abs_diff(large.0) < slack, "{what}: accepting grew");
+        assert!(small.1.abs_diff(large.1) < slack, "{what}: projecting grew");
+        assert!(
+            large.0 * 2 < large.1,
+            "{what}: accepting took {} steps of {}",
+            large.0,
+            large.0 + large.1
+        );
+    }
+}
+
 /// ADR-0050 W2c: a writer nobody waits with makes the passes it always made.
 #[test]
 fn a_batch_of_one_costs_what_the_proposal_does() {
@@ -200,6 +271,7 @@ fn a_batch_of_one_costs_what_the_proposal_does() {
             lang_filter: None,
         }),
         scope: scope.to_vec(),
+        ahead: false,
     };
     let landed = batch::land(&conn, vec![proposal]).pop().unwrap().unwrap();
     assert_eq!(landed.checkout, Ok(None));

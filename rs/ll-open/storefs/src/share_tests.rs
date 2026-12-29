@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use leyline_cli_lib::daemon::db_pool::LiveDb;
 use leyline_runtime::backends::libkrun::share::{
     Attr as WireAttr, DT_DIR, DT_REG, DirEntry as WireDirEntry, Entry as WireEntry,
     FOPEN_CACHE_DIR, FOPEN_DIRECT_IO, FOPEN_KEEP_CACHE, FUSE_DO_READDIRPLUS, FsService, Reply,
@@ -15,13 +14,13 @@ use super::StoreShare;
 use crate::open_flags::{O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
 use crate::rename_flags::{RENAME_EXCHANGE, RENAME_NOREPLACE};
 use crate::tests::{
-    A, A_BROKEN, A_EDIT, A_OTHER, B, Fixture, ORIGIN, SHORT, TTL, fixture, fixture_with, freshness,
-    on_disk, other_writer, read_source, whole,
+    A, A_BROKEN, A_EDIT, A_OTHER, B, Counted, Fixture, ORIGIN, SHORT, TTL, fixture, fixture_with,
+    freshness, on_disk, other_writer, read_source, whole,
 };
 use crate::{Freshness, Options, ROOT_INODE, Scope, StoreFs};
 
 /// The adapter over a fixture's store, with the fixture's options.
-fn share(f: &Fixture) -> StoreShare<Arc<LiveDb>> {
+fn share(f: &Fixture) -> StoreShare<Arc<Counted>> {
     share_with(
         f,
         whole(),
@@ -33,7 +32,7 @@ fn share(f: &Fixture) -> StoreShare<Arc<LiveDb>> {
     )
 }
 
-fn share_with(f: &Fixture, scope: Scope, options: Options) -> StoreShare<Arc<LiveDb>> {
+fn share_with(f: &Fixture, scope: Scope, options: Options) -> StoreShare<Arc<Counted>> {
     StoreShare::new(StoreFs::with_clock(
         Arc::clone(f.fs.store()),
         scope,
@@ -42,7 +41,7 @@ fn share_with(f: &Fixture, scope: Scope, options: Options) -> StoreShare<Arc<Liv
     ))
 }
 
-fn lookup(s: &StoreShare<Arc<LiveDb>>, parent: u64, name: &str) -> Reply {
+fn lookup(s: &StoreShare<Arc<Counted>>, parent: u64, name: &str) -> Reply {
     s.call(Request::Lookup {
         parent,
         name: name.as_bytes().to_vec(),

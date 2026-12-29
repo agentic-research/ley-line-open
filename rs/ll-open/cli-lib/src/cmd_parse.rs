@@ -262,9 +262,51 @@ fn first_syntax_error(root: tree_sitter::Node<'_>) -> Option<SyntaxError> {
 /// set (compiled defaults + trusted arena overrides), shared read-only
 /// across rayon workers. `bounds` is a per-FILE flag (created inside the
 /// worker) set when an override engine trips its resource bounds.
+/// `depth` is how deep the fold is, and `too_deep` that the file nests deeper
+/// than [`MAX_DEPTH`].
 struct ExtractCtx<'a> {
     queries: &'a QuerySet,
     bounds: &'a std::cell::Cell<bool>,
+    depth: std::cell::Cell<usize>,
+    too_deep: std::cell::Cell<bool>,
+}
+
+/// How many levels of syntax a file the projection takes may nest. The fold
+/// recurses once a level, on a [`parsers`] thread's stack. An overflow cannot
+/// be caught: it ends the daemon, and does so again at every start on a store
+/// that has accepted the file (ADR-0050 W3). Half this many overflowed the
+/// default 2 MiB stack, so no file that was projected is refused here.
+const MAX_DEPTH: usize = 4096;
+
+impl ExtractCtx<'_> {
+    /// Run `fold` one level down, unless the file nests too deep: then the
+    /// fold ends without going further, and the file is not projected.
+    fn deeper(&self, fold: impl FnOnce() -> [u8; 32]) -> [u8; 32] {
+        let depth = self.depth.get();
+        if depth == MAX_DEPTH {
+            self.too_deep.set(true);
+        }
+        if self.too_deep.get() {
+            return [0; 32];
+        }
+        self.depth.set(depth + 1);
+        let hash = fold();
+        self.depth.set(depth);
+        hash
+    }
+}
+
+/// The threads files are parsed on, whose stacks hold a file [`MAX_DEPTH`]
+/// deep in a debug build several times over.
+fn parsers() -> &'static rayon::ThreadPool {
+    static PARSERS: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new()
+            .stack_size(128 << 20)
+            .thread_name(|i| format!("leyline-parse-{i}"))
+            .build()
+            .expect("start the parser's threads")
+    });
+    &PARSERS
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,6 +1057,16 @@ fn ordinal_space_needed(ast_entries: usize, injected: usize) -> usize {
     injected_ordinal(ast_entries, injected)
 }
 
+/// A file with more nodes than its ordinals can name is one the projection
+/// cannot take.
+fn check_ordinal_space(rel: &str, ordinals: usize) -> Result<()> {
+    anyhow::ensure!(
+        (ordinals as i64) <= leyline_schema::NID_ORDINAL_MASK,
+        "{rel}: file exceeds the 24-bit per-file ordinal space ({ordinals} nodes)",
+    );
+    Ok(())
+}
+
 /// projection-v5 refuses a pre-v5 arena rather than migrating it: the
 /// projection is DERIVED-ONLY (no identity domain — TABLE_CONTRACT §1),
 /// so a stale arena is rebuilt by a cold reparse, never patched in
@@ -1117,6 +1169,33 @@ pub(crate) fn parse_written_files(
     )
 }
 
+/// The manifest's part of [`parse_written_files`], inside the caller's
+/// transaction: `_tree` and `source_blobs` hold what is written, and nothing
+/// is projected (ADR-0050 W3, [`crate::behind::accept`]).
+pub(crate) fn sync_written(
+    conn: &Connection,
+    source: &Path,
+    written: &BTreeMap<String, Vec<u8>>,
+    removed: &BTreeSet<String>,
+    edits: &TreeEdits,
+) -> Result<()> {
+    let scope: Vec<String> = written.keys().chain(removed).cloned().collect();
+    tree_sync::sync(
+        conn,
+        source,
+        tree_sync::Reach::Paths(&scope),
+        Some(&InMemory::Written {
+            files: written,
+            removed,
+            edits,
+        }),
+        &tree_sync::Outcomes {
+            projected: &HashMap::new(),
+            unprojected: &BTreeMap::new(),
+        },
+    )
+}
+
 /// Parse a daemon's checkout from disk, except the files in `kept`, whose
 /// bytes come from `kept` whether or not the directory holds them, and the
 /// files in `removed`, which stay out of the store whether or not it does
@@ -1199,6 +1278,69 @@ fn parse_into_conn_with(
     scope: Option<&[String]>,
     memory: Option<InMemory<'_>>,
 ) -> Result<Committed> {
+    // A pass over some paths takes in every path the projection owes besides
+    // (ADR-0050 W3), as the store holds it, except where the pass has its own
+    // word on one. A whole pass projects every path as it is.
+    let owed = match scope {
+        Some(_) => crate::behind::owed(conn)?,
+        None => None,
+    };
+    let (Some(scope), Some(owed)) = (scope, owed) else {
+        return parse_pass(conn, source, lang_filter, scope, memory);
+    };
+    // Whoever has the word on an owed path, the pass is over it: it settles
+    // them all, and what the path held before leaves the projection here or
+    // not at all.
+    let mut paths: BTreeSet<String> = scope.iter().cloned().collect();
+    paths.extend(owed.files.keys().chain(&owed.gone).cloned());
+    let crate::behind::Owed {
+        mut files,
+        mut gone,
+        mut dirs,
+    } = owed;
+    for path in scope {
+        files.remove(path);
+        gone.remove(path);
+        dirs.remove(path);
+    }
+    let mut edits = TreeEdits::default();
+    if let Some(InMemory::Written {
+        files: written,
+        removed,
+        edits: theirs,
+    }) = memory
+    {
+        for (path, bytes) in written {
+            gone.remove(path);
+            dirs.remove(path);
+            files.insert(path.clone(), bytes.clone());
+        }
+        // A directory made, kept or removed is no file.
+        for path in removed.iter().chain(&theirs.mkdirs).chain(&theirs.rmdirs) {
+            files.remove(path);
+            dirs.remove(path);
+            gone.insert(path.clone());
+        }
+        edits = theirs.clone();
+    }
+    edits.mkdirs.extend(dirs);
+    let paths: Vec<String> = paths.into_iter().collect();
+    let memory = InMemory::Written {
+        files: &files,
+        removed: &gone,
+        edits: &edits,
+    };
+    parse_pass(conn, source, lang_filter, Some(&paths), Some(memory))
+}
+
+/// One pass, over exactly the paths it is given.
+fn parse_pass(
+    conn: &Connection,
+    source: &Path,
+    lang_filter: Option<&str>,
+    scope: Option<&[String]>,
+    memory: Option<InMemory<'_>>,
+) -> Result<Committed> {
     // The bytes of `rel`, when this pass reads it from memory.
     let written_bytes = |rel: &str| -> Option<&Vec<u8>> { memory.as_ref()?.bytes(rel) };
     // Whether this pass takes `rel` out of the tree, whatever the disk holds.
@@ -1211,7 +1353,14 @@ fn parse_into_conn_with(
     // parse may project, and its files, symlinks and directories are what
     // the store holds (ADR-0045 T3).
     let mut walked: Option<crate::walk::Walked> = None;
-    if tree_in_memory.is_none() && !source.is_dir() {
+    // A pass that has every path of it in memory reads no directory.
+    let reads_disk = match scope {
+        None => tree_in_memory.is_none(),
+        Some(paths) => paths
+            .iter()
+            .any(|p| written_bytes(p).is_none() && !removed(p)),
+    };
+    if reads_disk && !source.is_dir() {
         bail!("{} is not a directory", source.display());
     }
 
@@ -1454,6 +1603,7 @@ fn parse_into_conn_with(
     // Symlinks written by this pass: stored, not projected, no diagnostic.
     let mut unprojected_links: Vec<String> = Vec::new();
 
+    let owed = crate::behind::paths(conn)?;
     for path in &files {
         let Some(lang) = file_language(path, lang_filter) else {
             continue;
@@ -1488,6 +1638,7 @@ fn parse_into_conn_with(
                 continue;
             }
         }
+        let may_skip = epoch_current && !owed.contains(&rel_str);
         let (file_mtime, file_size) = match written_here {
             Some(bytes) => (mtime, bytes.len() as i64),
             None => {
@@ -1508,7 +1659,7 @@ fn parse_into_conn_with(
         // resolution, which is what makes a stat pair usable at all — the
         // false-negative this would otherwise carry (same tick, same size,
         // different bytes) needs two writes inside one nanosecond.
-        if epoch_current
+        if may_skip
             && let Some(&(old_m, old_s)) = old_index.get(&rel_str)
             && file_mtime == old_m
             && file_size == old_s
@@ -1536,7 +1687,7 @@ fn parse_into_conn_with(
         // never inline blake3 — the same path `_source.content_hash` was
         // written on, enforced by `lint:blake3`. Comparing against a hash
         // computed any other way would be a silent mismatch.
-        if epoch_current
+        if may_skip
             && let Some(stored_hash) = old_hashes.get(&rel_str)
             && let Some(bytes) = match written_here {
                 Some(b) => Some(b.clone()),
@@ -1734,40 +1885,53 @@ fn parse_into_conn_with(
         .canonicalize()
         .unwrap_or_else(|_| source.to_path_buf());
 
+    let parse_one =
+        |(rel, abs_path, lang, file_mtime, file_size): &FileToParse| -> Result<ParsedFile> {
+            let content = match written_bytes(rel) {
+                Some(bytes) => bytes.clone(),
+                None => std::fs::read(abs_path)
+                    .with_context(|| format!("read {}", abs_path.display()))?,
+            };
+
+            // Skip binary files (null byte in first 8KB — same heuristic as git).
+            let check_len = content.len().min(8192);
+            // The message names the relative path: it becomes the
+            // file's diagnostic, a function of the tree (ADR-0045 T3).
+            if content[..check_len].contains(&0) {
+                bail!("binary file (null byte in first 8KB): {rel}");
+            }
+
+            let abs_str = root.join(rel).to_string_lossy().to_string();
+            // `content` is MOVED here — this worker has no further use for it,
+            // and handing over the original allocation is what lets the bytes
+            // reach `source_blobs.blob_bytes` without a copy
+            // (ley-line-open-cd052b).
+            let parsed = parse_file_pure(
+                content,
+                *lang,
+                rel,
+                &abs_str,
+                *file_mtime,
+                *file_size,
+                &query_set,
+            )?;
+            check_ordinal_space(
+                rel,
+                ordinal_space_needed(parsed.ast_entries.len(), parsed.injected_hashes.len()),
+            )?;
+            #[cfg(test)]
+            assert!(!rel.ends_with(tests::PANICS), "the parser panicked");
+            Ok(parsed)
+        };
     let parse_chunk = |chunk: &[FileToParse]| -> Vec<Result<ParsedFile>> {
-        chunk
-            .par_iter()
-            .map(|(rel, abs_path, lang, file_mtime, file_size)| {
-                let content = match written_bytes(rel) {
-                    Some(bytes) => bytes.clone(),
-                    None => std::fs::read(abs_path)
-                        .with_context(|| format!("read {}", abs_path.display()))?,
-                };
-
-                // Skip binary files (null byte in first 8KB — same heuristic as git).
-                let check_len = content.len().min(8192);
-                // The message names the relative path: it becomes the
-                // file's diagnostic, a function of the tree (ADR-0045 T3).
-                if content[..check_len].contains(&0) {
-                    bail!("binary file (null byte in first 8KB): {rel}");
-                }
-
-                let abs_str = root.join(rel).to_string_lossy().to_string();
-                // `content` is MOVED here — this worker has no further use for it,
-                // and handing over the original allocation is what lets the bytes
-                // reach `source_blobs.blob_bytes` without a copy
-                // (ley-line-open-cd052b).
-                parse_file_pure(
-                    content,
-                    *lang,
-                    rel,
-                    &abs_str,
-                    *file_mtime,
-                    *file_size,
-                    &query_set,
-                )
-            })
-            .collect()
+        // A file that makes the parser panic is one the projection cannot
+        // take, like any other error of it: the store holds it (ADR-0045 T3),
+        // and a pass for other files goes on.
+        let parse_or_say = |file| {
+            catch_unwind(AssertUnwindSafe(|| parse_one(file)))
+                .unwrap_or_else(|_| bail!("the parser panicked on {}", file.0))
+        };
+        parsers().install(|| chunk.par_iter().map(parse_or_say).collect())
     };
 
     // ---- Batch insert (multi-row VALUES + single transaction) ----
@@ -1939,15 +2103,9 @@ fn parse_into_conn_with(
                     // low 24 bits are one and the same number. Injected
                     // nodes (no `_ast`/`nodes` rows, fact rows only) take
                     // the ordinals PAST the `_ast` count, in fold order.
+                    // `parse_one` refused a file with more than fit.
                     let total_ordinals =
                         ordinal_space_needed(pf.ast_entries.len(), pf.injected_hashes.len());
-                    anyhow::ensure!(
-                        (total_ordinals as i64) <= leyline_schema::NID_ORDINAL_MASK,
-                        "{}: file exceeds the 24-bit per-file ordinal space \
-                         ({} nodes)",
-                        pf.rel,
-                        total_ordinals,
-                    );
                     // `base` is ordinal 0, so `base + k` is `file_nid(file_id, k)`.
                     let mut nid_by_id: HashMap<&str, Nid> = HashMap::with_capacity(total_ordinals);
                     for (i, a) in pf.ast_entries.iter().enumerate() {
@@ -2479,6 +2637,7 @@ fn parse_into_conn_with(
             unprojected: &unprojected,
         },
     )?;
+    crate::behind::settle(conn)?;
     let parser = crate::store_root::ParserInputs::current(&query_set).parser_ref();
     // Parser-free (ADR-0047 law C7): the store's name does not depend on the
     // derivation, which the head and `derived_from` bind beside it.
@@ -3681,6 +3840,8 @@ pub(crate) fn parse_file_pure(
     let ctx = ExtractCtx {
         queries,
         bounds: &bounds_tripped,
+        depth: Default::default(),
+        too_deep: Default::default(),
     };
 
     // File node.
@@ -3737,6 +3898,10 @@ pub(crate) fn parse_file_pure(
         &mut node_children,
         &mut injected_hashes,
         &ctx,
+    );
+    anyhow::ensure!(
+        !ctx.too_deep.get(),
+        "{source_id}: syntax nested more than {MAX_DEPTH} levels deep"
     );
     ast_entries[root_idx].node_hash = root_hash;
     let ast_entries = order_ast_entries(ast_entries);
@@ -3858,15 +4023,17 @@ pub(crate) fn parse_to_ast_json(
     // apply — the compiled defaults are the effective query set.
     // This path holds only a borrow, so it owes the copy `parse_file_pure`
     // used to make internally — same cost as before, not a regression.
-    let parsed = parse_file_pure(
-        content.to_vec(),
-        language,
-        source_id,
-        source_id,
-        0,
-        content.len() as i64,
-        &QuerySet::compiled(),
-    )?;
+    let parsed = parsers().install(|| {
+        parse_file_pure(
+            content.to_vec(),
+            language,
+            source_id,
+            source_id,
+            0,
+            content.len() as i64,
+            &QuerySet::compiled(),
+        )
+    })?;
 
     let ast: Vec<serde_json::Value> = parsed
         .ast_entries
@@ -4250,23 +4417,25 @@ fn fold_children(
                 }
                 _ => container_node_id,
             };
-            let child_hash = fold_children(
-                content,
-                *child,
-                &id,
-                source_id,
-                language,
-                child_container,
-                injections_on,
-                seen,
-                nodes,
-                ast_entries,
-                refs,
-                node_contents,
-                node_children,
-                injected_hashes,
-                ctx,
-            );
+            let child_hash = ctx.deeper(|| {
+                fold_children(
+                    content,
+                    *child,
+                    &id,
+                    source_id,
+                    language,
+                    child_container,
+                    injections_on,
+                    seen,
+                    nodes,
+                    ast_entries,
+                    refs,
+                    node_contents,
+                    node_children,
+                    injected_hashes,
+                    ctx,
+                )
+            });
             ast_entries[entry_idx].node_hash = child_hash;
             child_hashes.push(child_hash);
         } else {
@@ -4275,23 +4444,25 @@ fn fold_children(
             // unused for anonymous nodes (terminals have no named children).
             // Container passes through — anonymous tokens can't introduce
             // a new function scope.
-            let child_hash = fold_children(
-                content,
-                *child,
-                "",
-                source_id,
-                language,
-                container_node_id,
-                injections_on,
-                seen,
-                nodes,
-                ast_entries,
-                refs,
-                node_contents,
-                node_children,
-                injected_hashes,
-                ctx,
-            );
+            let child_hash = ctx.deeper(|| {
+                fold_children(
+                    content,
+                    *child,
+                    "",
+                    source_id,
+                    language,
+                    container_node_id,
+                    injections_on,
+                    seen,
+                    nodes,
+                    ast_entries,
+                    refs,
+                    node_contents,
+                    node_children,
+                    injected_hashes,
+                    ctx,
+                )
+            });
             child_hashes.push(child_hash);
         }
     }
@@ -4496,20 +4667,22 @@ fn fold_injected_node(
                 }
                 _ => container_node_id,
             };
-            let child_hash = fold_injected_node(
-                content,
-                *child,
-                &id,
-                source_id,
-                language,
-                child_container,
-                seen,
-                refs,
-                node_contents,
-                node_children,
-                injected_hashes,
-                ctx,
-            );
+            let child_hash = ctx.deeper(|| {
+                fold_injected_node(
+                    content,
+                    *child,
+                    &id,
+                    source_id,
+                    language,
+                    child_container,
+                    seen,
+                    refs,
+                    node_contents,
+                    node_children,
+                    injected_hashes,
+                    ctx,
+                )
+            });
             injected_hashes.push(InjectedNode {
                 id,
                 hash: child_hash,
@@ -4518,20 +4691,22 @@ fn fold_injected_node(
             });
             child_hashes.push(child_hash);
         } else {
-            let child_hash = fold_injected_node(
-                content,
-                *child,
-                "",
-                source_id,
-                language,
-                container_node_id,
-                seen,
-                refs,
-                node_contents,
-                node_children,
-                injected_hashes,
-                ctx,
-            );
+            let child_hash = ctx.deeper(|| {
+                fold_injected_node(
+                    content,
+                    *child,
+                    "",
+                    source_id,
+                    language,
+                    container_node_id,
+                    seen,
+                    refs,
+                    node_contents,
+                    node_children,
+                    injected_hashes,
+                    ctx,
+                )
+            });
             child_hashes.push(child_hash);
         }
     }
@@ -4630,6 +4805,62 @@ mod tree_tests;
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// The parser panics on a file of this name.
+    pub(super) const PANICS: &str = "panics_in_the_parser.go";
+
+    /// ADR-0045 T3, ADR-0050 W3: a file that makes the parser panic is stored
+    /// with a diagnostic and left out of the projection, and the pass goes on
+    /// for the others.
+    #[test]
+    fn a_file_the_parser_panics_on_is_one_it_cannot_take() {
+        let dir = TempDir::new().unwrap();
+        let go = |name: &str| format!("package a\n\nfunc {name}() {{}}\n");
+        std::fs::write(dir.path().join("a.go"), go("A")).unwrap();
+        std::fs::write(dir.path().join(PANICS), go("P")).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        let result = parse_into_conn(&conn, dir.path(), None, None).unwrap();
+        assert_eq!((result.parsed, result.errors), (1, 1));
+        assert!(crate::tree::entry(&conn, PANICS).unwrap().is_some());
+        let diagnostic = crate::tree::diagnostic(&conn, PANICS).unwrap().unwrap();
+        assert!(!diagnostic.projected);
+        assert!(diagnostic.message.contains("panicked"), "{diagnostic:?}");
+        assert_eq!(crate::tree::diagnostic(&conn, "a.go").unwrap(), None);
+    }
+
+    /// A file nested deeper than the fold goes is stored with a diagnostic;
+    /// one nested as deep as it goes is projected, on whichever thread asks.
+    #[test]
+    fn a_file_nested_too_deep_is_one_the_projection_cannot_take() {
+        let nested = |levels: usize| "[".repeat(levels) + &"]".repeat(levels);
+        // The root, an array a level, and the innermost one's brackets.
+        let most = MAX_DEPTH - 1;
+        let dir = TempDir::new().unwrap();
+        for (name, levels) in [("most.json", most), ("one.json", most + 1)] {
+            std::fs::write(dir.path().join(name), nested(levels)).unwrap();
+        }
+        std::fs::write(dir.path().join("many.json"), nested(1_000_000)).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        let result = parse_into_conn(&conn, dir.path(), None, None).unwrap();
+        assert_eq!((result.parsed, result.errors), (1, 2));
+        assert_eq!(crate::tree::diagnostic(&conn, "most.json").unwrap(), None);
+        for name in ["one.json", "many.json"] {
+            let diagnostic = crate::tree::diagnostic(&conn, name).unwrap().unwrap();
+            assert!(!diagnostic.projected);
+            assert!(diagnostic.message.contains("levels deep"), "{diagnostic:?}");
+        }
+        let refused = parse_to_ast_json(nested(most + 1).as_bytes(), TsLanguage::Json, "x.json");
+        assert!(refused.unwrap_err().to_string().contains("levels deep"));
+        parse_to_ast_json(nested(most).as_bytes(), TsLanguage::Json, "x.json").unwrap();
+    }
+
+    #[test]
+    fn a_file_has_as_many_nodes_as_its_ordinals_name_and_no_more() {
+        let most = leyline_schema::NID_ORDINAL_MASK as usize;
+        check_ordinal_space("big.go", most).unwrap();
+        let refused = check_ordinal_space("big.go", most + 1).unwrap_err();
+        assert!(refused.to_string().contains("big.go"), "{refused:#}");
+    }
 
     #[test]
     fn the_timing_line_names_files_skipped_by_size_only_when_there_are_some() {

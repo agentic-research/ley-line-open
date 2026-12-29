@@ -67,11 +67,8 @@ mod other;
 use other::barrier;
 
 /// Run `body` in one transaction whose commit does not sync the WAL
-/// (`synchronous = NORMAL`), restoring the connection's level after. For
-/// rows that only record what a durable commit already holds: a later
-/// `F_FULLFSYNC` makes them durable, and losing them before then loses
-/// nothing a later pass cannot rebuild. Inside an open transaction the
-/// enclosing commit decides, so the level is left alone.
+/// ([`unsynced`]). Inside an open transaction the enclosing commit decides,
+/// so the level is left alone.
 pub fn commit_unsynced<T>(
     conn: &rusqlite::Connection,
     body: impl FnOnce() -> anyhow::Result<T>,
@@ -79,20 +76,33 @@ pub fn commit_unsynced<T>(
     if !conn.is_autocommit() {
         return body();
     }
-    let level: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    // A caller may outlive a panic of `body` and go on to commit rows that
-    // must be synced (ADR-0050 W2).
-    let committed = catch_unwind(AssertUnwindSafe(|| {
+    unsynced(conn, || {
         let tx = conn.unchecked_transaction()?;
         let out = body()?;
         #[cfg(test)]
         record(Event::Commit);
         tx.commit()?;
         Ok(out)
-    }));
+    })
+}
+
+/// Run `body`, whose commits do not sync the WAL (`synchronous = NORMAL`),
+/// restoring the connection's level after. For rows that only record or
+/// derive from what a durable commit already holds: a later `F_FULLFSYNC`
+/// makes them durable, and losing them before then loses nothing a later
+/// pass cannot rebuild. Not inside an open transaction, whose level SQLite
+/// does not change.
+pub fn unsynced<T>(
+    conn: &rusqlite::Connection,
+    body: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let level: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // A caller may outlive a panic of `body` and go on to commit rows that
+    // must be synced (ADR-0050 W2).
+    let done = catch_unwind(AssertUnwindSafe(body));
     conn.pragma_update(None, "synchronous", level)?;
-    committed.unwrap_or_else(|panic| resume_unwind(panic))
+    done.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
 /// One durability-relevant step, in the order a test thread issued them.
@@ -110,7 +120,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn record(event: Event) {
+pub(crate) fn record(event: Event) {
     EVENTS.with(|e| e.borrow_mut().push(event));
 }
 

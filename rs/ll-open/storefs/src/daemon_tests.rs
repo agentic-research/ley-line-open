@@ -63,7 +63,7 @@ fn daemon(dir: &TempDir) -> Arc<DaemonContext> {
 }
 
 fn store_root(ctx: &DaemonContext) -> String {
-    let root = Store::with_read(ctx, |conn| {
+    let root = DaemonContext::with_read(ctx, |conn| {
         Ok(leyline_cli_lib::store_root::DerivedFrom::read(conn)?
             .expect("a parsed store has a store root")
             .store_root)
@@ -273,8 +273,10 @@ async fn a_granted_share_serves_the_daemons_store_and_lands_as_its_proposals_do(
     });
     assert_eq!(share.call(Request::Flush { handle }), Reply::Done);
 
-    // On the daemon's store, through its own reader pool...
-    let stored = Store::with_read(ctx.as_ref(), |conn| {
+    // On the daemon's store, projected for whoever reads it next, not for
+    // the flush (ADR-0050 W3)...
+    assert!(Store::with_read(ctx.as_ref(), leyline_cli_lib::behind::is_behind).unwrap());
+    let stored = DaemonContext::with_read(&ctx, |conn| {
         Ok(conn.query_row(
             "SELECT b.blob_bytes FROM _source s JOIN source_blobs b \
                ON b.blob_hash = s.content_hash WHERE s.id = 'a.go'",

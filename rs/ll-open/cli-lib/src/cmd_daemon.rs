@@ -1017,7 +1017,7 @@ fn unlink_live_db(live_db_path: &Path) {
 /// reprovision, etc.). It hydrates the WAL db from the arena's
 /// active buffer, giving 15a a path back to a good state in exactly
 /// the same failure modes the pre-15a implementation handled.
-fn init_living_db(
+pub(crate) fn init_living_db(
     ctrl_path: &Path,
     live_db_path: &Path,
     source: Option<&Path>,
@@ -1105,6 +1105,11 @@ fn init_living_db(
         eprintln!("warm start from {}", live_db_path.display());
         if let Some(source_dir) = source {
             run_initial_parse(&conn, source_dir, language, "incremental reparse")?;
+        }
+        // What the last daemon accepted and stopped before projecting
+        // (ADR-0050 W3), before this one publishes or answers a query.
+        if crate::behind::catch_up(&conn).context("warm start (live-db)")? {
+            eprintln!("projected the writes accepted before the last daemon stopped");
         }
         return Ok(conn);
     }
@@ -1430,14 +1435,11 @@ fn try_warm_start_from_arena(
 /// serialize to the root advance, so publishes are serialized against each
 /// other, and reads the image through a pool connection: one read
 /// transaction, so the image is one committed state, and the writer stays
-/// free. A proposal that commits during the publish is in the next one.
+/// free. A proposal that commits during the publish is in the next one, and
+/// the projection in the image is never behind its manifest (ADR-0050 W3).
 pub fn publish_living_db(live_db: &crate::daemon::db_pool::LiveDb, ctrl_path: &Path) -> Result<()> {
     let _publisher = live_db.publish_lock.lock();
-    let mut conn = live_db
-        .reader_pool
-        .get()
-        .map_err(|e| anyhow::anyhow!("reader pool checkout for a publish failed: {e}"))?;
-    snapshot_to_arena(&mut conn, ctrl_path)
+    live_db.projected(|conn| snapshot_to_arena(conn, ctrl_path))
 }
 
 /// What the shutdown publish did.
@@ -1465,12 +1467,11 @@ pub fn publish_final(
     }
     let _publisher = live_db.publish_lock.lock();
     // Bounded: a shutdown does not wait out the pool's default timeout
-    // for a reader that a vanishing file cannot supply.
-    let mut conn = live_db
-        .reader_pool
-        .get_timeout(FINAL_PUBLISH_CHECKOUT)
-        .map_err(|e| anyhow::anyhow!("reader pool checkout for the final publish failed: {e}"))?;
-    snapshot_to_arena(&mut conn, ctrl_path)?;
+    // for a reader that a vanishing file cannot supply, nor for a writer to
+    // project what the next daemon will.
+    live_db.projected_within(FINAL_PUBLISH_CHECKOUT, |conn| {
+        snapshot_to_arena(conn, ctrl_path)
+    })?;
     Ok(FinalPublish::Published)
 }
 
@@ -1487,8 +1488,14 @@ pub fn publish_if_dirty(
     ctrl_path: &Path,
     last: &mut u64,
 ) -> Result<bool> {
-    let Some(changes) = read_total_changes(&live_db.writer) else {
-        return Ok(false);
+    // Caught up before the count is read, or catching up in the publish
+    // would be a change the next tick publishes again.
+    let changes = match live_db.writer.try_lock() {
+        Some(writer) => {
+            crate::behind::catch_up(&writer)?;
+            writer.total_changes()
+        }
+        None => return Ok(false),
     };
     if changes == *last {
         return Ok(false);
@@ -1599,6 +1606,12 @@ pub(crate) fn rollback_image(mut image: Vec<u8>) -> Vec<u8> {
 /// exclusive borrow: no statement can change the pages while the image is
 /// read.
 pub fn snapshot_to_arena(conn: &mut rusqlite::Connection, ctrl_path: &Path) -> Result<()> {
+    // Every image is one state in which the projection matches the manifest
+    // (ADR-0050 W3), whoever asks for it.
+    anyhow::ensure!(
+        !crate::behind::is_behind(conn)?,
+        "refusing to publish a projection that is behind the writes the store accepted"
+    );
     let db_bytes = rollback_image(
         conn.serialize("main")
             .context("serialize living db")?
@@ -1833,6 +1846,11 @@ async fn git_watch_loop(
         ctx.state.write().phase = DaemonPhase::Parsing;
         let lang = ctx.lang_filter.as_deref();
         let guard = ctx.live_db.writer.lock();
+        // What the watcher reports is what it found on disk, not writes the
+        // store accepted and had yet to project (ADR-0050 W3).
+        if let Err(e) = crate::behind::catch_up(&guard) {
+            log::warn!("watch: {e:#}");
+        }
         // A materialized file changes no projected row, only the checkout
         // index, which the periodic snapshot publishes.
         let reconciled = crate::checkout::reconcile(&guard, source_dir, lang, scope.as_deref())
@@ -1976,15 +1994,15 @@ pub fn run_watcher_enrichment(
     };
 
     let started_ms = crate::daemon::now_ms();
-    let guard = ctx.live_db.writer.lock();
-    let outcome = crate::daemon::enrichment::run_all(
-        &ctx.enrichment_passes,
-        &guard,
-        source_dir,
-        scope,
-        Some(&ctx.state),
-    );
-    drop(guard);
+    let outcome = ctx.live_db.projected_writer().and_then(|guard| {
+        crate::daemon::enrichment::run_all(
+            &ctx.enrichment_passes,
+            &guard,
+            source_dir,
+            scope,
+            Some(&ctx.state),
+        )
+    });
 
     ctx.state.write().phase = DaemonPhase::Ready;
 

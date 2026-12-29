@@ -39,6 +39,11 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant 4 (unmaintained) via keyring 3 secret-service in not-shipping leyline-sign host features; bead ley-line-open-275db8; expires 2027-02-09" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names 3 (unmaintained) via keyring 3 secret-service in not-shipping leyline-sign host features; bead ley-line-open-275db8; expires 2027-02-09" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 4 (unmaintained) via keyring 3 secret-service in not-shipping leyline-sign host features; bead ley-line-open-275db8; expires 2027-02-09" },
+    # zbus 4 itself: a peer's message with an unknown header field ends the
+    # connection. Fixed in zbus 6.9, which nothing stable above it uses yet:
+    # keyring 4 and the newest nono (0.84) reach zbus 5, and only keyring 5's
+    # alphas reach 6.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 4 (a peer can end the D-Bus connection) via keyring 3 secret-service in not-shipping leyline-sign host features; bead ley-line-open-275db8; expires 2027-02-09" },
     # chrono 0.4.44, unmaintained, no safe upgrade. Reached only through
     # witchcraft -> leyline-text-search[engine-witchcraft], a not-shipping
     # feature (jj-lib 0.47 no longer depends on it).

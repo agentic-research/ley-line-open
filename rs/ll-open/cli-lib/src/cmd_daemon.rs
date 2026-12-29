@@ -450,9 +450,9 @@ pub async fn run_daemon_with_options(
     // Bead `ley-line-open-98fb67` (WAL adoption 15a): the living db is
     // file-backed at `<ctrl>.live.db` with `PRAGMA journal_mode=WAL`.
     // Warm start: `.live.db` file already exists → reopen (WAL replay is
-    // automatic). Cold start: fresh file-backed connection + parse from
-    // `--source`; any stale `.live.db` from a prior run is unlinked when
-    // the controller shows no prior snapshot state (root == 0 sentinel).
+    // automatic), whatever the control block reads: the living db is the
+    // store of record and only `--reset-arena` removes it. Cold start:
+    // fresh file-backed connection + parse from `--source`.
     //
     // Bead `ley-line-open-f0239d` (WAL adoption 15b): after 15a builds
     // the writer connection, we wrap it in a `LiveDb` container that
@@ -990,21 +990,6 @@ fn unlink_live_db(live_db_path: &Path) {
     }
 }
 
-/// Return `true` if the controller has no prior snapshot state — the
-/// `current_root` field is the zero sentinel `[0u8; 32]`. Any earlier
-/// `.live.db` at the derived path is orphaned from a prior experiment
-/// and must be unlinked before the cold-start parse writes to a fresh
-/// file-backed connection.
-///
-/// A controller that can't be opened (fresh disk / corrupt file) is
-/// treated as fresh — cold-start is the safe fallback in every case.
-fn controller_is_fresh(ctrl_path: &Path) -> bool {
-    match leyline_core::Controller::open_or_create(ctrl_path) {
-        Ok(c) => c.published_root().is_none(),
-        Err(_) => true,
-    }
-}
-
 /// Initialize the living database (file-backed WAL — bead
 /// `ley-line-open-98fb67` sub-bead 15a).
 ///
@@ -1013,10 +998,18 @@ fn controller_is_fresh(ctrl_path: &Path) -> bool {
 /// previous crash is recovered without going through the arena
 /// deserialize path. `--source` triggers an incremental reparse.
 ///
-/// **Cold start**: the controller shows no prior snapshot
-/// (`current_root == 0`). Any stale `.live.db`/`-wal`/`-shm` from an
-/// earlier experiment is unlinked, then a fresh file-backed WAL
-/// connection is created. `--source` triggers a full parse.
+/// `live.db` is the store of record (`_tree` and `source_blobs`); the
+/// control block and the arena are published from it. So nothing the
+/// control block says removes a `live.db` that exists: a control block
+/// that was lost, cannot be read, or whose publisher died mid-publish
+/// reads as "nothing published", and the daemon's first publish after
+/// this warm start repairs it. Only `--reset-arena` unlinks `live.db`.
+/// A `live.db` this build cannot serve (another `--source`, an old
+/// projection, not a database) is refused by name, never replaced.
+///
+/// **Cold start**: no `live.db` and nothing to recover from the arena.
+/// A fresh file-backed WAL connection is created. `--source` triggers
+/// a full parse.
 ///
 /// The arena-deserialize warm path (`try_warm_start`) is retained
 /// as a fallback for the rare case where the controller has state
@@ -1036,7 +1029,7 @@ fn init_living_db(
     reset_arena: bool,
 ) -> Result<rusqlite::Connection> {
     // Bead `ley-line-open-c7d00f`: honor the explicit reset. Runs
-    // BEFORE the controller-freshness / live-db-exists branches so a
+    // BEFORE the live-db-exists branch so a
     // reset-requested startup NEVER warm-starts, regardless of what
     // the prior daemon left behind.
     if reset_arena {
@@ -1045,9 +1038,10 @@ fn init_living_db(
             live_db_path.display(),
         );
         unlink_live_db(live_db_path);
-        // Zero the ROOT so `controller_is_fresh` reads true and
-        // downstream `try_warm_start_from_arena` returns None — "no
-        // prior snapshot", not "no arena". `setup_arena` (this
+        // Zero the ROOT so the control block reads "nothing published"
+        // until the cold parse publishes — "no prior snapshot", not "no
+        // arena". (The arena fallback below is skipped by its own
+        // `!reset_arena` guard; it does not read the root.) `setup_arena` (this
         // function's caller, always run first) already stamped the
         // path and size; blanking them too (as an earlier version of
         // this fix did, `ley-line-open-e37e03`) makes the next
@@ -1058,8 +1052,8 @@ fn init_living_db(
         // exactly `setup_arena`'s own stamp, not a guess.
         //
         // A failure here is fatal (bead `ley-line-open-80f037` F3): a reset
-        // that did not zero the root has not reset anything, and the
-        // freshness checks below would then read the old root.
+        // that did not zero the root has not reset anything: readers
+        // would keep loading the old arena under the old root.
         let mut c = leyline_core::Controller::open_or_create(ctrl_path)
             .context("--reset-arena: open the controller to zero its root")?;
         let arena_path = c.arena_path();
@@ -1068,23 +1062,34 @@ fn init_living_db(
             .context("--reset-arena: zero the controller's root")?;
     }
 
-    // Truly fresh controller → discard any orphan `.live.db` before
-    // opening. Skipping this leaves stale rows from a prior daemon
-    // lifecycle in the freshly-parsed db.
-    if controller_is_fresh(ctrl_path) && live_db_path.exists() {
-        eprintln!(
-            "cold start: unlinking stale live db at {} (controller has no prior snapshot)",
-            live_db_path.display(),
-        );
-        unlink_live_db(live_db_path);
-    }
-
     if live_db_path.exists() {
         // Warm start: reopen the file-backed WAL db. SQLite replays
         // any outstanding WAL on first open; no arena deserialize.
+        //
+        // Whatever the control block reads, this file stays: it holds
+        // every accepted proposal, and the control block is a pointer
+        // published from it. A file that will not open as the live db
+        // is an error naming the one way to discard it.
         let conn = rusqlite::Connection::open(live_db_path)
-            .with_context(|| format!("open live db {}", live_db_path.display()))?;
-        configure_wal(&conn)?;
+            .with_context(|| format!("open live db {}", live_db_path.display()))
+            .and_then(|conn| configure_wal(&conn).map(|()| conn))
+            .map_err(|e| {
+                // Only a file that is not a database is one the operator may
+                // want gone. Any other failure (permissions, a read-only
+                // volume, I/O, a lock) says nothing against the store, so the
+                // message must not suggest discarding it.
+                let advice = if is_not_a_database(&e) {
+                    "; it is not a SQLite database. Pass `--reset-arena` to discard it \
+                     and cold-start"
+                } else {
+                    ""
+                };
+                e.context(format!(
+                    "warm start (live-db): {} exists and could not be opened. \
+                     It is kept as it is{advice}",
+                    live_db_path.display(),
+                ))
+            })?;
         // Bead `ley-line-open-c7d00f`: refuse to serve if the arena's
         // prior source_root disagrees with the current `--source`.
         // Prevents cross-repo cached-parse pollution when a shared
@@ -1151,6 +1156,63 @@ fn init_living_db(
     }
 
     Ok(conn)
+}
+
+/// Before an image is renamed into place as the live db: take any `-wal`
+/// and `-shm` left by a live db that is gone out of SQLite's way.
+///
+/// SQLite replays a `-wal` it finds beside a non-empty database without
+/// checking that the log was written against that database. Over an arena
+/// image the result is the image plus whichever pages the log happens to
+/// hold: the newer state if no checkpoint ran since that publish, a mixed
+/// one otherwise, and nothing here can tell which. The log is kept, as
+/// `<live_db>-wal.orphaned`, because it holds commits made after the
+/// publish; it is not readable without the file it was written against.
+/// The `-shm` is an index of the log and is removed.
+fn set_aside_orphan_wal(live_db_path: &Path) -> Result<()> {
+    let sidecar = |suffix: &str| {
+        let mut p = live_db_path.as_os_str().to_owned();
+        p.push(suffix);
+        std::path::PathBuf::from(p)
+    };
+    let wal = sidecar("-wal");
+    if wal.exists() {
+        let aside = sidecar("-wal.orphaned");
+        std::fs::rename(&wal, &aside).with_context(|| {
+            format!(
+                "set aside the write-ahead log {} of a live db that is gone",
+                wal.display()
+            )
+        })?;
+        eprintln!(
+            "warm start (arena): {} belonged to a live db that is gone; kept as {} and not replayed. \
+             Commits made after the last publish are not in the recovered store",
+            wal.display(),
+            aside.display(),
+        );
+    }
+    match std::fs::remove_file(sidecar("-shm")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "remove the stale wal index beside {}",
+                live_db_path.display()
+            )
+        }),
+    }
+}
+
+/// Whether `err` is SQLite refusing a file as "not a database"
+/// (`SQLITE_NOTADB`), anywhere in its chain.
+fn is_not_a_database(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::NotADatabase
+        )
+    })
 }
 
 /// Bead `ley-line-open-c7d00f`: refuse warm-start when the arena's
@@ -1337,6 +1399,7 @@ fn try_warm_start_from_arena(
     let _ = std::fs::remove_file(&tmp_path);
     std::fs::write(&tmp_path, buf)
         .with_context(|| format!("write hydrated live db to {}", tmp_path.display()))?;
+    set_aside_orphan_wal(live_db_path)?;
     std::fs::rename(&tmp_path, live_db_path).with_context(|| {
         format!(
             "rename hydrated live db {} → {}",
@@ -2756,48 +2819,465 @@ mod tests {
         );
     }
 
-    #[test]
-    fn init_living_db_cold_start_unlinks_stale_live_db_when_ctrl_is_fresh() {
-        // Fresh controller + stale live.db (from a prior experiment):
-        // the file must be unlinked so cold-start writes to a clean db.
-        let dir = TempDir::new().unwrap();
-        let ctrl = dir.path().join("stale.ctrl");
-        let live_db = live_db_path_for(&ctrl);
-        // Seed a stale file with sentinel content.
-        std::fs::write(&live_db, b"stale content from an earlier run").unwrap();
-        let stale_len_before = std::fs::metadata(&live_db).unwrap().len();
+    /// Cold-start a live db at `ctrl`, commit one row to it and close it:
+    /// the state a daemon leaves after an accepted write.
+    fn a_live_db_holding_a_sentinel(ctrl: &Path) -> std::path::PathBuf {
+        let live_db = live_db_path_for(ctrl);
+        let conn = init_living_db(ctrl, &live_db, None, None, false).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sentinel (id INTEGER PRIMARY KEY);
+             INSERT INTO sentinel VALUES (42);",
+        )
+        .unwrap();
+        drop(conn);
+        live_db
+    }
 
-        let _conn = init_living_db(&ctrl, &live_db, None, None, false).unwrap();
-        let fresh_len = std::fs::metadata(&live_db).unwrap().len();
-        assert_ne!(
-            fresh_len, stale_len_before,
-            "stale file must be replaced (bytes should differ from the stub)",
-        );
-        // The new file must be a valid SQLite db — sqlite header magic
-        // string starts with "SQLite format 3\0".
-        let bytes = std::fs::read(&live_db).unwrap();
+    fn sentinel_of(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("SELECT id FROM sentinel", [], |r| r.get(0))
+            .expect("the live db's committed row must survive the restart")
+    }
+
+    /// `live.db` is the store of record and the control block is published
+    /// from it. A control block that reads "nothing published" (here: one
+    /// that never published, the state of a daemon killed before its first
+    /// publish) used to make the restart unlink the live db as an orphan.
+    #[test]
+    fn a_restart_keeps_a_live_db_the_control_block_never_published() {
+        let dir = TempDir::new().unwrap();
+        let ctrl = dir.path().join("unpublished.ctrl");
+        let live_db = a_live_db_holding_a_sentinel(&ctrl);
         assert!(
-            bytes.starts_with(b"SQLite format 3\0"),
-            "cold-start live.db must be a valid SQLite database file",
+            leyline_core::Controller::open_or_create(&ctrl)
+                .unwrap()
+                .published_root()
+                .is_none(),
+            "pre-condition: the control block has published nothing",
         );
+
+        let conn = init_living_db(&ctrl, &live_db, None, None, false).unwrap();
+        assert_eq!(sentinel_of(&conn), 42);
+    }
+
+    /// The control file is gone (removed, or on a volume that was replaced)
+    /// while `live.db` is intact.
+    #[test]
+    fn a_restart_keeps_a_live_db_whose_control_block_was_lost() {
+        let dir = TempDir::new().unwrap();
+        let ctrl = dir.path().join("lost.ctrl");
+        let live_db = a_live_db_holding_a_sentinel(&ctrl);
+        let _ = std::fs::remove_file(&ctrl);
+
+        let conn = init_living_db(&ctrl, &live_db, None, None, false).unwrap();
+        assert_eq!(sentinel_of(&conn), 42);
+    }
+
+    /// The control file cannot be opened at all (not a control block).
+    #[test]
+    fn a_restart_keeps_a_live_db_whose_control_block_cannot_be_read() {
+        let dir = TempDir::new().unwrap();
+        let ctrl = dir.path().join("unreadable.ctrl");
+        let live_db = a_live_db_holding_a_sentinel(&ctrl);
+        std::fs::write(&ctrl, vec![0xFFu8; 4096]).unwrap();
+        assert!(
+            leyline_core::Controller::open_or_create(&ctrl).is_err(),
+            "pre-condition: the control block does not open",
+        );
+
+        let conn = init_living_db(&ctrl, &live_db, None, None, false).unwrap();
+        assert_eq!(sentinel_of(&conn), 42);
+    }
+
+    /// A publisher killed inside the seqlock leaves the sequence odd with
+    /// no lock held (bead `ley-line-open-0a8c14`). A handle that has read
+    /// no consistent snapshot answers such a block with the zero root, so
+    /// a restart reads a store that had published as one that never did.
+    #[test]
+    fn a_restart_keeps_a_live_db_whose_publisher_died_mid_publish() {
+        let dir = TempDir::new().unwrap();
+        let ctrl = dir.path().join("midpublish.ctrl");
+        let live_db = a_live_db_holding_a_sentinel(&ctrl);
+
+        // Publish a root, as the daemon's start-up snapshot does.
+        let arena = dir.path().join("midpublish.arena");
+        let _ = leyline_core::create_arena(&arena, 64 * 1024).unwrap();
+        {
+            let mut c = leyline_core::Controller::open_or_create(&ctrl).unwrap();
+            c.set_arena_with_root(&arena.to_string_lossy(), 64 * 1024, [0xAB; 32])
+                .unwrap();
+        }
+        // Leave the block as the killed publisher does: the sequence (the
+        // u64 at offset 8 of the control-block layout) one past even.
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&ctrl)
+                .unwrap();
+            let mut seq = [0u8; 8];
+            f.seek(SeekFrom::Start(8)).unwrap();
+            f.read_exact(&mut seq).unwrap();
+            let seq = u64::from_ne_bytes(seq);
+            assert_eq!(seq & 1, 0, "pre-condition: the publish completed");
+            f.seek(SeekFrom::Start(8)).unwrap();
+            f.write_all(&(seq + 1).to_ne_bytes()).unwrap();
+        }
+        assert!(
+            leyline_core::Controller::open_or_create(&ctrl)
+                .unwrap()
+                .published_root()
+                .is_none(),
+            "pre-condition: an abandoned publish reads as nothing published",
+        );
+
+        let conn = init_living_db(&ctrl, &live_db, None, None, false).unwrap();
+        assert_eq!(sentinel_of(&conn), 42);
+    }
+
+    /// The whole start-up path a daemon runs (`setup_arena`,
+    /// `init_living_db`, the first publish) over a control block left odd
+    /// by a dead publisher, and over one that was removed: the store's
+    /// committed row survives and the first publish leaves a root a fresh
+    /// reader can load under.
+    #[test]
+    fn a_daemon_start_over_a_dead_or_lost_control_block_keeps_the_store_and_republishes() {
+        for lose_the_block in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let arena = dir.path().join("s.arena");
+            let ctrl = dir.path().join("s.ctrl");
+            let size = 2 * 1024 * 1024;
+
+            // First lifetime: start, commit a row, publish.
+            let ctrl_path = lifecycle::setup_arena(&arena, size, Some(&ctrl)).unwrap();
+            let live_db = live_db_path_for(&ctrl_path);
+            {
+                let mut conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE sentinel (id INTEGER PRIMARY KEY);
+                     INSERT INTO sentinel VALUES (42);",
+                )
+                .unwrap();
+                snapshot_to_arena(&mut conn, &ctrl_path).unwrap();
+            }
+            assert!(
+                leyline_core::Controller::open_or_create(&ctrl_path)
+                    .unwrap()
+                    .published_root()
+                    .is_some(),
+                "pre-condition: the first lifetime published",
+            );
+
+            if lose_the_block {
+                std::fs::remove_file(&ctrl_path).unwrap();
+            } else {
+                use std::io::{Read, Seek, SeekFrom, Write};
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&ctrl_path)
+                    .unwrap();
+                let mut seq = [0u8; 8];
+                f.seek(SeekFrom::Start(8)).unwrap();
+                f.read_exact(&mut seq).unwrap();
+                f.seek(SeekFrom::Start(8)).unwrap();
+                f.write_all(&(u64::from_ne_bytes(seq) | 1).to_ne_bytes())
+                    .unwrap();
+            }
+            assert!(
+                leyline_core::Controller::open_or_create(&ctrl_path)
+                    .unwrap()
+                    .published_root()
+                    .is_none(),
+                "pre-condition (lost={lose_the_block}): the block reads as nothing published",
+            );
+            if lose_the_block {
+                // The assertion above recreated the file; a real restart
+                // finds none.
+                std::fs::remove_file(&ctrl_path).unwrap();
+            }
+
+            // Second lifetime, as `run_daemon` orders it.
+            let ctrl_path = lifecycle::setup_arena(&arena, size, Some(&ctrl)).unwrap();
+            let mut conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+            assert_eq!(sentinel_of(&conn), 42, "lost={lose_the_block}");
+            snapshot_to_arena(&mut conn, &ctrl_path).unwrap();
+            assert!(
+                leyline_core::Controller::open_or_create(&ctrl_path)
+                    .unwrap()
+                    .published_root()
+                    .is_some(),
+                "lost={lose_the_block}: the first publish must repair the control block",
+            );
+        }
+    }
+
+    /// Grow an arena past the size the daemon was started with (a snapshot
+    /// does this by itself), then restart with the same `--arena-size-mib`.
+    /// Buffer offsets derive from the file's length, so a start that sets
+    /// the length back moves or cuts the published image while the control
+    /// block still advertises the grown size and root.
+    #[test]
+    fn a_restart_leaves_a_grown_arena_and_its_published_image_as_they_were() {
+        let dir = TempDir::new().unwrap();
+        let arena = dir.path().join("g.arena");
+        let ctrl = dir.path().join("g.ctrl");
+        let small = 2 * 1024 * 1024;
+
+        let ctrl_path = lifecycle::setup_arena(&arena, small, Some(&ctrl)).unwrap();
+        let live_db = live_db_path_for(&ctrl_path);
+        {
+            let mut conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+            conn.execute_batch("CREATE TABLE grow_rows (payload BLOB);")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO grow_rows (payload) SELECT zeroblob(4096) FROM
+                 (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+                  SELECT i FROM n)",
+                [],
+            )
+            .unwrap();
+            snapshot_to_arena(&mut conn, &ctrl_path).unwrap();
+        }
+        let (grown, root) = {
+            let c = leyline_core::Controller::open_or_create(&ctrl_path).unwrap();
+            (c.arena_size(), c.current_root())
+        };
+        assert!(grown > small, "pre-condition: the snapshot grew the arena");
+        let before = std::fs::read(&arena).unwrap();
+        assert_eq!(before.len() as u64, grown);
+
+        // The restart, with the size the daemon was first given.
+        let ctrl_path = lifecycle::setup_arena(&arena, small, Some(&ctrl)).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&arena).unwrap().len(),
+            grown,
+            "a start must not change the length of an arena that holds a published image",
+        );
+        assert!(
+            std::fs::read(&arena).unwrap() == before,
+            "a start must not write the published arena",
+        );
+        let c = leyline_core::Controller::open_or_create(&ctrl_path).unwrap();
+        assert_eq!((c.arena_size(), c.current_root()), (grown, root));
+        leyline_fs::SqliteGraph::from_arena(&ctrl_path)
+            .expect("a reader loads the published image between the start and its first publish");
+
+        // With the live db gone, the arena is the fallback: it must still
+        // hold the rows.
+        unlink_live_db(&live_db);
+        let conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM grow_rows", [], |r| r.get(0))
+            .expect("the arena fallback recovers the published rows");
+        assert_eq!(rows, 600);
+    }
+
+    /// A lost control file beside a grown arena: the fresh block must
+    /// record the arena's real length, or the next snapshot sizes its
+    /// write from the flag and cuts the file.
+    #[test]
+    fn a_fresh_control_block_records_an_existing_arenas_real_length() {
+        let dir = TempDir::new().unwrap();
+        let arena = dir.path().join("l.arena");
+        let ctrl = dir.path().join("l.ctrl");
+        let small = 2 * 1024 * 1024;
+        let grown = 5 * 1024 * 1024;
+        drop(leyline_core::create_arena(&arena, grown).unwrap());
+
+        let ctrl_path = lifecycle::setup_arena(&arena, small, Some(&ctrl)).unwrap();
+
+        assert_eq!(std::fs::metadata(&arena).unwrap().len(), grown);
+        assert_eq!(
+            leyline_core::Controller::open_or_create(&ctrl_path)
+                .unwrap()
+                .arena_size(),
+            grown,
+        );
+    }
+
+    /// A control block whose recorded size disagrees with the arena file
+    /// (a publisher killed between renaming a grown arena into place and
+    /// advertising it): the start records the file's length, keeps the
+    /// root, and leaves the file alone.
+    #[test]
+    fn a_start_corrects_a_recorded_arena_size_to_the_files_length_and_keeps_the_root() {
+        let dir = TempDir::new().unwrap();
+        let arena = dir.path().join("m.arena");
+        let ctrl = dir.path().join("m.ctrl");
+        let small = 2 * 1024 * 1024;
+        let grown = 5 * 1024 * 1024;
+        let ctrl_path = lifecycle::setup_arena(&arena, small, Some(&ctrl)).unwrap();
+        let recorded = leyline_core::Controller::open_or_create(&ctrl_path)
+            .unwrap()
+            .arena_path();
+        leyline_core::Controller::open_or_create(&ctrl_path)
+            .unwrap()
+            .set_arena_with_root(&recorded, small, [0xEE; 32])
+            .unwrap();
+        // The grown arena replaces the file; the block still says `small`.
+        std::fs::remove_file(&arena).unwrap();
+        drop(leyline_core::create_arena(&arena, grown).unwrap());
+
+        lifecycle::setup_arena(&arena, small, Some(&ctrl)).unwrap();
+
+        assert_eq!(std::fs::metadata(&arena).unwrap().len(), grown);
+        let c = leyline_core::Controller::open_or_create(&ctrl_path).unwrap();
+        assert_eq!(c.arena_size(), grown);
+        assert_eq!(c.current_root(), [0xEE; 32]);
+        assert_eq!(c.arena_path(), recorded);
+    }
+
+    /// The live db's main file is gone but its `-wal` is not (a
+    /// `--reset-arena` killed after its first unlink, or the file removed
+    /// by hand). Recovery from the arena must yield the published image:
+    /// SQLite replays any `-wal` it finds beside a database, and this one
+    /// belongs to a file that no longer exists.
+    #[test]
+    fn arena_recovery_does_not_replay_a_wal_left_by_the_lost_live_db() {
+        let dir = TempDir::new().unwrap();
+        let arena = dir.path().join("w.arena");
+        let ctrl = dir.path().join("w.ctrl");
+        let ctrl_path = lifecycle::setup_arena(&arena, 2 * 1024 * 1024, Some(&ctrl)).unwrap();
+        let live_db = live_db_path_for(&ctrl_path);
+        let sidecar = |suffix: &str| {
+            let mut p = live_db.as_os_str().to_owned();
+            p.push(suffix);
+            std::path::PathBuf::from(p)
+        };
+        let kept_wal = dir.path().join("kept-wal");
+        {
+            let mut conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE rows (id INTEGER PRIMARY KEY);
+                 INSERT INTO rows VALUES (1);",
+            )
+            .unwrap();
+            snapshot_to_arena(&mut conn, &ctrl_path).unwrap();
+            // Committed after the publish, so only in the WAL.
+            conn.execute_batch("INSERT INTO rows VALUES (2); INSERT INTO rows VALUES (3);")
+                .unwrap();
+            // Closing the last connection checkpoints and removes the WAL;
+            // a kill does not. Keep the bytes a kill would leave.
+            std::fs::copy(sidecar("-wal"), &kept_wal).unwrap();
+        }
+        unlink_live_db(&live_db);
+        std::fs::copy(&kept_wal, sidecar("-wal")).unwrap();
+        std::fs::write(sidecar("-shm"), b"stale index").unwrap();
+
+        let conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM rows ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            ids,
+            [1],
+            "the recovered db is the published image, nothing else"
+        );
+        let check: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        assert_eq!(
+            std::fs::read(sidecar("-wal.orphaned")).unwrap(),
+            std::fs::read(&kept_wal).unwrap(),
+            "the log is kept, set aside, not deleted",
+        );
+    }
+
+    /// A stale `-shm` that cannot be removed stops the recovery before the
+    /// image is put in place: SQLite would otherwise open the recovered db
+    /// against an index of a log that is not its own.
+    #[test]
+    fn arena_recovery_stops_when_the_stale_wal_index_cannot_be_removed() {
+        let dir = TempDir::new().unwrap();
+        let arena = dir.path().join("x.arena");
+        let ctrl = dir.path().join("x.ctrl");
+        let ctrl_path = lifecycle::setup_arena(&arena, 2 * 1024 * 1024, Some(&ctrl)).unwrap();
+        let live_db = live_db_path_for(&ctrl_path);
+        {
+            let mut conn = init_living_db(&ctrl_path, &live_db, None, None, false).unwrap();
+            conn.execute_batch("CREATE TABLE rows (id INTEGER PRIMARY KEY);")
+                .unwrap();
+            snapshot_to_arena(&mut conn, &ctrl_path).unwrap();
+        }
+        unlink_live_db(&live_db);
+        // A directory at the `-shm` path: `remove_file` fails, and not
+        // with "not found".
+        let mut shm = live_db.as_os_str().to_owned();
+        shm.push("-shm");
+        std::fs::create_dir(&shm).unwrap();
+
+        let err = init_living_db(&ctrl_path, &live_db, None, None, false)
+            .map(|_| ())
+            .expect_err("recovery must not proceed past a stale index it cannot remove");
+        assert!(format!("{err:#}").contains("stale wal index"), "{err:#}");
+        assert!(!live_db.exists(), "no image is put in place");
+    }
+
+    /// A live db that cannot be opened for a reason other than "not a
+    /// database" is an intact store behind an obstacle: the refusal names
+    /// the file and does not suggest discarding it.
+    #[test]
+    fn an_unopenable_live_db_is_not_called_discardable() {
+        let dir = TempDir::new().unwrap();
+        let ctrl = dir.path().join("obstacle.ctrl");
+        let live_db = live_db_path_for(&ctrl);
+        // A directory at the path: `open` fails with CANTOPEN, as a
+        // permission or volume failure does, for any user including root.
+        std::fs::create_dir(&live_db).unwrap();
+
+        let err = init_living_db(&ctrl, &live_db, None, None, false)
+            .map(|_| ())
+            .expect_err("a path that does not open must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&live_db.display().to_string()), "{msg}");
+        assert!(msg.contains("kept as it is"), "{msg}");
+        assert!(!msg.contains("--reset-arena"), "{msg}");
+        assert!(live_db.is_dir(), "the path must be left as it was");
+    }
+
+    /// A file at the live db's path that is not a database is refused by
+    /// name and left byte for byte; it is never replaced by a fresh one.
+    /// `--reset-arena` is the one way to discard it.
+    #[test]
+    fn a_live_db_that_is_not_a_database_is_refused_and_kept() {
+        let dir = TempDir::new().unwrap();
+        let ctrl = dir.path().join("garbage.ctrl");
+        let live_db = live_db_path_for(&ctrl);
+        let garbage = b"not a database, and not ours to delete".repeat(64);
+        std::fs::write(&live_db, &garbage).unwrap();
+
+        let err = init_living_db(&ctrl, &live_db, None, None, false)
+            .map(|_| ())
+            .expect_err("a file that is not the live db must not be served or replaced");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--reset-arena"), "{msg}");
+        assert!(msg.contains(&live_db.display().to_string()), "{msg}");
+        assert_eq!(
+            std::fs::read(&live_db).unwrap(),
+            garbage,
+            "the refused file must be left as it was",
+        );
+
+        let conn = init_living_db(&ctrl, &live_db, None, None, true)
+            .expect("--reset-arena discards it and cold-starts");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
     }
 
     #[test]
     fn init_living_db_warm_start_reopens_existing_live_db() {
-        // Set up: cold-start the daemon once, insert a sentinel row,
-        // close. Then re-init — must NOT unlink (controller is fresh
-        // when there's no snapshot, so we simulate the "warm" path by
-        // running with a controller that has a non-zero root, per the
-        // controller_is_fresh check). Approximation: skip snapshot,
-        // just verify the reopen preserves state under the fresh
-        // controller check-and-unlink path. This test uses the actual
-        // conditional: if the file exists AND controller is not fresh,
-        // reopen; otherwise unlink first.
-        //
-        // To simulate a non-fresh controller, we set an arena_root
-        // via test-only Controller helper. If none exists (they do —
-        // set_arena_with_root), we skip. The whole flow is exercised
-        // end-to-end in the integration test.
+        // Cold-start once, commit a sentinel row, close, publish a root
+        // into the control block as the daemon's snapshot does, re-init:
+        // the existing live db is reopened.
         let dir = TempDir::new().unwrap();
         let ctrl_path = dir.path().join("warm.ctrl");
         let live_db = live_db_path_for(&ctrl_path);
@@ -2813,10 +3293,7 @@ mod tests {
             drop(conn);
         }
 
-        // Fake "warm restart" by publishing a non-zero root into ctrl,
-        // then re-init. The published root makes controller_is_fresh()
-        // return false, so the stale-file unlink is skipped and the
-        // existing live.db is reopened.
+        // A "warm restart" after a publish: a non-zero root in ctrl.
         {
             let mut c = leyline_core::Controller::open_or_create(&ctrl_path).unwrap();
             // Register a dummy arena path so set_arena_with_root has a
@@ -2865,7 +3342,7 @@ mod tests {
             drop(conn);
         }
 
-        // Make the controller non-fresh so re-init takes the warm path.
+        // Publish a root, as a daemon that had served this live db would have.
         {
             let mut c = leyline_core::Controller::open_or_create(&ctrl_path).unwrap();
             let fake_arena = dir.path().join("v4warm.arena");

@@ -6,7 +6,7 @@ use leyline_cli_lib::source_write::{Base, Grant, Proposed};
 use leyline_cli_lib::tree::{self as store_tree, Entry as StoreEntry, Mode};
 use tempfile::TempDir;
 
-use super::open_flags::{O_RDONLY, O_RDWR, O_TRUNC};
+use super::open_flags::{O_APPEND, O_RDONLY, O_RDWR, O_TRUNC};
 use super::tests::{
     A, Counted, Fixture, Stop, count_landed, fixture_derived, ino, landed, on_disk, whole,
 };
@@ -785,6 +785,26 @@ fn a_file_renamed_out_of_scratch_stays_open() {
     assert_eq!(f.fs.write(gone, 0, b"gone"), Ok(4));
     assert_eq!(f.fs.flush(gone), Ok(()));
     assert_eq!(landed(&f), 1);
+}
+
+/// A build's log opened for appending still is once it is authored: a line
+/// goes at the end, wherever the kernel last saw that, and leaves no gap.
+#[test]
+fn a_log_renamed_out_of_scratch_is_still_appended_to() {
+    let (f, _parent) = derived_fixture(64 * MIB);
+    let target = mkdir_p(&f, "target");
+    for (flags, name, text) in [
+        (O_RDWR | O_APPEND, "log", "one\ntwo\n"),
+        (O_RDWR, "file", "one\n\0\0two\n"),
+    ] {
+        let to = name.as_bytes();
+        let (_, handle) = f.fs.create(target, to, flags).unwrap();
+        assert_eq!(f.fs.write(handle, 0, b"one\n"), Ok(4));
+        assert_eq!(f.fs.rename(target, to, ROOT_INODE, to, 0), Ok(()));
+        assert_eq!(f.fs.write(handle, 6, b"two\n"), Ok(4));
+        assert_eq!(f.fs.flush(handle), Ok(()));
+        assert_eq!(on_disk(&f, name).as_deref(), Some(text));
+    }
 }
 
 /// A file the store holds where a build's file is open is another file: what

@@ -250,10 +250,16 @@ A FUSE mount and a guest's share answered one request at a time, so W2 never saw
 - **Which requests may overlap is `StoreFs`'s rule, not the mount's** (`storefs/src/claims.rs`). Each
   asks what a path is and then acts on the answer, so each claims its paths and waits for the
   requests before it that claimed one of them. Two looks at a path never wait for each other; a
-  RENAME or RMDIR claims everything under its paths too. Claims are granted in the order they were
+  RENAME or RMDIR claims everything under its paths too, and a listing with attributes each entry of
+  its directory. A listing of names alone claims the directory and not what is in it, so one asked
+  while a name in it changes to another may show both. Claims are granted in the order they were
   made, so none waits for ever and no two wait for each other. The host's NFS mount needed the rule
   already: its server runs each request as a task of its own on the daemon's runtime. A read of a
   path that is being changed still waits on the session thread, and so does what comes behind it.
+- **A request that waits holds up no other work of the daemon.** Whoever has the writer may be waiting
+  for a task of the runtime (an enrichment, for its language server), so a request waits for a claim,
+  a handle or the writer off the runtime (`off_the_runtime`). Two of them parked on a runtime of two
+  threads would otherwise stop the daemon.
 - **A batch shares its checkout's flushes.** One pass wrote its files one by one, each with a flush of
   its bytes and one of its directory where the platform has no cheaper barrier (Linux), so a batch of
   32 flushed 65 times. It now stages every file, flushes them together, renames them and orders each
@@ -269,6 +275,9 @@ W2. Operations on one handle stay ordered by the handle's lock.
 **One change a program can see.** A file made and opened a second time before its first save has two
 writers. The second save was dropped and answered as done. It is now merged with the first or
 answered `ESTALE`, as two edits of any other file are.
+
+A daemon that stops does not wait for the workers. A request it cuts off was not answered, so nothing
+was promised for it, and what it left half done is what a crash leaves.
 
 Measured through a real FUSE mount on Linux (release build, the machine above, a 200-file store with
 its checkout, the median of 7 runs, and of 3 with the slower flush). Each writer saves 8 files in a
@@ -328,6 +337,7 @@ keep the rule, and decide with W3's numbers in hand.
 | W3d | accepting first changes only when | property test: random proposals, some projected late, by a reader or by a restart, end with the rows, root, checkout and outcomes of the same proposals projected one by one, whatever is done to the source directory meanwhile, and with the rows of a cold parse (`behind/tests.rs`) |
 | W4a | overlap changes no outcome | every pair of a save, rename, removal, creation, read and listing, the first stopped before or after its proposal lands while the second is asked: both answers and everything asked after them are those of one of the two orders (`storefs/src/overlap_tests.rs`) |
 | W4b | a change that waits keeps no other request waiting | through the kernel, four changes that each wait for the other three all land, with reads and a listing answered in between (`storefs/tests/host_mount.rs`) |
+| W4c | a request that waits leaves the runtime running | with the writer held, a rename, a save and a store of bytes, three requests that wait for each, and then a task, all begin on a runtime of two threads (`storefs/src/tests.rs`) |
 | — | no consumer changes | the wire fixtures, `consumer_fixture_test.go` and the projection ABI tests pass unedited |
 
 ## Prior art

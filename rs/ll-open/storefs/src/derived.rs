@@ -82,12 +82,6 @@ pub(crate) struct ScratchStat {
     pub mtime: Duration,
 }
 
-/// One open of a scratch file.
-pub(crate) struct ScratchHandle {
-    pub file: File,
-    pub writable: bool,
-}
-
 /// The scratch directory: removed when dropped.
 pub(crate) struct Scratch {
     dir: PathBuf,
@@ -325,6 +319,12 @@ impl Drop for Scratch {
             log::warn!("scratch {} not removed: {e}", self.dir.display());
         }
     }
+}
+
+/// Whether two descriptors are open on one scratch file.
+pub(crate) fn same_file(a: &File, b: &File) -> bool {
+    let ino = |file: &File| file.metadata().map(|meta| meta.ino());
+    matches!((ino(a), ino(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The attributes of an open scratch file.

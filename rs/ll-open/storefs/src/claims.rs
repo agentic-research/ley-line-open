@@ -7,6 +7,7 @@
 //! then acts on the answer. So a request claims the paths it asks about,
 //! and waits for the requests before it that claimed one of them.
 
+use leyline_cli_lib::daemon::db_pool::off_the_runtime;
 use parking_lot::{Condvar, Mutex};
 
 /// What a request does with a path it claims.
@@ -14,6 +15,9 @@ use parking_lot::{Condvar, Mutex};
 pub(crate) enum Use {
     /// Asks what is there. Any number may ask at once.
     Look,
+    /// Asks what is there and what each entry of it is: a directory that is
+    /// listed with its entries' attributes.
+    List,
     /// Changes what is there, and nothing under it.
     Change,
     /// Changes what is there and everything under it: a directory that moves.
@@ -32,7 +36,9 @@ pub(crate) struct Claims {
 
 /// The claims in the order they were made. A claim is granted when none
 /// before it conflicts, so nothing waits for a request that came later: no
-/// claim waits forever, and no two wait for each other.
+/// claim waits forever, and no two wait for each other. The claim that is
+/// waited for may itself wait for the store's writer, so a wait is made off
+/// the runtime: the host's NFS requests are tasks of the daemon's.
 #[derive(Default)]
 struct Line {
     next: u64,
@@ -54,8 +60,12 @@ impl Claims {
         let ticket = line.next;
         line.next += 1;
         line.claims.push((ticket, spans));
-        while line.blocked(ticket) {
-            self.left.wait(&mut line);
+        if line.blocked(ticket) {
+            off_the_runtime(|| {
+                while line.blocked(ticket) {
+                    self.left.wait(&mut line);
+                }
+            });
         }
         Claim {
             claims: self,
@@ -88,7 +98,8 @@ impl Drop for Claim<'_> {
 
 /// Whether two claimed paths may not be used at once.
 fn conflict(a: &Span, b: &Span) -> bool {
-    if a.1 == Use::Look && b.1 == Use::Look {
+    let asks = |used| matches!(used, Use::Look | Use::List);
+    if asks(a.1) && asks(b.1) {
         return false;
     }
     a.0 == b.0 || holds(a, &b.0) || holds(b, &a.0)
@@ -96,10 +107,13 @@ fn conflict(a: &Span, b: &Span) -> bool {
 
 /// Whether `span` takes in `path`, which is under it.
 fn holds((dir, used): &Span, path: &str) -> bool {
-    *used == Use::ChangeTree
-        && path
+    match used {
+        Use::Look | Use::Change => false,
+        Use::List => path.rsplit_once('/').map_or("", |(above, _)| above) == dir,
+        Use::ChangeTree => path
             .strip_prefix(dir.as_str())
-            .is_some_and(|rest| dir.is_empty() || rest.starts_with('/'))
+            .is_some_and(|rest| dir.is_empty() || rest.starts_with('/')),
+    }
 }
 
 #[cfg(test)]
@@ -108,7 +122,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::Use::{Change, ChangeTree, Look};
+    use super::Use::{Change, ChangeTree, List, Look};
     use super::*;
 
     fn span(path: &str, used: Use) -> Span {
@@ -134,6 +148,17 @@ mod tests {
             ("d", ChangeTree, "d.go", Change, false),
             ("", ChangeTree, "a", Look, true),
             ("", Look, "a", Change, false),
+            // A listing asks about each entry of the directory, and no more.
+            ("d", List, "d", Look, false),
+            ("d", List, "d", Change, true),
+            ("d", List, "d/a", List, false),
+            ("d", List, "d/a", Change, true),
+            ("d", List, "d/a", ChangeTree, true),
+            ("d", List, "d/e/a", Change, false),
+            ("d", List, "da", Change, false),
+            ("d/e", List, "d", ChangeTree, true),
+            ("", List, "a", Change, true),
+            ("", List, "d/a", Change, false),
         ];
         for (a, use_a, b, use_b, conflicts) in cases {
             let (a, b) = (span(a, use_a), span(b, use_b));

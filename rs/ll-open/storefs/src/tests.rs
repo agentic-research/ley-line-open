@@ -1254,6 +1254,123 @@ fn a_handle_on_a_removed_new_file_never_saves_over_the_next_one() {
     assert_eq!(read_source(&f, "kept").0, b"next\n");
 }
 
+/// A file made here whose name another writer landed first does not take that
+/// writer's bytes for its own when the name moves: its save is refused where
+/// it is now as it was before.
+#[test]
+fn a_new_file_never_saves_over_another_writers_of_its_name_once_moved() {
+    let f = fixture(whole());
+    let (_, made) = f.fs.create(ROOT_INODE, b"new", O_RDWR).unwrap();
+    assert_eq!(f.fs.write(made, 0, b"mine\n"), Ok(5));
+    let theirs = vec![Proposed::create("new", b"theirs\n".to_vec())];
+    f.fs.store()
+        .with_write(|conn| source_write::propose(conn, &Grant::Whole, theirs))
+        .unwrap();
+    let moved = f.fs.rename(ROOT_INODE, b"new", ROOT_INODE, b"kept", 0);
+    assert_eq!(moved, Ok(()));
+    assert_eq!(read_source(&f, "kept").0, b"theirs\n");
+    assert_eq!(f.fs.flush(made), Err(Errno::EEXIST));
+    assert_eq!(read_source(&f, "kept").0, b"theirs\n");
+    assert!(!stored(&f, "new"));
+    assert_eq!(names(&f, ROOT_INODE), ["a.go", "kept", "pkg", "secret"]);
+}
+
+/// The rules a `.gitignore` had before it was replaced are not kept by a
+/// request that read them while it was.
+#[test]
+fn rules_read_before_a_gitignore_landed_are_not_kept() {
+    let f = fixture(whole());
+    let (ignore, saved) = create_file(&f, ROOT_INODE, ".gitignore", "*.tmp\n");
+    assert_eq!(saved, Ok(()));
+    f.fs.write(ignore, 0, b"*.log\n").unwrap();
+    f.fs.ignores.lock().read.clear();
+    let (reading, begun) = std::sync::mpsc::channel();
+    let (landed, go) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        let old = s.spawn(|| {
+            // This thread's reads take the connection it gave back last, and
+            // a query has its snapshot after its first steps.
+            let mut steps = 0;
+            let pause = move || {
+                steps += 1;
+                if steps == 5 {
+                    reading.send(()).unwrap();
+                    let _ = go.recv();
+                }
+                false
+            };
+            let mut reader = f.fs.store().reader_pool.get().unwrap();
+            reader.progress_handler(1, Some(pause)).unwrap();
+            drop(reader);
+            f.fs.gitignored("x.log", false)
+        });
+        begun.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(f.fs.flush(ignore), Ok(()));
+        landed.send(()).unwrap();
+        assert_eq!(old.join().unwrap(), Ok(false), "read before it landed");
+    });
+    assert_eq!(f.fs.gitignored("x.log", false), Ok(true));
+    assert_eq!(f.fs.gitignored("x.tmp", false), Ok(false));
+}
+
+/// Requests that wait, for the store or for one that does, hold up no task
+/// of the runtime they are served on: whoever has the writer may be waiting
+/// for one of those.
+#[test]
+fn requests_that_wait_leave_the_runtime_running() {
+    use std::sync::mpsc;
+    type Request = fn(&StoreFs<Arc<Counted>>, u64) -> Result<(), Errno>;
+    let looks: Request = |fs, _| fs.lookup(ROOT_INODE, b"a.go").map(|_| ());
+    let reads: Request = |fs, handle| fs.read(handle, 0, 1).map(|_| ());
+    // What the one that waits for the store is, and what waits for it.
+    let waits: [(Request, Request); 3] = [
+        (
+            |fs, _| fs.rename(ROOT_INODE, b"a.go", ROOT_INODE, b"b.go", 0),
+            looks,
+        ),
+        (|fs, handle| fs.flush(handle), reads),
+        // Bytes it stores without a proposal of their own.
+        (
+            |fs, _| {
+                let stored = fs.store().with_write(|_| Ok(()));
+                stored.map_err(|_| Errno::EIO)
+            },
+            |fs, _| {
+                let stored = fs.store().with_write(|_| Ok(()));
+                stored.map_err(|_| Errno::EIO)
+            },
+        ),
+    ];
+    for (case, (first, then)) in waits.into_iter().enumerate() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let f = fixture(whole());
+        let handle = f.fs.open(ino(&f, "a.go"), O_RDWR).unwrap().handle;
+        f.fs.write(handle, 0, b"package e").unwrap();
+        let fs = Arc::new(f.fs);
+        let writer = fs.store().writer.lock();
+        let (begins, begun) = mpsc::channel();
+        let mut ran = Vec::new();
+        let mut asked = Vec::new();
+        for request in [first, then, then, then] {
+            let (fs, begins) = (Arc::clone(&fs), begins.clone());
+            asked.push(runtime.spawn(async move {
+                begins.send(()).unwrap();
+                request(&fs, handle)
+            }));
+            ran.push(begun.recv_timeout(Duration::from_secs(20)));
+        }
+        runtime.spawn(async move { begins.send(()).unwrap() });
+        ran.push(begun.recv_timeout(Duration::from_secs(20)));
+        drop(writer);
+        assert_eq!(ran, [Ok(()); 5], "every worker was parked: {case}");
+        let first = runtime.block_on(asked.remove(0)).unwrap();
+        assert_eq!(first, Ok(()), "{case}");
+    }
+}
+
 #[test]
 fn unlink_answers_its_errnos() {
     let f = fixture(Scope {

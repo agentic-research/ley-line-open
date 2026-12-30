@@ -202,7 +202,8 @@ impl<S: Store + 'static> Filesystem for HostFuse<S> {
         flags: u32,
         reply: ReplyEmpty,
     ) {
-        let lands = self.fs.lands_name(parent, name.as_bytes());
+        let to = (newparent, newname.as_bytes());
+        let lands = self.fs.lands_rename((parent, name.as_bytes()), to);
         let (name, newname) = (name.to_owned(), newname.to_owned());
         self.answer(lands, move |fs| {
             let (from, to) = (name.as_bytes(), newname.as_bytes());

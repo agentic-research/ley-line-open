@@ -481,14 +481,14 @@ pub fn reconcile(
             Ok(Placed::Staged(file)) => {
                 staged.push((rel, held, file));
                 if staged.len() == OPEN_AT_ONCE {
-                    applied.land(std::mem::take(&mut staged));
+                    applied.land(dir, std::mem::take(&mut staged));
                 }
             }
             Err(e) => applied.add(rel, Some(held), Err(e)),
         }
     }
-    applied.land(staged);
-    let (advanced, refused) = applied.ordered();
+    applied.land(dir, staged);
+    let (advanced, refused) = applied.ordered(dir);
     let named = |there: bool| {
         let named = advanced
             .iter()
@@ -700,15 +700,25 @@ impl Applied {
         }
     }
 
-    fn land(&mut self, staged: Vec<(String, Entry, Staged)>) {
-        for (rel, held, landed) in land(staged) {
+    fn land(&mut self, dir: &Path, staged: Vec<(String, Entry, Staged)>) {
+        for (rel, held, landed) in land(dir, staged) {
             self.add(rel, Some(held), landed);
         }
     }
 
     /// Order every directory something changed in to the disk, each once:
     /// the paths the index may advance, in their order, and those refused.
-    fn ordered(mut self) -> (Vec<(String, Option<Entry>)>, Vec<Refused>) {
+    /// `root` is the source directory.
+    ///
+    /// What was removed with the directory it was in is gone once the
+    /// removal of that directory is on the disk, which the nearest one that
+    /// is still there says.
+    fn ordered(mut self, root: &Path) -> (Vec<(String, Option<Entry>)>, Vec<Refused>) {
+        for (_, held, dir) in &mut self.done {
+            if held.is_none() {
+                *dir = still_there(root, dir);
+            }
+        }
         let dirs: BTreeSet<&PathBuf> = self.done.iter().map(|(_, _, dir)| dir).collect();
         let dirs: Vec<PathBuf> = dirs.into_iter().cloned().collect();
         let mut answers: BTreeMap<PathBuf, std::io::Error> = BTreeMap::new();
@@ -730,11 +740,6 @@ impl Applied {
         let mut advanced = Vec::new();
         for (rel, held, dir) in self.done {
             match answers.get(&dir) {
-                // A directory that went after what was in it: its own
-                // removal says that both are gone.
-                Some(e) if held.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
-                    advanced.push((rel, held));
-                }
                 Some(e) => {
                     let why = anyhow::anyhow!("order '{}' to the disk: {e}", dir.display());
                     self.refused.push((rel, held, why));
@@ -745,6 +750,21 @@ impl Applied {
         advanced.sort_by(|(a, _), (b, _)| a.cmp(b));
         (advanced, self.refused)
     }
+}
+
+/// `dir`, which is under `root`, or the nearest directory above it when it is
+/// gone or something else took its name. Asked from `root` down, so no link
+/// is followed beneath it.
+fn still_there(root: &Path, dir: &Path) -> PathBuf {
+    let mut there = root.to_path_buf();
+    for name in dir.strip_prefix(root).iter().flat_map(|rel| rel.iter()) {
+        let next = there.join(name);
+        if !std::fs::symlink_metadata(&next).is_ok_and(|m| m.is_dir()) {
+            break;
+        }
+        there = next;
+    }
+    there
 }
 
 /// An entry on its way into the directory.
@@ -764,10 +784,11 @@ struct Staged {
 }
 
 /// Order the bytes of every staged file to the disk, then rename each over
-/// its target, so a crash or a power loss leaves the old file or the whole
-/// new one (`crate::durable`). The directory of each, or why it is not
-/// there.
-fn land(staged: Vec<(String, Entry, Staged)>) -> Vec<(String, Entry, Result<PathBuf>)> {
+/// its target under `dir`, so a crash or a power loss leaves the old file or
+/// the whole new one (`crate::durable`). A directory in its way goes just
+/// before, when nothing is left to do but the rename. The directory of each,
+/// or why it is not there.
+fn land(dir: &Path, staged: Vec<(String, Entry, Staged)>) -> Vec<(String, Entry, Result<PathBuf>)> {
     let (names, files): (Vec<_>, Vec<_>) = staged
         .into_iter()
         .map(|(rel, held, s)| ((rel, held, s.target, s.parent), (s.file, s.staging)))
@@ -778,7 +799,9 @@ fn land(staged: Vec<(String, Entry, Staged)>) -> Vec<(String, Entry, Result<Path
         .zip(files.into_iter().zip(ordered))
         .map(|((rel, held, target, parent), ((_, staging), ordered))| {
             let landed = ordered
-                .and_then(|()| crate::durable::rename(&staging, &target))
+                .map_err(anyhow::Error::from)
+                .and_then(|()| make_way(dir, &rel, held))
+                .and_then(|()| Ok(crate::durable::rename(&staging, &target)?))
                 .with_context(|| format!("rename {} over {}", staging.display(), target.display()));
             if landed.is_err() {
                 let _ = std::fs::remove_file(&staging);
@@ -840,25 +863,38 @@ fn stage(dir: &Path, rel: &str, bytes: &[u8], mode: Mode) -> Result<Staged> {
     }
 }
 
-/// Write the store's `entry` at `rel` under `dir` (ADR-0045 T7): a file
-/// with its bytes and permissions, a symlink to its target, or a directory.
-///
-/// What is there of another kind goes first, and was the entry the store
-/// replaced ([`Action::Materialize`]): a directory is never made through a
-/// link, nor a file renamed over a directory. A directory that still holds
-/// something the store does not is kept, and is an error.
-fn materialize_entry(conn: &Connection, dir: &Path, rel: &str, entry: Entry) -> Result<Placed> {
+/// Remove what is at `rel` under `dir` when `entry` is of another kind. It was
+/// the entry the store replaced ([`Action::Materialize`]): a directory is
+/// never made through a link, nor a file renamed over a directory. A
+/// directory that still holds something the store does not is kept, and is an
+/// error.
+fn make_way(dir: &Path, rel: &str, entry: Entry) -> Result<()> {
     if let Ok(there) = std::fs::symlink_metadata(dir.join(rel))
         && there.is_dir() != (entry == Entry::Dir)
     {
         remove_from(dir, rel)?;
     }
+    Ok(())
+}
+
+/// Write the store's `entry` at `rel` under `dir` (ADR-0045 T7): a file
+/// with its bytes and permissions, a symlink to its target, or a directory.
+/// What is there of another kind goes once its successor is ready
+/// ([`make_way`]), for a file in [`land`].
+fn materialize_entry(conn: &Connection, dir: &Path, rel: &str, entry: Entry) -> Result<Placed> {
     match entry {
-        Entry::Dir => make_dir(dir, rel).map(Placed::There),
+        Entry::Dir => {
+            make_way(dir, rel, entry)?;
+            make_dir(dir, rel).map(Placed::There)
+        }
         Entry::File {
             mode: Mode::Symlink,
             blob: target,
-        } => link_into(dir, rel, &blob(conn, rel, target)?).map(Placed::There),
+        } => {
+            let target = blob(conn, rel, target)?;
+            make_way(dir, rel, entry)?;
+            link_into(dir, rel, &target).map(Placed::There)
+        }
         Entry::File { mode, blob: held } => {
             stage(dir, rel, &blob(conn, rel, held)?, mode).map(Placed::Staged)
         }
@@ -2062,7 +2098,7 @@ mod tests {
     fn write_into(dir: &Path, rel: &str, bytes: &[u8], mode: Mode) -> Result<PathBuf> {
         let staged = stage(dir, rel, bytes, mode)?;
         let one = (rel.to_string(), file("x"), staged);
-        let (_, _, landed) = land(vec![one]).pop().unwrap();
+        let (_, _, landed) = land(dir, vec![one]).pop().unwrap();
         landed
     }
 
@@ -2105,11 +2141,11 @@ mod tests {
         let gone = here.join("gone");
         let mut applied = Applied::default();
         applied.add("b.go".into(), Some(file(B)), Ok(here.clone()));
-        applied.add("a.go".into(), None, Ok(here));
+        applied.add("a.go".into(), None, Ok(here.clone()));
         applied.add("gone/c.go".into(), Some(file(A)), Ok(gone.clone()));
         // What was removed with its directory is as gone as it is.
         applied.add("gone/d.go".into(), None, Ok(gone));
-        let (advanced, refused) = applied.ordered();
+        let (advanced, refused) = applied.ordered(&here);
         let advanced: Vec<_> = advanced.iter().map(|(rel, _)| rel.as_str()).collect();
         assert_eq!(advanced, ["a.go", "b.go", "gone/d.go"]);
         let refused: Vec<_> = refused
@@ -2117,6 +2153,66 @@ mod tests {
             .map(|(rel, held, _)| (rel.as_str(), *held))
             .collect();
         assert_eq!(refused, [("gone/c.go", Some(file(A)))]);
+    }
+
+    /// What was removed with its directory is gone only once that directory's
+    /// removal is on the disk, which the one it was in says: not one that a
+    /// link in its place leads to, nor whatever took its name.
+    #[cfg(unix)]
+    #[test]
+    fn what_went_with_its_directory_waits_for_the_one_above() {
+        use crate::durable::{Event, take_events};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let top = dir.path().join("top");
+        std::fs::create_dir_all(dir.path().join("other/deep")).unwrap();
+        std::fs::create_dir(&top).unwrap();
+        std::os::unix::fs::symlink("../other", top.join("link")).unwrap();
+        std::fs::write(top.join("file"), "").unwrap();
+        let ordered = || {
+            let mut applied = Applied::default();
+            for rel in ["top/link/deep", "top/file", "top/gone/deep"] {
+                applied.add(format!("{rel}/a.go"), None, Ok(dir.path().join(rel)));
+            }
+            take_events();
+            let (advanced, refused) = applied.ordered(dir.path());
+            (advanced.len(), refused.len(), take_events())
+        };
+        assert_eq!(ordered(), (3, 0, vec![Event::Order(top.clone())]));
+
+        // It takes names away, and cannot be opened to be ordered.
+        let mode = |bits| std::fs::set_permissions(&top, std::fs::Permissions::from_mode(bits));
+        mode(0o300).unwrap();
+        if std::fs::File::open(&top).is_ok() {
+            eprintln!("SKIPPED (NOT a pass): this user reads an unreadable directory");
+            return;
+        }
+        let refused = ordered();
+        mode(0o755).unwrap();
+        assert_eq!(refused, (0, 3, vec![]));
+    }
+
+    /// The old entry of another kind stays until the new one is ready to take
+    /// its place.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_of_another_kind_goes_just_before_its_successor_comes() {
+        let c = checkout(&[("keep.go", A)]);
+        let at = c.src.join("x");
+        std::fs::create_dir(&at).unwrap();
+        for mode in [Mode::Regular, Mode::Symlink] {
+            let missing = Entry::File {
+                mode,
+                blob: h("not in the store"),
+            };
+            assert!(materialize_entry(&c.conn, &c.src, "x", missing).is_err());
+            assert!(at.is_dir(), "{mode:?}");
+        }
+        let staged = stage(&c.src, "x", b"file", Mode::Regular).unwrap();
+        assert!(at.is_dir());
+        let landed = land(&c.src, vec![("x".into(), file("file"), staged)]);
+        assert!(landed[0].2.is_ok());
+        assert_eq!(disk(&c, "x").as_deref(), Some("file"));
     }
 
     /// Nothing is written, made, linked or removed through a link beneath

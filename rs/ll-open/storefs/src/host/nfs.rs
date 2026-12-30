@@ -275,7 +275,11 @@ impl<S: Store> HostNfs<S> {
         };
         match self.fs.flush(handle) {
             Ok(()) => {
-                if let Some(open) = self.opens.lock().get_mut(&id) {
+                // A WRITE that came since the flush is staged, whether or not
+                // it has said so yet: its own COMMIT lands it.
+                if let Some(open) = self.opens.lock().get_mut(&id)
+                    && !self.fs.lands(handle)
+                {
                     open.stage = Stage::Clean;
                 }
                 Ok(())
@@ -581,5 +585,52 @@ impl<S: Store + 'static> NFSFileSystem for HostNfs<S> {
 
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
         Ok(nfsstring(status(self.fs.readlink(id))?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::tests::{A, Stop, fixture, ino, whole};
+
+    /// A WRITE that comes between a COMMIT's landing and its answer has a
+    /// COMMIT of its own to come, which lands it.
+    #[test]
+    fn a_write_after_a_commit_landed_is_still_staged() {
+        let f = fixture(whole());
+        let id = ino(&f, "a.go");
+        let nfs = HostNfs::new(Arc::new(f.fs));
+        let handle = nfs.handle(id).unwrap();
+        let write = |data: &[u8]| nfs.fs.write_checked(handle, 0, data).unwrap();
+        write(b"// 1\n");
+        nfs.stage(id, Stage::Written);
+        let (reached, stopped) = mpsc::channel();
+        let (go_on, go) = mpsc::channel::<()>();
+        *nfs.fs.store().stop.lock() = Some(Stop {
+            landed: true,
+            reached,
+            go,
+        });
+        std::thread::scope(|s| {
+            let committed = s.spawn(|| nfs.commit_id(id));
+            stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+            // The COMMIT cannot say that it is done before this one is.
+            let opens = nfs.opens.lock();
+            drop(go_on);
+            write(b"// 2\n");
+            drop(opens);
+            assert_eq!(committed.join().unwrap(), Ok(()));
+        });
+        assert_eq!(nfs.commit_id(id), Ok(()));
+        let stored = nfs.fs.store().with_read(|conn| {
+            let sql = "SELECT CAST(b.blob_bytes AS TEXT) FROM _tree t \
+                         JOIN source_blobs b ON b.blob_hash = t.blob_hash \
+                        WHERE t.path = 'a.go'";
+            Ok(conn.query_row(sql, [], |r| r.get::<_, String>(0))?)
+        });
+        assert_eq!(stored.unwrap(), format!("// 2\n{}", &A[5..]));
+        assert_eq!(nfs.staged(id), None, "nothing is left to land");
     }
 }

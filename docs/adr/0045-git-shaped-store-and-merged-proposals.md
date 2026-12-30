@@ -413,7 +413,9 @@ dropped, at the end of the run or unmount.
 
 **Crossing classes.** A RENAME of a file from a derived path to an authored one lands its bytes as
 a proposal create at the new path, then removes the scratch file; from authored to derived, it
-writes the bytes into scratch, then proposes the delete of the old path. A directory RENAME
+writes the bytes into scratch, then proposes the delete of the old path. Whoever has the file open
+has it open still: what was staged is saved before the file leaves the store, and what is written
+next goes to the file under its new name. A directory RENAME
 across classes is `EXDEV`, which `mv` answers by copying. A directory listing is the store's
 entries and the scratch entries under the same directory; a name both hold lists the stored one.
 

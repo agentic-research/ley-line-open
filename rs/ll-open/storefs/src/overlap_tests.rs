@@ -20,6 +20,8 @@ const OVERLAPS: Duration = Duration::from_millis(15);
 /// of a file the store holds.
 struct World {
     f: Fixture,
+    /// The directory `pkg`, wherever it goes.
+    pkg: u64,
     /// `new.go`, made here, and opened again before it was saved.
     new: u64,
     again: u64,
@@ -40,6 +42,7 @@ impl World {
         let made = |dir: u64, name: &[u8]| f.fs.create(dir, name, O_RDWR).unwrap().1;
         let opened = |path: &str| f.fs.open(ino(&f, path), O_RDWR).unwrap().handle;
         World {
+            pkg: ino(&f, "pkg"),
             new: written(made(ROOT_INODE, b"new.go"), "package first\n"),
             again: written(opened("new.go"), "package again\n"),
             under: written(made(ino(&f, "pkg"), b"n.go"), "package pkg // n\n"),
@@ -76,8 +79,17 @@ impl World {
         } else {
             self.node(dir)?
         };
+        self.names_in(dir)
+    }
+
+    fn names_in(&self, dir: u64) -> Result<Vec<String>, Errno> {
         let listed = self.f.fs.readdir(dir, 0)?;
         Ok(listed.into_iter().map(|entry| entry.name).collect())
+    }
+
+    fn sizes_in(&self, dir: u64) -> Result<Vec<(String, u64)>, Errno> {
+        let listed = self.f.fs.readdirplus(dir, 0)?.into_iter();
+        Ok(listed.map(|(e, node)| (e.name, node.attr.size)).collect())
     }
 
     fn set(&self, path: &str, set: SetAttr) -> Result<u64, Errno> {
@@ -169,12 +181,20 @@ const READS: [Op; 3] = [
     ("read pkg/n", |w| format!("{:?}", w.read("pkg/n.go"))),
 ];
 
-/// A listing is of names, and is not ordered with a request that changes
-/// two of them: only with a save, which changes none.
-const LISTS: [Op; 2] = [
-    ("list", |w| format!("{:?}", w.names(""))),
-    ("list pkg", |w| format!("{:?}", w.names("pkg"))),
+const LISTS: [Op; 4] = [
+    LIST,
+    ("list pkg", |w| format!("{:?}", w.names_in(w.pkg))),
+    ("list with sizes", |w| {
+        format!("{:?}", w.sizes_in(ROOT_INODE))
+    }),
+    ("list pkg with sizes", |w| {
+        format!("{:?}", w.sizes_in(w.pkg))
+    }),
 ];
+
+/// A listing of names alone waits for nothing in the directory: it is not
+/// ordered with a rename there, which changes two of them.
+const LIST: Op = ("list", |w| format!("{:?}", w.names_in(ROOT_INODE)));
 
 /// What two requests answered, and what everything after them finds.
 type End = (String, String, String);
@@ -238,8 +258,10 @@ fn requests_that_overlap_end_as_one_order_of_them_does() {
     let changes = || SAVES.iter().chain(&CHANGES);
     let pairs: Vec<(Op, Op)> = changes()
         .flat_map(|first| {
-            let is_save = SAVES.iter().any(|(name, _)| *name == first.0);
-            let lists = LISTS.iter().filter(move |_| is_save);
+            let moves = first.0.starts_with("move");
+            let lists = LISTS
+                .iter()
+                .filter(move |(name, _)| !moves || *name != LIST.0);
             let others = changes().chain(&READS).chain(lists);
             others.map(|second| (*first, *second))
         })

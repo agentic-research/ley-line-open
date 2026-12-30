@@ -63,12 +63,13 @@
 //! `source_write` and `checkout` own and writes only through them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use leyline_cli_lib::daemon::db_pool::LiveDb;
+use leyline_cli_lib::daemon::db_pool::{LiveDb, off_the_runtime};
 use leyline_cli_lib::merge::{LineRange, changed_lines};
 use leyline_cli_lib::source_write::batch::{self, Landed, Precheck, Proposal};
 use leyline_cli_lib::source_write::{self, Accepted, Base, Change, Grant, Mode, Proposed, Refusal};
@@ -88,7 +89,7 @@ pub use derived::{DEFAULT_LIMIT as DEFAULT_SCRATCH_LIMIT, Derived};
 pub use share::StoreShare;
 
 use claims::{Claim, Claims, Use};
-use derived::{Scratch, ScratchHandle, ScratchStat, builtin_derived, errno_of};
+use derived::{Scratch, ScratchStat, builtin_derived, errno_of, same_file};
 
 #[cfg(test)]
 mod daemon_tests;
@@ -328,7 +329,8 @@ impl Store for LiveDb {
     }
 
     fn with_write<T>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
-        f(&self.writer.lock())
+        let writer = off_the_runtime(|| self.writer.lock());
+        f(&writer)
     }
 
     fn propose(&self, proposal: Proposal) -> anyhow::Result<Landed> {
@@ -447,8 +449,11 @@ impl Open {
         self.path.lock().clone()
     }
 
+    /// Held by a save for as long as it waits for the store, so a wait for it
+    /// is made off the runtime.
     fn lock(&self) -> MutexGuard<'_, Handle> {
-        self.handle.lock()
+        let free = self.handle.try_lock();
+        free.unwrap_or_else(|| off_the_runtime(|| self.handle.lock()))
     }
 }
 
@@ -456,6 +461,10 @@ impl Open {
 /// for a file the store does not hold yet), the bytes it serves and stages,
 /// and whether those bytes are still to be proposed.
 struct Handle {
+    /// The scratch file it is open on, which a derived path is (ADR-0045
+    /// T9): written through, so nothing is staged and no base is held. A
+    /// RENAME that changes the file's class sets it or takes it away.
+    scratch: Option<File>,
     base: Base,
     /// The file it opened, when that had not landed, and the bytes it read
     /// from it: what its edits were made from if another handle lands the
@@ -479,6 +488,36 @@ struct Handle {
     /// Opened `O_APPEND`: a WRITE past the end goes at the end
     /// ([`StoreFs::write`]).
     append: bool,
+}
+
+impl Handle {
+    fn on_scratch(file: File, writable: bool, append: bool) -> Handle {
+        Handle {
+            scratch: Some(file),
+            base: Base::Absent,
+            new: None,
+            earlier: Reads::new(),
+            bytes: Vec::new(),
+            mode: None,
+            dirty: false,
+            writable,
+            append,
+        }
+    }
+
+    /// The size of what it serves.
+    fn size(&self) -> Result<u64, Errno> {
+        match &self.scratch {
+            Some(file) => Ok(derived::stat_file(file).map_err(|e| errno_of(&e))?.size),
+            None => Ok(self.bytes.len() as u64),
+        }
+    }
+
+    /// The file it opened and what it read of it, while neither it nor its
+    /// base says that the file has landed.
+    fn not_landed(&self) -> Option<&(NewFile, Vec<u8>)> {
+        self.new.as_ref().filter(|_| self.base == Base::Absent)
+    }
 }
 
 /// How many earlier reads a reread handle remembers ([`Reads`]). A save
@@ -557,6 +596,15 @@ struct Session {
     /// FLUSH lands it, when UNLINK drops it, or when RENAME lands it under
     /// its new name.
     pending: BTreeMap<String, Pending>,
+}
+
+/// The `.gitignore` rules read so far.
+#[derive(Default)]
+struct IgnoreRules {
+    /// How many times a `.gitignore` landed or went.
+    changes: u64,
+    /// Per directory, its rules, or `None` when it has none.
+    read: HashMap<String, Option<Arc<ignore::gitignore::Gitignore>>>,
 }
 
 /// A file created here and not landed yet.
@@ -715,9 +763,7 @@ pub struct StoreFs<S> {
     /// The scratch directory derived paths live in (ADR-0045 T9), made on
     /// the first derived write and removed with this filesystem.
     scratch: Mutex<Option<Arc<Scratch>>>,
-    scratch_handles: Mutex<HashMap<u64, Arc<Mutex<ScratchHandle>>>>,
-    /// Per directory, its `.gitignore` rules, or `None` when it has none.
-    ignores: Mutex<HashMap<String, Option<Arc<ignore::gitignore::Gitignore>>>>,
+    ignores: Mutex<IgnoreRules>,
 }
 
 /// Where a path is: the store (or this session's pending files), the
@@ -751,8 +797,7 @@ impl<S: Store> StoreFs<S> {
             claims: Claims::default(),
             session: Mutex::new(Session::default()),
             scratch: Mutex::new(None),
-            scratch_handles: Mutex::new(HashMap::new()),
-            ignores: Mutex::new(HashMap::new()),
+            ignores: Mutex::default(),
         }
     }
 
@@ -784,10 +829,7 @@ impl<S: Store> StoreFs<S> {
     fn getattr_of(&self, path: &str, handle: Option<u64>) -> Result<(Attr, Duration), Errno> {
         let mut attr = self.attr(path)?;
         if let Some(open) = handle.and_then(|h| self.handle(h).ok()) {
-            attr.size = open.lock().bytes.len() as u64;
-        } else if let Some(open) = handle.and_then(|h| self.scratch_handle(h)) {
-            let stat = derived::stat_file(&open.lock().file).map_err(|e| errno_of(&e))?;
-            attr.size = stat.size;
+            attr.size = open.lock().size()?;
         }
         self.tell(&attr);
         Ok((attr, self.timeout(path)))
@@ -813,14 +855,13 @@ impl<S: Store> StoreFs<S> {
     /// READDIRPLUS: [`StoreFs::readdir`]'s entries, each with the reply a
     /// LOOKUP of it answers, so the guest needs no LOOKUP per name.
     pub fn readdirplus(&self, inode: u64, offset: u64) -> Result<Vec<(DirEntry, Entry)>, Errno> {
-        let dir = self.directory(inode)?;
+        let (dir, _claim) = self.claim_directory(inode, Use::List)?;
         let children = self.listing(&dir)?;
         let mut out = Vec::new();
         for (i, (name, (kind, in_scratch))) in
             children.into_iter().enumerate().skip(offset as usize)
         {
             let path = join(&dir, &name);
-            let _claim = self.claims.claim(vec![(path.clone(), Use::Look)]);
             if in_scratch {
                 let Some(stat) = self.scratch_stat(&path)? else {
                     continue;
@@ -866,7 +907,7 @@ impl<S: Store> StoreFs<S> {
     /// OPENDIR: the guest may keep the listing it cached for the directory
     /// when the directory lists what the previous OPENDIR of it served.
     pub fn opendir(&self, inode: u64) -> Result<OpenedDir, Errno> {
-        let dir = self.directory(inode)?;
+        let (dir, _claim) = self.claim_directory(inode, Use::Look)?;
         let listing = self.names_under(&dir)?;
         let time = Times::of(self.clock.as_ref());
         let mut served = self.served.lock();
@@ -881,7 +922,7 @@ impl<S: Store> StoreFs<S> {
     /// READDIR: the directory's entries after `offset`, in name order. `.`
     /// and `..` are not listed.
     pub fn readdir(&self, inode: u64, offset: u64) -> Result<Vec<DirEntry>, Errno> {
-        let dir = self.directory(inode)?;
+        let (dir, _claim) = self.claim_directory(inode, Use::Look)?;
         let children = self.names_under(&dir)?;
         Ok(children
             .into_iter()
@@ -957,6 +998,7 @@ impl<S: Store> StoreFs<S> {
         let handle = self.new_handle(
             path,
             Handle {
+                scratch: None,
                 base,
                 new,
                 earlier: Reads::new(),
@@ -979,20 +1021,17 @@ impl<S: Store> StoreFs<S> {
 
     /// READ: up to `size` bytes from `offset` of what the handle serves.
     pub fn read(&self, handle: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
-        if let Some(open) = self.scratch_handle(handle) {
-            let open = open.lock();
-            let len = derived::stat_file(&open.file)
-                .map_err(|e| errno_of(&e))?
-                .size;
+        let open = self.handle(handle)?;
+        let open = open.lock();
+        if let Some(file) = &open.scratch {
+            let len = open.size()?;
             let start = offset.min(len);
             let want = (size as u64).min(len - start) as usize;
             let mut buf = vec![0u8; want];
-            std::os::unix::fs::FileExt::read_exact_at(&open.file, &mut buf, start)
+            std::os::unix::fs::FileExt::read_exact_at(file, &mut buf, start)
                 .map_err(|e| errno_of(&e))?;
             return Ok(buf);
         }
-        let open = self.handle(handle)?;
-        let open = open.lock();
         let len = open.bytes.len();
         let start = usize::try_from(offset).unwrap_or(usize::MAX).min(len);
         let end = start.saturating_add(size as usize).min(len);
@@ -1009,13 +1048,13 @@ impl<S: Store> StoreFs<S> {
     /// not hold. Such a write goes at the end of the handle's bytes; the
     /// gap would otherwise land as NULs.
     pub fn write(&self, handle: u64, offset: u64, data: &[u8]) -> Result<usize, Errno> {
-        if let Some(open) = self.scratch_handle(handle) {
-            return self.write_scratch(&open, offset, data);
-        }
         let open = self.handle(handle)?;
         let mut open = open.lock();
         if !open.writable {
             return Err(Errno::EBADF);
+        }
+        if let Some(file) = &open.scratch {
+            return self.write_scratch(file, offset, data);
         }
         let offset = if open.append {
             offset.min(open.bytes.len() as u64)
@@ -1035,13 +1074,13 @@ impl<S: Store> StoreFs<S> {
     /// ignores a refused COMMIT, so the WRITE is where it learns of a
     /// conflict.
     pub fn write_checked(&self, handle: u64, offset: u64, data: &[u8]) -> Result<usize, Errno> {
-        if let Some(open) = self.scratch_handle(handle) {
-            return self.write_scratch(&open, offset, data);
-        }
         let open = self.handle(handle)?;
         let (path, _claim, mut open) = self.claim_open(&open, Use::Look);
         if !open.writable {
             return Err(Errno::EBADF);
+        }
+        if let Some(file) = &open.scratch {
+            return self.write_scratch(file, offset, data);
         }
         let mut bytes = open.bytes.clone();
         splice(&mut bytes, offset, data);
@@ -1081,12 +1120,9 @@ impl<S: Store> StoreFs<S> {
     /// editor still holds the old ones. A later edit must mean the same
     /// against every read it may have been made from ([`agree`]).
     pub fn reread(&self, handle: u64) -> Result<(), Errno> {
-        if self.scratch_handle(handle).is_some() {
-            return Ok(());
-        }
         let open = self.handle(handle)?;
         let (path, _claim, mut open) = self.claim_open(&open, Use::Look);
-        if open.dirty {
+        if open.dirty || open.scratch.is_some() {
             return Ok(());
         }
         open.earlier.reread = true;
@@ -1106,9 +1142,6 @@ impl<S: Store> StoreFs<S> {
     /// refused save: the refusal told the client its bytes were stale, so
     /// what it saves next is made from the bytes that READ served.
     pub fn settle(&self, handle: u64) -> Result<(), Errno> {
-        if self.scratch_handle(handle).is_some() {
-            return Ok(());
-        }
         let open = self.handle(handle)?;
         open.lock().earlier.clear();
         Ok(())
@@ -1122,9 +1155,6 @@ impl<S: Store> StoreFs<S> {
     /// ([`StoreFs::reread`]). Dropping the handle instead would let the
     /// client's retry land as an edit of bytes it never saw.
     pub fn discard(&self, handle: u64) -> Result<(), Errno> {
-        if self.scratch_handle(handle).is_some() {
-            return Ok(());
-        }
         let open = self.handle(handle)?;
         let mut open = open.lock();
         let bytes = match &open.base {
@@ -1176,8 +1206,8 @@ impl<S: Store> StoreFs<S> {
         handle.is_none() && (set.size.is_some() || set.mode.is_some())
     }
 
-    /// [`StoreFs::lands`] of a RENAME, UNLINK or RMDIR of `name` in
-    /// `parent`: build output changes in the scratch directory, and waits for
+    /// [`StoreFs::lands`] of an UNLINK or RMDIR of `name` in `parent`: build
+    /// output changes in the scratch directory, and waits for
     /// nothing.
     pub fn lands_name(&self, parent: u64, name: &[u8]) -> bool {
         self.named(parent, name)
@@ -1185,27 +1215,38 @@ impl<S: Store> StoreFs<S> {
             .is_ok_and(|stat| stat.is_none())
     }
 
+    /// [`StoreFs::lands`] of a RENAME: one within build output waits for
+    /// nothing, one out of it lands the file.
+    pub fn lands_rename(&self, from: (u64, &[u8]), to: (u64, &[u8])) -> bool {
+        let derived = |to: String| self.derived_new(&to, false);
+        self.lands_name(from.0, from.1) || !self.named(to.0, to.1).and_then(derived).unwrap_or(true)
+    }
+
     /// RELEASE: drops the handle and any bytes no FLUSH landed.
     pub fn release(&self, handle: u64) {
         self.handles.lock().remove(&handle);
-        self.scratch_handles.lock().remove(&handle);
     }
 
     /// WRITE to a scratch file: written through, within scratch's limit.
-    fn write_scratch(
-        &self,
-        open: &Arc<Mutex<ScratchHandle>>,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<usize, Errno> {
-        let open = open.lock();
+    fn write_scratch(&self, file: &File, offset: u64, data: &[u8]) -> Result<usize, Errno> {
+        self.scratch()?
+            .write(file, offset, data)
+            .map_err(|e| errno_of(&e))?;
+        Ok(data.len())
+    }
+
+    /// SETATTR of the size through a handle (`ftruncate`).
+    fn resize(&self, open: &mut Handle, size: u64) -> Result<(), Errno> {
         if !open.writable {
             return Err(Errno::EBADF);
         }
-        self.scratch()?
-            .write(&open.file, offset, data)
-            .map_err(|e| errno_of(&e))?;
-        Ok(data.len())
+        if let Some(file) = &open.scratch {
+            let set = self.scratch()?.set_len(file, size);
+            return set.map_err(|e| errno_of(&e));
+        }
+        open.bytes.resize(size as usize, 0);
+        open.dirty = true;
+        Ok(())
     }
 
     /// SETATTR. A size with a handle (`ftruncate`) stages on it; a size
@@ -1239,12 +1280,7 @@ impl<S: Store> StoreFs<S> {
             match handle {
                 Some(handle) => {
                     let open = self.handle(handle)?;
-                    let mut open = open.lock();
-                    if !open.writable {
-                        return Err(Errno::EBADF);
-                    }
-                    open.bytes.resize(size as usize, 0);
-                    open.dirty = true;
+                    self.resize(&mut open.lock(), size)?;
                 }
                 None => {
                     if !self.scope.propose.covers(&path) {
@@ -1284,16 +1320,8 @@ impl<S: Store> StoreFs<S> {
             if stat.kind == Kind::Directory {
                 return Err(Errno::EISDIR);
             }
-            match handle.and_then(|h| self.scratch_handle(h)) {
-                Some(open) => {
-                    let open = open.lock();
-                    if !open.writable {
-                        return Err(Errno::EBADF);
-                    }
-                    scratch
-                        .set_len(&open.file, size)
-                        .map_err(|e| errno_of(&e))?;
-                }
+            match handle.and_then(|h| self.handle(h).ok()) {
+                Some(open) => self.resize(&mut open.lock(), size)?,
                 None => {
                     let file = scratch
                         .open(path, libc::O_RDWR, 0)
@@ -1321,7 +1349,7 @@ impl<S: Store> StoreFs<S> {
         }
         if let Some(open) = handle.and_then(|h| self.handle(h).ok()) {
             let mut open = open.lock();
-            if open.writable {
+            if open.writable && open.scratch.is_none() {
                 open.mode = Some(mode);
                 open.dirty = true;
                 return Ok(());
@@ -1427,6 +1455,7 @@ impl<S: Store> StoreFs<S> {
         let handle = self.new_handle(
             path.clone(),
             Handle {
+                scratch: None,
                 base: Base::Absent,
                 new: Some((file, Vec::new())),
                 earlier: Reads::new(),
@@ -1603,6 +1632,7 @@ impl<S: Store> StoreFs<S> {
             (_, false, true) => self.rename_into_scratch(&from, &to, target)?,
         }
         self.inodes.lock().rename_tree(&from, &to);
+        self.follow(&from, &to);
         Ok(())
     }
 
@@ -1621,7 +1651,8 @@ impl<S: Store> StoreFs<S> {
     }
 
     /// RENAME of a derived file or symlink to an authored path: its bytes
-    /// land as a proposal at `to`, then the scratch file goes.
+    /// land as a proposal at `to`, then the scratch file goes. The files open
+    /// on it are open on the authored one after.
     fn rename_out_of_scratch(
         &self,
         from: &str,
@@ -1637,6 +1668,10 @@ impl<S: Store> StoreFs<S> {
         if !self.may_change_derived(from, false) {
             return Err(Errno::EACCES);
         }
+        let opened = self.opened(|path| path == from);
+        // Held until each is open on the authored file: a WRITE before that
+        // would go to a file that is gone.
+        let mut open: Vec<_> = opened.iter().map(|open| open.lock()).collect();
         let scratch = self.scratch()?;
         let (bytes, mode) = if kind == Kind::Symlink {
             let target = scratch.readlink(from).map_err(|e| errno_of(&e))?;
@@ -1645,6 +1680,8 @@ impl<S: Store> StoreFs<S> {
             let file = scratch
                 .open(from, libc::O_RDONLY, 0)
                 .map_err(|e| errno_of(&e))?;
+            // Not one on a file that was removed, or renamed over.
+            open.retain(|open| open.scratch.as_ref().is_some_and(|on| same_file(on, &file)));
             let stat = derived::stat_file(&file).map_err(|e| errno_of(&e))?;
             let mut bytes = vec![0u8; stat.size as usize];
             std::os::unix::fs::FileExt::read_exact_at(&file, &mut bytes, 0)
@@ -1663,12 +1700,24 @@ impl<S: Store> StoreFs<S> {
         // The proposal's grant check answers `EACCES` outside the scope.
         self.propose(vec![Proposed::write_mode(to, target_base, bytes, mode)])?;
         self.session.lock().pending.remove(to);
+        if !open.is_empty() {
+            let (base, bytes) = self.held(to)?.ok_or(Errno::EIO)?;
+            for open in &mut open {
+                open.base = base.clone();
+                open.bytes.clone_from(&bytes);
+                open.scratch = None;
+            }
+        }
         scratch.unlink(from).map_err(|e| errno_of(&e))
     }
 
     /// RENAME of an authored file or symlink to a derived path: its bytes go
     /// to scratch at `to`, then the delete of `from` is proposed. A refused
     /// delete takes the scratch copy away again.
+    ///
+    /// The files open on `from` are open on the scratch file after. What is
+    /// staged on them is saved first, as their FLUSH would save it, so two
+    /// writers are merged or the rename is refused.
     fn rename_into_scratch(&self, from: &str, to: &str, target: Option<Kind>) -> Result<(), Errno> {
         if target == Some(Kind::Directory) {
             return Err(Errno::EISDIR);
@@ -1677,6 +1726,15 @@ impl<S: Store> StoreFs<S> {
         if !self.scope.propose.covers(from) || !self.may_change_derived(to, false) {
             return Err(Errno::EACCES);
         }
+        let opened = self.opened(|path| path == from);
+        // Held until each is open on the scratch file: a WRITE before that
+        // would be staged on a file that has left the store.
+        let mut open: Vec<_> = opened.iter().map(|open| open.lock()).collect();
+        for open in &mut open {
+            self.save(from, open)?;
+        }
+        open.retain(|open| open.scratch.is_none() && !self.is_gone(from, open));
+        let mut followed = Vec::with_capacity(open.len());
         let (base, bytes) = self.held(from)?.ok_or(Errno::ENOENT)?;
         let mode = self.served(from)?.and_then(|s| s.mode);
         let mode = mode.unwrap_or(Mode::Regular);
@@ -1695,7 +1753,18 @@ impl<S: Store> StoreFs<S> {
             let file = scratch
                 .open(to, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, perm)
                 .map_err(|e| errno_of(&e))?;
-            if let Err(e) = scratch.write(&file, 0, &bytes) {
+            let written = scratch.write(&file, 0, &bytes).and_then(|()| {
+                for open in &open {
+                    let flags = if open.writable {
+                        libc::O_RDWR
+                    } else {
+                        libc::O_RDONLY
+                    };
+                    followed.push(scratch.open(to, flags, 0)?);
+                }
+                Ok(())
+            });
+            if let Err(e) = written {
                 drop(file);
                 let _ = scratch.unlink(to);
                 return Err(errno_of(&e));
@@ -1712,6 +1781,9 @@ impl<S: Store> StoreFs<S> {
                 self.session.lock().pending.remove(from);
                 self.touch(from);
             }
+        }
+        for (open, file) in open.iter_mut().zip(followed) {
+            **open = Handle::on_scratch(file, open.writable, open.append);
         }
         Ok(())
     }
@@ -1763,10 +1835,6 @@ impl<S: Store> StoreFs<S> {
                 }
             }
         }
-        for open in self.opened(|path| path.starts_with(&prefix)) {
-            let mut path = open.path.lock();
-            *path = format!("{to}{}", &path[from.len()..]);
-        }
         Ok(())
     }
 
@@ -1794,7 +1862,16 @@ impl<S: Store> StoreFs<S> {
         let new = {
             let mut session = self.session.lock();
             session.pending.remove(to);
-            session.pending.remove(from).map(|pending| pending.file)
+            match session.pending.remove(from) {
+                // Another writer landed a file of its name first, and that is
+                // what moved. This one still has not landed, and its save is
+                // refused at the new name as it was at the old.
+                Some(pending) if stored => {
+                    session.pending.insert(to.to_string(), pending);
+                    None
+                }
+                pending => pending.map(|pending| pending.file),
+            }
         };
         // The proposal names `from` only when the store held it.
         if !stored {
@@ -1802,7 +1879,6 @@ impl<S: Store> StoreFs<S> {
         }
         let moved = landed(&accepted, to)?;
         for open in self.opened(|path| path == from) {
-            *open.path.lock() = to.to_string();
             // A handle's base is what it read, wherever the file now is:
             // taking the moved blob for it would hide what another writer
             // changed since. A file that had not landed has one only now,
@@ -1833,25 +1909,27 @@ impl<S: Store> StoreFs<S> {
     /// A reread handle takes the merged bytes: every process on its NFS
     /// client shares it, and [`agree`] refuses a save that would undo them.
     fn commit(&self, handle: u64) -> Result<(), Errno> {
-        // A derived file is written through and carries no durability.
-        if self.scratch_handle(handle).is_some() {
-            return Ok(());
-        }
+        // A derived file is written through and carries no durability: its
+        // handle is never dirty.
         let open = self.handle(handle)?;
         if !open.lock().dirty {
             return Ok(());
         }
         let (path, _claim, mut open) = self.claim_open(&open, Use::Change);
+        self.save(&path, &mut open)
+    }
+
+    /// Propose what is staged on `open`, whose path is claimed.
+    fn save(&self, path: &str, open: &mut Handle) -> Result<(), Errno> {
         if !open.dirty {
             return Ok(());
         }
-        let Some(read) = self.read_from(&path, &open)? else {
+        let Some(read) = self.read_from(path, open)? else {
             open.dirty = false;
             open.mode = None;
             return Ok(());
         };
-        let (base, merged) =
-            self.land(&path, read, &open.earlier, open.bytes.clone(), open.mode)?;
+        let (base, merged) = self.land(path, read, &open.earlier, open.bytes.clone(), open.mode)?;
         let base = match merged {
             Some(merged) if open.earlier.reread => {
                 open.bytes = merged;
@@ -1886,20 +1964,29 @@ impl<S: Store> StoreFs<S> {
     /// replaced before it landed: no name reaches it, and its bytes go with
     /// it.
     fn read_from(&self, path: &str, open: &Handle) -> Result<Option<Base>, Errno> {
-        let Some((file, read)) = open.new.as_ref().filter(|_| open.base == Base::Absent) else {
+        let Some((file, read)) = open.not_landed() else {
             return Ok(Some(open.base.clone()));
         };
-        let here = |pending: &Pending| Arc::ptr_eq(&pending.file, file);
-        if self.session.lock().pending.get(path).is_some_and(here) {
-            return Ok(Some(Base::Absent));
+        if self.is_gone(path, open) {
+            return Ok(None);
         }
         if !file.load(Ordering::Acquire) {
-            return Ok(None);
+            return Ok(Some(Base::Absent));
         }
         self.store
             .with_write(|conn| store_tree::store_blob(conn, read))
             .map(|blob| Some(Base::Blob(blob)))
             .map_err(|e| errno_for(&e))
+    }
+
+    /// Whether the file `open` is open on was removed or replaced before it
+    /// landed: no name reaches it.
+    fn is_gone(&self, path: &str, open: &Handle) -> bool {
+        open.not_landed().is_some_and(|(file, _)| {
+            let session = self.session.lock();
+            let here = |pending: &Pending| Arc::ptr_eq(&pending.file, file);
+            !session.pending.get(path).is_some_and(here) && !file.load(Ordering::Acquire)
+        })
     }
 
     /// Land `bytes` (with `mode`, when set) at `path` against `base`,
@@ -2012,7 +2099,9 @@ impl<S: Store> StoreFs<S> {
         let is_ignore_file = |p: &String| p == ".gitignore" || p.ends_with("/.gitignore");
         if accepted.blobs.keys().any(is_ignore_file) || accepted.removed.iter().any(is_ignore_file)
         {
-            self.ignores.lock().clear();
+            let mut ignores = self.ignores.lock();
+            ignores.changes += 1;
+            ignores.read.clear();
         }
         self.store.request_publish();
         let now = self.clock.now();
@@ -2095,6 +2184,15 @@ impl<S: Store> StoreFs<S> {
         let handles = self.handles.lock();
         let opened = handles.values().filter(|open| on(&open.path.lock()));
         opened.cloned().collect()
+    }
+
+    /// The files open on `from`, or under it, are on `to` now.
+    fn follow(&self, from: &str, to: &str) {
+        let under = join(from, "");
+        for open in self.opened(|path| path == from || path.starts_with(&under)) {
+            let mut path = open.path.lock();
+            *path = format!("{to}{}", &path[from.len()..]);
+        }
     }
 
     /// The path of `open`, claimed for `used`, and what it holds. The claim
@@ -2191,6 +2289,13 @@ impl<S: Store> StoreFs<S> {
                 return Ok((path, claim));
             }
         }
+    }
+
+    /// [`StoreFs::claim_node`] of a directory, which is listed. READDIR and
+    /// OPENDIR look at its names, which a save under it does not change.
+    fn claim_directory(&self, inode: u64, used: Use) -> Result<(String, Claim<'_>), Errno> {
+        let (_, claim) = self.claim_node(inode, used)?;
+        Ok((self.directory(inode)?, claim))
     }
 
     fn entry(&self, path: &str) -> Result<Entry, Errno> {
@@ -2570,9 +2675,13 @@ impl<S: Store> StoreFs<S> {
     /// checkout's when the store holds none. Read once; a `.gitignore`
     /// this filesystem lands clears what was read ([`StoreFs::propose_after`]).
     fn ignore_rules(&self, dir: &str) -> Result<Option<Arc<ignore::gitignore::Gitignore>>, Errno> {
-        if let Some(rules) = self.ignores.lock().get(dir) {
-            return Ok(rules.clone());
-        }
+        let changes = {
+            let ignores = self.ignores.lock();
+            if let Some(rules) = ignores.read.get(dir) {
+                return Ok(rules.clone());
+            }
+            ignores.changes
+        };
         let file = join(dir, ".gitignore");
         let bytes = match self.query(|conn| blob_of(conn, &file))? {
             Some((_, bytes)) => Some(bytes),
@@ -2597,7 +2706,12 @@ impl<S: Store> StoreFs<S> {
                 }
             }
         });
-        self.ignores.lock().insert(dir.to_string(), rules.clone());
+        // One that landed since these were read may be another file's or
+        // this one's: the next to ask reads again.
+        let mut ignores = self.ignores.lock();
+        if ignores.changes == changes {
+            ignores.read.insert(dir.to_string(), rules.clone());
+        }
         Ok(rules)
     }
 
@@ -2640,18 +2754,6 @@ impl<S: Store> StoreFs<S> {
             .collect())
     }
 
-    fn scratch_handle(&self, handle: u64) -> Option<Arc<Mutex<ScratchHandle>>> {
-        self.scratch_handles.lock().get(&handle).cloned()
-    }
-
-    fn new_scratch_handle(&self, handle: ScratchHandle) -> u64 {
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.scratch_handles
-            .lock()
-            .insert(id, Arc::new(Mutex::new(handle)));
-        id
-    }
-
     /// Open the scratch file `path` (made with `create`) on a new handle.
     fn open_scratch(&self, path: &str, flags: u32, create: bool) -> Result<u64, Errno> {
         let writable = flags & open_flags::O_ACCMODE != open_flags::O_RDONLY;
@@ -2673,7 +2775,9 @@ impl<S: Store> StoreFs<S> {
         let file = scratch
             .open(path, oflags, 0o644)
             .map_err(|e| errno_of(&e))?;
-        Ok(self.new_scratch_handle(ScratchHandle { file, writable }))
+        let append = flags & open_flags::O_APPEND != 0;
+        let handle = Handle::on_scratch(file, writable, append);
+        Ok(self.new_handle(path.to_string(), handle))
     }
 }
 

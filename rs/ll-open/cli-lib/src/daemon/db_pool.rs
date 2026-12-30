@@ -69,8 +69,10 @@ impl r2d2::ManageConnection for ReaderManager {
 /// Run `f`, which may wait for the writer, without holding up the tasks of
 /// the async runtime whose worker this is. Whoever has the writer may be
 /// waiting for one of those (an enrichment, for its language server), so
-/// readers parked on every worker would never be let go.
-fn off_the_runtime<T>(f: impl FnOnce() -> T) -> T {
+/// readers parked on every worker would never be let go. The same goes for a
+/// wait for whoever waits for the writer: a mount's request, for an earlier
+/// one on the same path.
+pub fn off_the_runtime<T>(f: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::try_current() {
         Ok(runtime) if runtime.runtime_flavor() == RuntimeFlavor::MultiThread => {

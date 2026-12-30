@@ -7,7 +7,9 @@ use leyline_cli_lib::tree::{self as store_tree, Entry as StoreEntry, Mode};
 use tempfile::TempDir;
 
 use super::open_flags::{O_RDONLY, O_RDWR, O_TRUNC};
-use super::tests::{A, Fixture, count_landed, fixture_derived, ino, landed, on_disk, whole};
+use super::tests::{
+    A, Counted, Fixture, Stop, count_landed, fixture_derived, ino, landed, on_disk, whole,
+};
 use super::*;
 
 /// A filesystem with derived paths enabled, its scratch under a fresh
@@ -143,6 +145,11 @@ fn a_change_of_build_output_lands_nothing() {
     assert!(!f.fs.lands_name(debug, b"app"));
     assert!(f.fs.lands_name(ROOT_INODE, b"a.go"));
     assert!(!f.fs.lands_name(u64::MAX, b"app"), "no such directory");
+    let app: (u64, &[u8]) = (debug, b"app");
+    assert!(!f.fs.lands_rename(app, (debug, b"app.old")));
+    assert!(f.fs.lands_rename(app, (ROOT_INODE, b"app")));
+    assert!(f.fs.lands_rename((ROOT_INODE, b"a.go"), (debug, b"a.go")));
+    assert!(!f.fs.lands_rename(app, (u64::MAX, b"app")));
 }
 
 #[test]
@@ -668,6 +675,191 @@ fn a_file_renamed_into_scratch_keeps_its_mode() {
         .unwrap();
     assert_eq!(f.fs.lookup(target, b"tool.sh").unwrap().attr.perm, 0o755);
     assert_eq!(f.fs.lookup(target, b"a.go").unwrap().attr.perm, 0o644);
+}
+
+/// Whoever has a file open has it open still once it is build output: what
+/// they had staged is in it, and what they write next goes to it.
+#[test]
+fn a_file_renamed_into_scratch_stays_open() {
+    let (f, _parent) = derived_fixture(64 * MIB);
+    let target = mkdir_p(&f, "target");
+    let (_, made) = f.fs.create(ROOT_INODE, b"new", O_RDWR).unwrap();
+    let stored = f.fs.open(ino(&f, "a.go"), O_RDWR | O_TRUNC).unwrap().handle;
+    for (writes, name) in [(made, "new"), (stored, "a.go")] {
+        assert_eq!(f.fs.write(writes, 0, b"one\n"), Ok(4));
+        let reads = f.fs.open(ino(&f, name), O_RDONLY).unwrap().handle;
+        let to = name.as_bytes();
+        assert_eq!(f.fs.rename(ROOT_INODE, to, target, to, 0), Ok(()));
+        let path = format!("target/{name}");
+        assert_eq!(read_text(&f, &path), "one\n");
+        assert_eq!(f.fs.write(writes, 4, b"two\n"), Ok(4));
+        assert_eq!(f.fs.flush(writes), Ok(()));
+        assert_eq!(read_text(&f, &path), "one\ntwo\n");
+        assert_eq!(f.fs.read(reads, 4, 9).unwrap(), b"two\n");
+        assert_eq!(f.fs.write(reads, 0, b"x"), Err(Errno::EBADF));
+        let node = ino(&f, &path);
+        for handle in [writes, reads] {
+            assert_eq!(f.fs.getattr(node, Some(handle)).unwrap().0.size, 8);
+        }
+        assert_eq!(entry(&f, name), None);
+        assert_eq!(entry(&f, &path), None);
+        f.fs.release(writes);
+        f.fs.release(reads);
+    }
+}
+
+/// What two writers have staged is merged before the file moves, or the move
+/// is refused and nothing is lost.
+#[test]
+fn a_rename_into_scratch_saves_what_is_staged_or_is_refused() {
+    let (f, _parent) = derived_fixture(64 * MIB);
+    let target = mkdir_p(&f, "target");
+    let staged = |text: String| {
+        let handle = f.fs.open(ino(&f, "a.go"), O_RDWR | O_TRUNC).unwrap().handle;
+        f.fs.write(handle, 0, text.as_bytes()).unwrap();
+        handle
+    };
+    let handles = [
+        staged(A.replace("1", "2")),
+        staged(A.replace("1", "3")),
+        staged(format!("// head\n{A}")),
+    ];
+    let moved = |name: &[u8]| f.fs.rename(ROOT_INODE, b"a.go", target, name, 0);
+    assert_eq!(moved(b"a.go"), Err(Errno::ESTALE));
+    assert_eq!(names(&f, target), Vec::<String>::new());
+    // One of the two that conflict landed; the other's writer gives up.
+    let [two, three, head] = handles;
+    let refused = [two, three].map(|handle| f.fs.flush(handle).is_err());
+    assert_ne!(refused[0], refused[1]);
+    f.fs.release(if refused[0] { two } else { three });
+    assert_eq!(moved(b"a.go"), Ok(()));
+    let text = read_text(&f, "target/a.go");
+    let kept = if refused[0] { "3" } else { "2" };
+    assert_eq!(text, format!("// head\n{}", A.replace("1", kept)));
+    f.fs.release(head);
+}
+
+/// A handle on a file removed before it landed is not open on the next one of
+/// that name, wherever that one goes.
+#[test]
+fn a_removed_file_does_not_follow_the_next_one_into_scratch() {
+    let (f, _parent) = derived_fixture(64 * MIB);
+    let target = mkdir_p(&f, "target");
+    let (_, removed) = f.fs.create(ROOT_INODE, b"tmp", O_RDWR).unwrap();
+    f.fs.write(removed, 0, b"removed\n").unwrap();
+    assert_eq!(f.fs.unlink(ROOT_INODE, b"tmp"), Ok(()));
+    write_new(&f, ROOT_INODE, "tmp", "next\n").unwrap();
+    assert_eq!(f.fs.rename(ROOT_INODE, b"tmp", target, b"tmp", 0), Ok(()));
+    assert_eq!(f.fs.write(removed, 0, b"REMOVED\n"), Ok(8));
+    assert_eq!(f.fs.flush(removed), Ok(()));
+    assert_eq!(read_text(&f, "target/tmp"), "next\n");
+}
+
+/// The same the other way: a build's file that takes an authored name is
+/// saved by whoever has it open as any other is.
+#[test]
+fn a_file_renamed_out_of_scratch_stays_open() {
+    let (f, _parent) = derived_fixture(64 * MIB);
+    let target = mkdir_p(&f, "target");
+    let dir = mkdir_p(&f, "target/dir");
+    let (_, gone) = f.fs.create(dir, b"tmp", O_RDWR).unwrap();
+    f.fs.unlink(dir, b"tmp").unwrap();
+    let (_, writes) = f.fs.create(dir, b"tmp", O_RDWR).unwrap();
+    assert_eq!(f.fs.write(writes, 0, b"package a\n"), Ok(10));
+    // It goes with its directory, and then by itself, before it lands.
+    assert_eq!(f.fs.rename(target, b"dir", target, b"d", 0), Ok(()));
+    assert_eq!(f.fs.rename(dir, b"tmp", dir, b"t", 0), Ok(()));
+    let reads = f.fs.open(ino(&f, "target/d/t"), O_RDONLY).unwrap().handle;
+    assert_eq!(f.fs.rename(dir, b"t", ROOT_INODE, b"a.go", 0), Ok(()));
+    assert_eq!(on_disk(&f, "a.go").as_deref(), Some("package a\n"));
+
+    count_landed(&f);
+    assert_eq!(f.fs.flush(writes), Ok(()));
+    assert_eq!(landed(&f), 0, "nothing new to save");
+    assert_eq!(f.fs.write(writes, 10, b"// more\n"), Ok(8));
+    assert_eq!(f.fs.flush(writes), Ok(()));
+    assert_eq!(on_disk(&f, "a.go").as_deref(), Some("package a\n// more\n"));
+    assert_eq!(f.fs.read(reads, 0, 99).unwrap(), b"package a\n");
+    assert_eq!(f.fs.write(reads, 0, b"x"), Err(Errno::EBADF));
+    // The one before it had the name, and not the file.
+    assert_eq!(f.fs.write(gone, 0, b"gone"), Ok(4));
+    assert_eq!(f.fs.flush(gone), Ok(()));
+    assert_eq!(landed(&f), 1);
+}
+
+/// A file the store holds where a build's file is open is another file: what
+/// is written through the handle is in the build's.
+#[test]
+fn a_handle_on_scratch_saves_nothing_over_a_stored_file_of_its_name() {
+    let (f, _parent) = derived_fixture(64 * MIB);
+    let target = mkdir_p(&f, "target");
+    let (_, handle) = f.fs.create(target, b"x", O_RDWR).unwrap();
+    f.fs.write(handle, 0, b"built").unwrap();
+    let theirs = vec![Proposed::create("target/x", b"theirs\n".to_vec())];
+    f.fs.store()
+        .with_write(|conn| leyline_cli_lib::source_write::propose(conn, &Grant::Whole, theirs))
+        .unwrap();
+    let node = ino(&f, "target/x");
+    let size = SetAttr {
+        size: Some(2),
+        ..SetAttr::default()
+    };
+    assert_eq!(f.fs.setattr(node, Some(handle), size).unwrap().0.size, 2);
+    assert_eq!(f.fs.read(handle, 0, 9).unwrap(), b"bu");
+    let mode = SetAttr {
+        mode: Some(0o755),
+        ..SetAttr::default()
+    };
+    f.fs.setattr(node, Some(handle), mode).unwrap();
+    count_landed(&f);
+    assert_eq!(f.fs.flush(handle), Ok(()));
+    assert_eq!(landed(&f), 0);
+    assert_eq!(read_text(&f, "target/x"), "theirs\n");
+}
+
+/// A WRITE that comes while the file is on its way to scratch is in the file
+/// that arrives.
+#[test]
+fn a_write_during_a_rename_into_scratch_reaches_the_file() {
+    use std::sync::mpsc;
+    type Write = fn(&StoreFs<Arc<Counted>>, u64) -> Result<usize, Errno>;
+    let writes: [Write; 2] = [
+        |fs, handle| fs.write(handle, 0, b"PACKAGE"),
+        |fs, handle| fs.write_checked(handle, 0, b"PACKAGE"),
+    ];
+    for write in writes {
+        let (f, _parent) = derived_fixture(64 * MIB);
+        let target = mkdir_p(&f, "target");
+        let handle = f.fs.open(ino(&f, "a.go"), O_RDWR).unwrap().handle;
+        let (reached, stopped) = mpsc::channel();
+        let (release, go) = mpsc::channel::<()>();
+        *f.fs.store().stop.lock() = Some(Stop {
+            landed: false,
+            reached,
+            go,
+        });
+        std::thread::scope(|s| {
+            let moved = s.spawn(|| f.fs.rename(ROOT_INODE, b"a.go", target, b"a.go", 0));
+            stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+            let (ended, wait) = mpsc::channel();
+            let fs = &f.fs;
+            let written = s.spawn(move || {
+                let written = write(fs, handle);
+                let _ = ended.send(());
+                written
+            });
+            // It waits for the rename. One that is only slow is tested less.
+            let _ = wait.recv_timeout(Duration::from_millis(15));
+            drop(release);
+            assert_eq!(moved.join().unwrap(), Ok(()));
+            assert_eq!(written.join().unwrap(), Ok(7));
+        });
+        assert_eq!(f.fs.flush(handle), Ok(()));
+        assert_eq!(
+            read_text(&f, "target/a.go"),
+            A.replacen("package", "PACKAGE", 1)
+        );
+    }
 }
 
 #[test]

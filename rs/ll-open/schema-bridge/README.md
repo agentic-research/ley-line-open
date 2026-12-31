@@ -209,6 +209,10 @@ Mapping semantics mirror the zod emitter:
   consts are a hard error — JSON has no Inf/NaN literal and no
   sentinel that stays valid JSON.
 - **descriptions** come from `$Traits.doc`; `#` comments are not carried.
+  `capnp compile` gives a comment to the declaration it follows, and a schema
+  that writes each comment above its field, as cloister's `cluster.capnp`
+  does, would have every field described by the next one's comment (bead
+  `ley-line-open-d554a0`).
   `../../ll-core/schema-spec/_traits.md` says what every output writes for
   each trait.
 

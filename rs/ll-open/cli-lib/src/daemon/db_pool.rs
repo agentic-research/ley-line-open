@@ -190,6 +190,12 @@ impl LiveDb {
             // for the p99-read-latency assertion; a cold pool would
             // pay a first-open cost inside the measured window.
             .min_idle(Some(pool_size))
+            // Nothing is gained by closing a reader of a local file after a
+            // while to open it again. The timer that would also outlives the
+            // pool: its three threads stay for up to 30 s after a drop, and
+            // a process that opens many stores runs out of threads.
+            .idle_timeout(None)
+            .max_lifetime(None)
             .build(ReaderManager(manager))
             .with_context(|| {
                 format!(

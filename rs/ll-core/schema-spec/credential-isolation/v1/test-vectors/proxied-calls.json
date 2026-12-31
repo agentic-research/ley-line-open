@@ -1,0 +1,473 @@
+{
+  "$comment": "One admitted call each: what the caller sent and what the upstream did, then the headers the upstream receives (before the credential is injected, null when no request is made), the caller's response (null when no caller is left), and what the receipt records (null when there is none). `receipt_context` gives the receipt's other fields, so the Credential-Isolation-Receipt header is pinned whole. Header names compare case-insensitively. Per wire/proxy-envelope.md, wire/error-responses.md and wire/receipt-commitment.md.",
+  "version": "cloister/credential-isolation/v1",
+  "receipt_context": {
+    "peer_fp_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "service": "openai",
+    "upstream_url_path": "/v1/chat/completions",
+    "wall_clock_ms": 413,
+    "ts_ms": 1700000100000,
+    "nonce_hex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0"
+  },
+  "vectors": [
+    {
+      "name": "redirect_returned_not_followed",
+      "description": "The upstream redirects to another host. The proxy returns the 307 and its Location, and makes no second request: that one would carry the caller's body, and headers of the credential's, to an address the upstream chose.",
+      "inputs": {
+        "strategy": "headerNamed",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 307,
+            "headers": {
+              "Location": "https://elsewhere.example/v1/chat/completions",
+              "Content-Length": "0"
+            },
+            "body": ""
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json"
+      },
+      "expected_response": {
+        "status": 307,
+        "headers": {
+          "Location": "https://elsewhere.example/v1/chat/completions",
+          "Content-Length": "0",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMzA3Ci92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjAKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": ""
+      },
+      "expected_receipt": {
+        "upstream_status": 307,
+        "request_size_bytes": 72,
+        "response_size_bytes": 0
+      }
+    },
+    {
+      "name": "cookies_withheld_when_injecting",
+      "description": "The proxy injects its own credential, so a cookie the upstream sets is a session for that credential. Neither the caller's Cookie nor the upstream's cookies pass.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json",
+            "Cookie": "caller=1"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2",
+              "Set-Cookie": "session=opaque-FAKE; Path=/; HttpOnly",
+              "Set-Cookie2": "old=opaque-FAKE"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "2",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjIKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": "{}"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": 2
+      }
+    },
+    {
+      "name": "cookies_pass_under_passthrough",
+      "description": "The credential is the caller's own, and so is the session. All three pass as sent.",
+      "inputs": {
+        "strategy": "passthrough",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json",
+            "Cookie": "caller=1"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2",
+              "Set-Cookie": "session=opaque-FAKE; Path=/; HttpOnly",
+              "Set-Cookie2": "old=opaque-FAKE"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json",
+        "Cookie": "caller=1"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "2",
+          "Set-Cookie": "session=opaque-FAKE; Path=/; HttpOnly",
+          "Set-Cookie2": "old=opaque-FAKE",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjIKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": "{}"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": 2
+      }
+    },
+    {
+      "name": "stream_has_no_declared_length",
+      "description": "A chunked answer. The receipt is complete before the body is, so it records -1 for the size. The upstream's connection fields end at the proxy, in both directions, and the reserved headers are never the upstream's.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json",
+            "Connection": "X-Hop",
+            "X-Hop": "1",
+            "TE": "trailers"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Transfer-Encoding": "chunked",
+              "Connection": "keep-alive, X-Up",
+              "Keep-Alive": "timeout=5",
+              "X-Up": "1",
+              "Content-Type": "text/event-stream",
+              "Interlace-Receipt": "upstream",
+              "Server": "envoy"
+            },
+            "body": "data: 1\n\n"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "text/event-stream",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCi0xCjQxMwoxNzAwMDAwMTAwMDAwCmExYTJhM2E0YTVhNmE3YThhOWFhYWJhY2FkYWVhZmIw"
+        },
+        "body": "data: 1\n\n"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": -1
+      }
+    },
+    {
+      "name": "upstream_503_is_shape_u",
+      "description": "The upstream's own 503. Its status stays; its body and its Retry-After do not, since only a caller the gates admitted could have seen them.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 503,
+            "headers": {
+              "Retry-After": "30",
+              "Content-Length": "4"
+            },
+            "body": "busy"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json"
+      },
+      "expected_response": {
+        "status": 503,
+        "headers": {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Server": "cloister/credential-isolation/v1"
+        },
+        "body": "{\"error\":\"upstream_unavailable\"}"
+      },
+      "expected_receipt": {
+        "upstream_status": 503,
+        "request_size_bytes": 72,
+        "response_size_bytes": 0
+      }
+    },
+    {
+      "name": "upstream_429_passes",
+      "description": "The upstream's own 429 is its answer, not the proxy's Shape R: status, headers and body pass.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 429,
+            "headers": {
+              "Retry-After": "30",
+              "Content-Length": "4"
+            },
+            "body": "slow"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json"
+      },
+      "expected_response": {
+        "status": 429,
+        "headers": {
+          "Retry-After": "30",
+          "Content-Length": "4",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKNDI5Ci92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjQKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": "slow"
+      },
+      "expected_receipt": {
+        "upstream_status": 429,
+        "request_size_bytes": 72,
+        "response_size_bytes": 4
+      }
+    },
+    {
+      "name": "upstream_unreached",
+      "description": "The connection to the upstream failed.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "unreached": true
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json"
+      },
+      "expected_response": {
+        "status": 502,
+        "headers": {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Server": "cloister/credential-isolation/v1"
+        },
+        "body": "{\"error\":\"upstream_unavailable\"}"
+      },
+      "expected_receipt": {
+        "upstream_status": 502,
+        "request_size_bytes": 72,
+        "response_size_bytes": 0
+      }
+    },
+    {
+      "name": "outcome_unknown",
+      "description": "The proxy failed after its gates and cannot tell whether the request was sent. The caller sees a 502; the receipt records 0, not a 502 nobody returned.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "unknown": true
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json"
+      },
+      "expected_response": {
+        "status": 502,
+        "headers": {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Server": "cloister/credential-isolation/v1"
+        },
+        "body": "{\"error\":\"upstream_unavailable\"}"
+      },
+      "expected_receipt": {
+        "upstream_status": 0,
+        "request_size_bytes": 72,
+        "response_size_bytes": 0
+      }
+    },
+    {
+      "name": "caller_left_before_answer",
+      "description": "The caller went away before the upstream answered. The proxy stops its request and still records the call, so hanging up is no way to use a credential unrecorded.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "caller_left": true
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json"
+      },
+      "expected_response": null,
+      "expected_receipt": {
+        "upstream_status": 0,
+        "request_size_bytes": 72,
+        "response_size_bytes": 0
+      }
+    },
+    {
+      "name": "body_at_the_bound",
+      "description": "A body of exactly 4 MiB is forwarded.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body_bytes": 4194304
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "2",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjQxOTQzMDQKMgo0MTMKMTcwMDAwMDEwMDAwMAphMWEyYTNhNGE1YTZhN2E4YTlhYWFiYWNhZGFlYWZiMA"
+        },
+        "body": "{}"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 4194304,
+        "response_size_bytes": 2
+      }
+    },
+    {
+      "name": "body_over_the_bound",
+      "description": "One byte more is refused before the lease is checked. No request is made and nothing is recorded.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body_bytes": 4194305
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": null,
+      "expected_response": {
+        "status": 413,
+        "headers": {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Server": "cloister/credential-isolation/v1"
+        },
+        "body": "{\"error\":\"request_too_large\"}"
+      },
+      "expected_receipt": null
+    },
+    {
+      "name": "body_field_needs_json",
+      "description": "A bodyField call whose body is not JSON. The status and `error` are pinned; the `reason`'s words are each implementation's.",
+      "inputs": {
+        "strategy": "bodyField",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body_bytes": 72,
+          "body_is_json": false
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": null,
+      "expected_response": {
+        "status": 400,
+        "headers": {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Server": "cloister/credential-isolation/v1"
+        },
+        "body": "{\"error\":\"bad_request\",\"reason\":\"the request body is not JSON\"}"
+      },
+      "expected_receipt": null
+    }
+  ]
+}

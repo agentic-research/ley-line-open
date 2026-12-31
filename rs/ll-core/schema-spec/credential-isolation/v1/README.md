@@ -106,8 +106,9 @@ Content-Type: <upstream-content-type>
 → resolve service's injection strategy from manifest
 → build upstream request: <upstream-base-url>/<upstream-path> + body,
   with credential injected per strategy
-→ stream upstream response back unchanged (status, headers, body)
-→ emit Interlace receipt committing to:
+→ stream upstream response back unchanged (status, headers, body), but
+  for the headers wire/proxy-envelope.md names
+→ emit a receipt committing to:
     peerFp, service, upstream_status, upstream_url_path,
     request_size_bytes, response_size_bytes, wall_clock_ms
   but NOT credential value
@@ -166,6 +167,16 @@ the conformance suite.
 - The receipt commitment uses the existing ten-field LF encoding.
 - Interlace 0.1.0 governs the lease headers and full signed URL. The lease
   vectors use that contract.
+- A proxy follows no redirect, keeps the cookies of a session its own
+  credential opened, bounds the body it reads, and stops its request when its
+  caller goes away (`wire/proxy-envelope.md`). It writes a 400 and a 413 of
+  its own, and Shape U carries no header of the upstream's
+  (`wire/error-responses.md`). `test-vectors/proxied-calls.json` pins these.
+- The receipt's header is `Credential-Isolation-Receipt`, and
+  `Interlace-Receipt` is left to Interlace's signed receipt. The receipt
+  records an answer with no declared length as -1, and a call with no known
+  answer, one its caller left included, as `upstreamStatus` 0
+  (`wire/receipt-commitment.md`).
 
 ## Versioning
 

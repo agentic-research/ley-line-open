@@ -28,6 +28,8 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
+from .envelope import b64url_encode
+
 CAPABILITY_TAG = "cloister/credential-isolation/v1"
 """Domain-separation tag pinned at the top of every receipt input. Hard-
 coding it here means a different capability re-using sha256+LF would
@@ -90,6 +92,11 @@ def build_receipt_input(r: ReceiptFields) -> bytes:
 def receipt_digest_hex(r: ReceiptFields) -> str:
     """Lowercase hex sha256 of the canonical receipt input."""
     return hashlib.sha256(build_receipt_input(r)).hexdigest()
+
+
+def receipt_header_value(r: ReceiptFields) -> str:
+    """The `Credential-Isolation-Receipt` header: base64url of the input."""
+    return b64url_encode(build_receipt_input(r))
 
 
 # ── MUST-NOT-COMMIT enforcement helper ──────────────────────────────────

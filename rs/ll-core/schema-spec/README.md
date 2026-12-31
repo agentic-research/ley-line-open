@@ -64,7 +64,7 @@ that any second implementation can conform to.
 
 These spec dirs pin their vector bundles with a `VECTORS.sha256` file:
 
-- `credential-isolation/v1/VECTORS.sha256` — 10 vectors under `test-vectors/`
+- `credential-isolation/v1/VECTORS.sha256` — 12 vectors under `test-vectors/`
 - `build-cache/v1/vectors/VECTORS.sha256` — 5 vectors alongside it
 - `confinement/v1/VECTORS.sha256` — the canonical `ConfinementManifest` vector and the port-list, guest-port, guest-state and path vectors
 - `connections/v1/VECTORS.sha256` — the two canonical connections documents and the cases/rejects file

@@ -18,7 +18,8 @@
       },
       "expected_canonical_input_len": 187,
       "expected_canonical_input_hex": "636c6f69737465722f63726564656e7469616c2d69736f6c6174696f6e2f76310a616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610a6f70656e61690a3230300a2f76312f636861742f636f6d706c6574696f6e730a37320a3334380a3431330a313730303030303130303030300a6131613261336134613561366137613861396161616261636164616561666230",
-      "expected_digest_sha256_hex": "0b936cb90841396ee4b6d5f7ebcb2a938a1ee97234ec6356703d34dcef7a4ed6"
+      "expected_digest_sha256_hex": "0b936cb90841396ee4b6d5f7ebcb2a938a1ee97234ec6356703d34dcef7a4ed6",
+      "expected_header_value": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjM0OAo0MTMKMTcwMDAwMDEwMDAwMAphMWEyYTNhNGE1YTZhN2E4YTlhYWFiYWNhZGFlYWZiMA"
     },
     {
       "name": "github_404_upstream",
@@ -36,7 +37,8 @@
       },
       "expected_canonical_input_len": 208,
       "expected_canonical_input_hex": "636c6f69737465722f63726564656e7469616c2d69736f6c6174696f6e2f76310a626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262620a6769746875620a3430340a2f7265706f732f6167656e7469632d72657365617263682f636c6f69737465722f6973737565732f393939390a300a35380a38380a313730303030303230303030300a6231623262336234623562366237623862396261626262636264626562666330",
-      "expected_digest_sha256_hex": "25461644fcbb6b52b6d068377645c0d6cdfbf5aa9a6ce54e3b27e600f1f4d7e2"
+      "expected_digest_sha256_hex": "25461644fcbb6b52b6d068377645c0d6cdfbf5aa9a6ce54e3b27e600f1f4d7e2",
+      "expected_header_value": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYgpnaXRodWIKNDA0Ci9yZXBvcy9hZ2VudGljLXJlc2VhcmNoL2Nsb2lzdGVyL2lzc3Vlcy85OTk5CjAKNTgKODgKMTcwMDAwMDIwMDAwMApiMWIyYjNiNGI1YjZiN2I4YjliYWJiYmNiZGJlYmZjMA"
     },
     {
       "name": "oauth_token_400_bad_request",
@@ -54,7 +56,46 @@
       },
       "expected_canonical_input_len": 173,
       "expected_canonical_input_hex": "636c6f69737465722f63726564656e7469616c2d69736f6c6174696f6e2f76310a636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363630a6f617574682d780a3430300a2f746f6b656e0a32390a3131300a32370a313730303030303330303030300a6331633263336334633563366337633863396361636263636364636563666430",
-      "expected_digest_sha256_hex": "27e61c17fa998ab053035545ffc3b143facf58cc0347289d2c1036c991c7216d"
+      "expected_digest_sha256_hex": "27e61c17fa998ab053035545ffc3b143facf58cc0347289d2c1036c991c7216d",
+      "expected_header_value": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYwpvYXV0aC14CjQwMAovdG9rZW4KMjkKMTEwCjI3CjE3MDAwMDAzMDAwMDAKYzFjMmMzYzRjNWM2YzdjOGM5Y2FjYmNjY2RjZWNmZDA"
+    },
+    {
+      "name": "stream_no_declared_length",
+      "description": "The upstream answered with no Content-Length, so the size is not known when the receipt is emitted. It records -1, never 0: 0 says the proxy returned no body.",
+      "inputs": {
+        "peer_fp_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "service": "openai",
+        "upstream_status": 200,
+        "upstream_url_path": "/v1/chat/completions",
+        "request_size_bytes": 72,
+        "response_size_bytes": -1,
+        "wall_clock_ms": 413,
+        "ts_ms": 1700000100000,
+        "nonce_hex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0"
+      },
+      "expected_canonical_input_len": 186,
+      "expected_canonical_input_hex": "636c6f69737465722f63726564656e7469616c2d69736f6c6174696f6e2f76310a616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610a6f70656e61690a3230300a2f76312f636861742f636f6d706c6574696f6e730a37320a2d310a3431330a313730303030303130303030300a6131613261336134613561366137613861396161616261636164616561666230",
+      "expected_digest_sha256_hex": "17335dcd5809e3d05d23b3df5c519c2d7c166c43a1079bdd69649f1c5176f36a",
+      "expected_header_value": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCi0xCjQxMwoxNzAwMDAwMTAwMDAwCmExYTJhM2E0YTVhNmE3YThhOWFhYWJhY2FkYWVhZmIw"
+    },
+    {
+      "name": "caller_left_before_answer",
+      "description": "The caller went away before the upstream answered. The credential was used, so the call has a receipt, and its status is 0: no answer is known.",
+      "inputs": {
+        "peer_fp_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "service": "openai",
+        "upstream_status": 0,
+        "upstream_url_path": "/v1/chat/completions",
+        "request_size_bytes": 72,
+        "response_size_bytes": 0,
+        "wall_clock_ms": 413,
+        "ts_ms": 1700000100000,
+        "nonce_hex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0"
+      },
+      "expected_canonical_input_len": 183,
+      "expected_canonical_input_hex": "636c6f69737465722f63726564656e7469616c2d69736f6c6174696f6e2f76310a616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610a6f70656e61690a300a2f76312f636861742f636f6d706c6574696f6e730a37320a300a3431330a313730303030303130303030300a6131613261336134613561366137613861396161616261636164616561666230",
+      "expected_digest_sha256_hex": "9da28c9f016b337f5683ae03a5187dd55f28297c156362886e95dd8cd1a6d75e",
+      "expected_header_value": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMAovdjEvY2hhdC9jb21wbGV0aW9ucwo3MgowCjQxMwoxNzAwMDAwMTAwMDAwCmExYTJhM2E0YTVhNmE3YThhOWFhYWJhY2FkYWVhZmIw"
     }
   ]
 }

@@ -50,30 +50,73 @@ The URL field is the full incoming request URL as seen by the recipient,
 including scheme, authority, path, and query. The proxy constructs its
 upstream URL and injects credentials after verifying the signature.
 
+### Request body bound
+
+A proxy reads a call's body before it checks the lease, because the lease
+signs the body's bytes. So a proxy MUST bound the body it reads: 4 MiB
+(4,194,304 bytes), unless the deployment sets another bound. The bound is
+the proxy's, the same for every service: one that varied by service would
+tell a caller with no lease which services are declared.
+
+A `Content-Length` over the bound is refused before a byte of the body is
+read. A body with no length is refused once more bytes than the bound have
+arrived, and no more of it is read. Either gets the 413 in
+[error responses](error-responses.md).
+
+## The upstream request
+
+**One request, no redirect.** A proxy makes one request for a call, to the
+stored upstream, and MUST NOT follow a redirect. A followed redirect sends
+the request, credential and body included, to an address the upstream chose.
+A 3xx returns to the caller as the upstream wrote it, `Location` included.
+
+**Cookies follow the credential.** When the proxy injects the credential it
+holds, a cookie the upstream sets is a session for that credential, and a
+caller holding it could act as the credential with no proxy in between. So
+under every strategy but `passthrough`, a proxy forwards no `Cookie` from the
+caller and returns no `Set-Cookie` or `Set-Cookie2` from the upstream: each
+request authenticates with the stored credential, and the proxy keeps no
+session. Under `passthrough` the credential is the caller's own, and all three
+pass as sent.
+
+**A caller that goes away stops it.** When the caller goes away, the proxy
+stops its request to the upstream, whether it still waits for the answer or
+is relaying the answer's body. [Receipt commitment](receipt-commitment.md)
+says what such a call records.
+
 ## Response
 
 The proxy streams the upstream response back **unchanged**:
 
 ```
 <upstream-status-code> <upstream-status-message>
-<all upstream response headers, except those reserved below>
-Interlace-Receipt: <receipt>
+<all upstream response headers, except those named below>
+Credential-Isolation-Receipt: <receipt>
 
 <upstream response body, streamed unchanged>
 ```
 
-**Reserved response headers** (set/overwritten by the proxy, not
-copied from upstream):
+**Reserved response headers** (set or withheld by the proxy, never copied
+from the upstream):
 
-- `Interlace-Receipt` — required, the audit receipt for this call. Its
-  ten committed fields and their SHA-256 commitment are defined in
-  `receipt-commitment.md`; the header's encoding and any signature over
-  it are unspecified in v1.
+- `Credential-Isolation-Receipt` — required, the receipt of this call: the
+  base64url, without padding, of the canonical bytes `receipt-commitment.md`
+  defines. A reader decodes the ten fields from it, and their SHA-256 is the
+  commitment the proxy recorded. It is unsigned: it says what the proxy
+  recorded, on the word of the connection it came over. It commits to no body,
+  so it is complete before a streamed body starts.
+- `Interlace-Receipt` — never sent. That name is Interlace's signed receipt,
+  whose commitment holds the hash of the response body, which a proxy that
+  streams does not have when it sends the headers. An upstream's own is
+  withheld, so no caller takes it for the proxy's.
 - `Server` — set to `cloister/credential-isolation/v1`.
 
 **All other upstream response headers MUST pass through unchanged**,
-including `Content-Type`, `Content-Length`, `Transfer-Encoding`,
-`Set-Cookie`, etc. The proxy is wire-transparent.
+including `Content-Type`, `Content-Length`, `Location` and
+`WWW-Authenticate`, but for the cookies above and the fields of the
+upstream's own connection (`Connection`, each field it names,
+`Transfer-Encoding` and the others of RFC 9110 §7.6.1), which end at the
+proxy.
 
 ## Error responses
 
@@ -94,6 +137,9 @@ body with HTTP 401. Undeclared services, missing credentials, and
 - The KEK source URL (where the credential is encrypted; reveals
   substrate-internal infrastructure).
 
-A conformant implementation that leaks any of the above in any wire
-path (success, error, header, body, log emitted in-band) fails the
+This list holds for what the proxy itself writes: its error bodies, the
+receipt, the headers it sets, and logs emitted in-band. The upstream's own
+headers and body pass unchanged, even where they name the upstream's URL, as
+a `Location`, a `Link` or an API object that carries its own address does.
+A conformant implementation that writes any of the above fails the
 conformance suite.

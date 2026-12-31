@@ -57,6 +57,12 @@ access-class one).
 {"error":"upstream_unavailable"}
 ```
 
+Shape U carries its status and the headers "Header invariants on error
+paths" requires, and no header an upstream wrote: a `Retry-After` on an
+upstream's own 503 is dropped with that 503's body. Only a caller the gates
+admitted reaches the upstream, so such a header would vary with the caller's
+authorization.
+
 | HTTP status | Trigger |
 |---|---|
 | 502 | The vault DO's `fetch(proxyReq)` threw OR returned a non-Response error before any upstream byte was seen |
@@ -72,6 +78,17 @@ doesn't leak which sub-class fired.
 
 **Other 5xx (500, 504, etc.) pass through verbatim** — those are
 upstream-authored bodies the proxy is just relaying.
+
+### Requests the proxy cannot serve (400 / 413)
+
+Two more statuses are the proxy's own. Neither says anything of a
+credential, and neither has a receipt, since no request reached the
+upstream.
+
+| HTTP status | Body | Trigger |
+|---|---|---|
+| 400 | `{"error":"bad_request","reason":"<what is wrong with the request>"}` | A caller the gates admitted sent a request the injection cannot serve as written, such as a `bodyField` call whose body is not JSON. The `reason` describes the request, never the credential. A proxy MUST NOT write it before the gates pass, since it says the service is declared. |
+| 413 | `{"error":"request_too_large"}` | The body is over the bound in `proxy-envelope.md`, "Request body bound". Written before the lease is checked, the same for every service, declared or not. |
 
 ## Internal shapes (NOT on the wire)
 
@@ -102,8 +119,10 @@ genuinely needs (e.g. an OpenAI rate-limit body that documents
 which model + which limit hit).
 
 The collapse therefore applies ONLY to statuses the proxy itself
-emits: 401/404/429/502/503 (403 is reserved and never emitted; see the table above). Any other status the proxy returns
-came from upstream verbatim.
+emits: 401/404/429/502/503 (403 is reserved and never emitted; see the
+table above). The proxy's own 400 and 413 have the bodies above. Any other
+status the proxy returns came from upstream verbatim, and so does an
+upstream's own 400 or 413.
 
 ## What error responses MUST NOT include
 
@@ -135,7 +154,9 @@ the status code itself.
 A second implementation is conformant on error responses iff:
 - Every R-shape error emits byte-equal R body bytes
 - Every V-shape error emits the same `{"error":"not_found","service":"<svc>"}` byte sequence (with `<svc>` substituted)
-- Every U-shape error emits byte-equal U body bytes
+- Every U-shape error emits byte-equal U body bytes, and no header of the
+  upstream's
 - Status codes match the trigger matrix above
 
-Test vectors at `cloister-954f21` (pending).
+`test-vectors/error-responses.json` and `test-vectors/proxied-calls.json`
+pin these.

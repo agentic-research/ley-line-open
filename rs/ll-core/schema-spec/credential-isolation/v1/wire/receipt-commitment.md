@@ -6,11 +6,11 @@ handler's `ProxyCallReceipt` interface
 (`src/routes/vault-proxy.ts:501`).
 
 This document specifies the credential-isolation commitment: the ten
-fields and the SHA-256 over them. It does not specify a receipt
-signature, a chain over receipts, or the encoding of the
-`Interlace-Receipt` response header; v1 leaves all three unspecified,
-and no vector pins them. Interlace 0.1.0 §4 defines a separate
-receipt-chain protocol, which this commitment does not claim to follow.
+fields, the SHA-256 over them, and the `Credential-Isolation-Receipt`
+header that carries them. It does not specify a receipt signature or a
+chain over receipts; v1 leaves both unspecified, and no vector pins them.
+Interlace 0.1.0 §4 defines a separate receipt-chain protocol, which this
+commitment does not claim to follow.
 
 ## Receipt shape
 
@@ -21,10 +21,10 @@ Each receipt is exactly these ten fields:
 | `capability` | string (constant) | literal | Always `"cloister/credential-isolation/v1"` — pins the receipt to this spec version |
 | `peerFp` | string (64-hex sha256) | `VerifiedLease.peerFp` | The verified caller's cert fingerprint; matches the `subjectFp` the credential was stored under |
 | `service` | string | parsed from URL | Logical service name (e.g. `"openai"`); MUST NOT include slashes |
-| `upstreamStatus` | integer | upstream `Response.status` | Whatever the upstream returned (200, 4xx, 5xx) — including connection-failed proxied as 502 |
+| `upstreamStatus` | integer | upstream `Response.status` | Whatever the upstream returned (200, 4xx, 5xx) — including connection-failed proxied as 502. 0 when no answer is known: the proxy failed after its gates and cannot tell whether the request was sent, or the caller went away before the upstream answered |
 | `upstreamUrlPath` | string | parsed from URL | Everything after `<service>/` including leading slash; query string is **dropped** to avoid leaking caller-controlled bytes |
 | `requestSizeBytes` | integer | content-length of incoming body | 0 for GET/HEAD; for POST/PUT/PATCH the body's serialized size |
-| `responseSizeBytes` | integer | content-length of upstream response body | The proxied response size; 0 on error paths that returned no body |
+| `responseSizeBytes` | integer | `Content-Length` of the upstream's answer | The size the upstream declared for the body the proxy returns. -1 when it declared none, as for a chunked answer or a stream. 0 when the proxy returns no body of the upstream's: an answer that has none, or one that became Shape U |
 | `wallClockMs` | integer | route handler timing | Total proxy-call duration from inbound parse to outbound emit, in ms |
 | `tsMs` | integer (unix ms) | `Date.now()` at emit | Receipt emission timestamp |
 | `nonceHex` | string (32-hex) | random 16 bytes | Per-receipt nonce; included in the commitment |
@@ -33,13 +33,18 @@ Each receipt is exactly these ten fields:
 
 The credential-isolation commitment is SHA-256 of the ten fields in the
 order listed above, UTF-8 encoded with one LF (0x0A) between fields and
-no final LF. Integers use plain decimal. The fingerprint and nonce use
+no final LF. Integers use plain decimal, -1 as `-1`. The fingerprint and nonce use
 lowercase hexadecimal. The service and percent-encoded path contain no
 literal line breaks. The capability tag is the first field and separates
 this commitment from other capabilities.
 
-See `test-vectors/receipt-commitment.json` for the exact input bytes and expected
-digest.
+The `Credential-Isolation-Receipt` header is the base64url of those bytes,
+without padding (`proxy-envelope.md`, "Response"). Only an answer the proxy
+returns as the upstream's carries it. An error the proxy writes never does,
+so that its headers say no more than its status.
+
+See `test-vectors/receipt-commitment.json` for the exact input bytes, the
+expected digest and the header.
 
 ## What receipts MUST NOT carry
 
@@ -84,11 +89,21 @@ request**, regardless of outcome:
 - Lease verification failure (401) → **no receipt** (no verified peerFp
   to attribute to)
 - Rate limit 429 → **no receipt** (the request was rejected pre-proxy)
+- A request the proxy cannot serve, 400 or 413 → **no receipt** (the
+  request never reached the upstream)
+- The caller goes away before the upstream answers → one receipt with
+  `upstreamStatus` 0. The credential was used and the upstream may have acted
+  on the request, so a caller must not be able to avoid the record by hanging
+  up.
+- The caller goes away while the body is relayed → the receipt already
+  emitted, and no second one
 
-The emit happens **after** the upstream call completes, in the same
-event-loop turn as the response is returned to the caller. Conformant
-implementations MUST NOT batch or defer emission beyond the request's
-lifetime — silence-is-evidence (ADR-0007 §13.2) breaks otherwise.
+The emit happens when the upstream's status and headers arrive, or its
+request fails, in the same event-loop turn as the response is returned to
+the caller, so before the body is relayed. For a caller that went away
+first, it happens when the proxy stops its request to the upstream.
+Conformant implementations MUST NOT batch or defer emission beyond that —
+silence-is-evidence (ADR-0007 §13.2) breaks otherwise.
 
 ## Cross-implementation byte-equality
 

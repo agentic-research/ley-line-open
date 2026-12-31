@@ -21,7 +21,7 @@ from pathlib import Path
 # Make `credisolation` package importable when run from package root.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from credisolation import envelope, injection, receipt, validate
+from credisolation import calls, envelope, injection, receipt, validate
 
 VECTORS_DIR = Path(__file__).resolve().parent.parent.parent / "test-vectors"
 
@@ -220,6 +220,13 @@ def run_receipt_commitment() -> None:
             REPORT.failed(
                 label,
                 f"digest mismatch\n            expected {v['expected_digest_sha256_hex']}\n            actual   {d}",
+            )
+            continue
+        header = receipt.receipt_header_value(r)
+        if header != v["expected_header_value"]:
+            REPORT.failed(
+                label,
+                f"header mismatch\n            expected {v['expected_header_value']}\n            actual   {header}",
             )
             continue
         REPORT.passed(label)
@@ -434,6 +441,51 @@ def run_reserved_response_headers() -> None:
     REPORT.finish()
 
 
+# ── 10. proxied calls ───────────────────────────────────────────────────
+
+
+def run_proxied_calls() -> None:
+    REPORT.start("proxied-calls")
+    data = _load("proxied-calls.json")
+    for v in data["vectors"]:
+        ins = v["inputs"]
+        out = calls.proxied_call(
+            ins["strategy"],
+            ins["request"]["headers"],
+            ins["request"]["body_bytes"],
+            ins["upstream"],
+            receipt.ReceiptFields(
+                **data["receipt_context"],
+                upstream_status=0, request_size_bytes=0, response_size_bytes=0,
+            ),
+            body_is_json=ins["request"].get("body_is_json", True),
+        )
+        response = None if out.response is None else {
+            "status": out.response.status,
+            "headers": out.response.headers,
+            "body": out.response.body,
+        }
+        recorded = None if out.recorded is None else {
+            "upstream_status": out.recorded.upstream_status,
+            "request_size_bytes": out.recorded.request_size_bytes,
+            "response_size_bytes": out.recorded.response_size_bytes,
+        }
+        for what, actual in (
+            ("expected_upstream_request_headers", out.forwarded),
+            ("expected_response", response),
+            ("expected_receipt", recorded),
+        ):
+            if actual != v[what]:
+                REPORT.failed(
+                    v["name"],
+                    f"{what}\n            expected {v[what]}\n            actual   {actual}",
+                )
+                break
+        else:
+            REPORT.passed(v["name"])
+    REPORT.finish()
+
+
 # ── main ────────────────────────────────────────────────────────────────
 
 
@@ -447,6 +499,7 @@ def main() -> None:
         run_path_parsing()
         run_error_responses()
         run_reserved_response_headers()
+        run_proxied_calls()
         run_adversarial_malformed_envelope()
         run_adversarial_credential_leak()
         run_adversarial_tamper_canonical()

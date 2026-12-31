@@ -73,9 +73,11 @@ def b64url_decode(s: str) -> bytes:
 
 # ── reserved response headers (wire/proxy-envelope.md §"Response") ──────
 
+RECEIPT_HEADER = "Credential-Isolation-Receipt"
+
 RESERVED_RESPONSE_HEADERS: frozenset[str] = frozenset({
-    "interlace-receipt",  # set by proxy, never copied from upstream
-    "server",             # overwritten to "cloister/credential-isolation/v1"
+    RECEIPT_HEADER.lower(),  # set by the proxy
+    "interlace-receipt",     # never sent; Interlace's signed receipt
+    "server",                # set to "cloister/credential-isolation/v1"
 })
-"""Headers the proxy MUST set/overwrite on the response (case-insensitive).
-All other upstream response headers MUST pass through unchanged."""
+"""Headers the proxy never copies from the upstream (case-insensitive)."""

@@ -7,8 +7,9 @@
 //
 // Three things hold, and each stands without the others:
 //
-//   - the socket's directory is one only the helper's user can write, so no
-//     one else can put their own socket in its place and collect tokens;
+//   - the socket's directory is one only the helper's user can write, and no
+//     one else can change what the configured path leads to, so no one else
+//     can put their own socket in its place and collect tokens;
 //   - the socket's mode is 0600, so only the helper's user and root connect;
 //   - a connection whose user `--peer-uid` does not name is closed before a
 //     byte of it is read.
@@ -17,9 +18,10 @@
 // which users may speak to the helper, and the token which caller is speaking:
 // callers of one user share a uid.
 
+use std::ffi::OsString;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 use axum::serve::Listener;
 use tokio::net::unix::SocketAddr;
@@ -70,16 +72,26 @@ impl PeerListener {
         if !path.is_absolute() {
             return Err(refuse("it is not absolute".to_owned()));
         }
-        // The directory that was checked is the one bound in, whatever
-        // becomes of a symlink on the way to it.
-        let directory = parent.canonicalize().map_err(failed)?;
         // SAFETY: geteuid has no preconditions and cannot fail.
-        check_directory(&directory, unsafe { libc::geteuid() }).map_err(refuse)?;
+        let user = unsafe { libc::geteuid() };
+        let directory = held_directory(parent, user).map_err(refuse)?;
         let bound = directory.join(name);
 
         // One helper at a time looks at the path and takes it. Otherwise two
-        // that start together each remove what the other just bound.
-        let lock = std::fs::File::open(&directory).map_err(failed)?;
+        // that start together each remove what the other just bound. The lock
+        // is a file no other user can open, since one who could lock it would
+        // keep the helper from starting. It stays when the helper ends: a
+        // removed one could be locked by one helper and made anew by another.
+        let mut lock_name = name.to_owned();
+        lock_name.push(".lock");
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(directory.join(lock_name))
+            .map_err(failed)?;
         lock.lock().map_err(failed)?;
         // A path that cannot be looked at is left to the bind, which fails.
         if let Ok(found) = std::fs::symlink_metadata(&bound) {
@@ -157,35 +169,103 @@ impl Drop for PeerListener {
     }
 }
 
-/// Only `user` can write `directory`, and only root or `user` can put another
-/// in its place. Reads mode bits, not ACLs.
-fn check_directory(directory: &Path, user: u32) -> Result<(), String> {
-    for (depth, at) in directory.ancestors().enumerate() {
-        let found = std::fs::symlink_metadata(at)
-            .map_err(|e| format!("directory {}: {e}", at.display()))?;
-        let others_write = found.mode() & 0o022 != 0;
-        let sticky = found.mode() & 0o1000 != 0;
-        let held = if depth == 0 {
-            found.uid() == user && !others_write
+/// The most symlinks a path may lead through, as the kernel's own limit is.
+const MAX_SYMLINKS: usize = 40;
+
+/// The directory `path` names, with no symlink in it, when only `user` can
+/// write it and only root or `user` can change where `path` leads. Reads mode
+/// bits, not ACLs.
+///
+/// Callers connect by the path as configured, so the directory that holds a
+/// symlink on the way is checked as the directories it leads through are: a
+/// user who could replace the link would choose the socket they reach.
+fn held_directory(path: &Path, user: u32) -> Result<PathBuf, String> {
+    let mut at = PathBuf::from("/");
+    let mut rest: Vec<OsString> = components(path);
+    let mut links = 0;
+    check(&at, user, false)?;
+    while let Some(name) = rest.pop() {
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(name);
+        let found = std::fs::symlink_metadata(&next)
+            .map_err(|e| format!("directory {}: {e}", next.display()))?;
+        if found.is_symlink() {
+            links += 1;
+            if links > MAX_SYMLINKS {
+                return Err(format!(
+                    "{} leads through too many symlinks",
+                    path.display()
+                ));
+            }
+            // In a sticky directory the link's owner can replace it too.
+            if found.uid() != user && found.uid() != 0 {
+                return Err(changeable(&next, &found, user));
+            }
+            let target = std::fs::read_link(&next)
+                .map_err(|e| format!("symlink {}: {e}", next.display()))?;
+            if target.is_absolute() {
+                at = PathBuf::from("/");
+            }
+            rest.extend(components(&target));
         } else {
-            (found.uid() == user || found.uid() == 0) && (!others_write || sticky)
-        };
-        if !held {
-            return Err(format!(
-                "directory {} (uid {}, mode {:o}) can be changed by a user other than {user}",
-                at.display(),
-                found.uid(),
-                found.mode() & 0o7777,
-            ));
+            check(&next, user, false)?;
+            at = next;
         }
     }
-    Ok(())
+    check(&at, user, true)?;
+    Ok(at)
+}
+
+/// The names in `path`, last first, `..` included.
+fn components(path: &Path) -> Vec<OsString> {
+    path.components()
+        .rev()
+        .filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir))
+        .map(|c| c.as_os_str().to_owned())
+        .collect()
+}
+
+/// `directory` keeps the entries that root and `user` put in it: others may
+/// write it only where the sticky bit holds them to their own entries. The
+/// `last` directory, which holds the socket, is `user`'s and no one else's to
+/// write.
+fn check(directory: &Path, user: u32, last: bool) -> Result<(), String> {
+    let found = std::fs::symlink_metadata(directory)
+        .map_err(|e| format!("directory {}: {e}", directory.display()))?;
+    if !found.is_dir() {
+        return Err(format!("{} is not a directory", directory.display()));
+    }
+    let others_write = found.mode() & 0o022 != 0;
+    let sticky = found.mode() & 0o1000 != 0;
+    let held = if last {
+        found.uid() == user && !others_write
+    } else {
+        (found.uid() == user || found.uid() == 0) && (!others_write || sticky)
+    };
+    if held {
+        Ok(())
+    } else {
+        Err(changeable(directory, &found, user))
+    }
+}
+
+fn changeable(at: &Path, found: &std::fs::Metadata, user: u32) -> String {
+    format!(
+        "{} (uid {}, mode {:o}) can be changed by a user other than {user}",
+        at.display(),
+        found.uid(),
+        found.mode() & 0o7777,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs::{Permissions, create_dir, set_permissions};
+    use std::os::unix::fs::symlink;
     use tokio::io::AsyncReadExt;
 
     fn me() -> u32 {
@@ -255,16 +335,79 @@ mod tests {
     #[test]
     fn a_directory_of_another_user_is_refused() {
         let (_root, dir) = directory(0o700);
-        assert!(check_directory(&dir, me()).is_ok());
-        assert!(check_directory(&dir, me() + 1).is_err());
+        assert_eq!(held_directory(&dir, me()), Ok(dir.clone()));
+        assert!(held_directory(&dir, me() + 1).is_err());
+        assert!(check(&dir, me(), false).is_ok());
+        assert!(check(&dir, me() + 1, false).is_err() || me() == 0);
     }
 
     #[tokio::test]
     async fn a_symlink_leads_to_the_directory_that_was_checked() {
         let (_root, open) = directory(0o777);
         let (_other, dir) = directory(0o700);
-        std::os::unix::fs::symlink(&open, dir.join("link")).unwrap();
+        symlink(&open, dir.join("link")).unwrap();
         assert!(refusal(&dir.join("link/s")).contains("mode 777"));
+        create_dir(dir.join("own")).unwrap();
+        symlink("own/../own", dir.join("relative")).unwrap();
+        let listener = PeerListener::bind(&dir.join("relative/s"), vec![me()]).unwrap();
+        assert_eq!(listener.path, dir.join("own/s"));
+    }
+
+    /// Callers follow the link whenever they connect, so whoever can replace
+    /// it chooses the socket that gets their tokens.
+    #[tokio::test]
+    async fn a_symlink_another_user_can_replace_is_refused() {
+        let (_root, open) = directory(0o777);
+        let (_other, dir) = directory(0o700);
+        symlink(&dir, open.join("link")).unwrap();
+        assert!(refusal(&open.join("link/s")).contains("mode 777"));
+        // The sticky bit leaves a link to its owner alone.
+        set_permissions(&open, Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(held_directory(&open.join("link"), me()), Ok(dir.clone()));
+        if me() == 0 {
+            std::os::unix::fs::lchown(open.join("link"), Some(1), None).unwrap();
+            assert!(refusal(&open.join("link/s")).contains("uid 1"));
+        }
+    }
+
+    #[test]
+    fn a_path_leads_through_as_many_symlinks_as_the_kernel_follows() {
+        let (_root, dir) = directory(0o700);
+        symlink(&dir, dir.join("0")).unwrap();
+        for n in 1..=MAX_SYMLINKS {
+            symlink((n - 1).to_string(), dir.join(n.to_string())).unwrap();
+        }
+        let last = MAX_SYMLINKS - 1;
+        assert_eq!(
+            held_directory(&dir.join(last.to_string()), me()),
+            Ok(dir.clone())
+        );
+        let reason = held_directory(&dir.join(MAX_SYMLINKS.to_string()), me()).unwrap_err();
+        assert!(reason.contains("too many symlinks"), "{reason}");
+        std::fs::write(dir.join("file"), "").unwrap();
+        let reason = held_directory(&dir.join("file"), me()).unwrap_err();
+        assert!(reason.contains("not a directory"), "{reason}");
+    }
+
+    /// Any user who can read the directory can lock it.
+    #[tokio::test]
+    async fn a_lock_another_user_can_take_does_not_hold_the_helper_off() {
+        let (_root, dir) = directory(0o755);
+        let held = std::fs::File::open(&dir).unwrap();
+        held.lock().unwrap();
+        let path = dir.join("s");
+        let bind = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || PeerListener::bind(&path, vec![me()]))
+        };
+        let bound = tokio::time::timeout(std::time::Duration::from_secs(10), bind).await;
+        drop(held);
+        bound
+            .expect("bind waits for the directory's lock")
+            .unwrap()
+            .unwrap();
+        let mode = std::fs::metadata(dir.join("s.lock")).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
     }
 
     #[tokio::test]

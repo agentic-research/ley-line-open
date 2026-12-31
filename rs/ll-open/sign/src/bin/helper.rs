@@ -65,7 +65,9 @@ struct Args {
 
     /// A user, by uid, whose processes may connect to the unix socket. Repeat
     /// for each. Required with `--bind unix:`; a connection of another user is
-    /// closed before its request is read. The bearer token is still required.
+    /// closed before its request is read. The socket's mode lets no user but
+    /// the helper's own and root connect, so naming another admits no one.
+    /// The bearer token is still required.
     #[arg(long, value_name = "UID")]
     peer_uid: Vec<u32>,
 
@@ -166,6 +168,17 @@ async fn main() -> ExitCode {
         }
     };
 
+    // 2026-05-13 cycle Cross-cut A: per-caller `/sign` URL allow-list.
+    // Grammar documented in `host::allowlist::CallerAllowList`.
+    let sign_allow_env = std::env::var("LEYLINE_SIGN_SIGN_ALLOW").unwrap_or_default();
+    let sign_allow = match CallerAllowList::parse("LEYLINE_SIGN_SIGN_ALLOW", &sign_allow_env) {
+        Ok(a) => a,
+        Err(e) => {
+            error!(target: "leyline_sign_helper", "LEYLINE_SIGN_SIGN_ALLOW parse failed: {}", e);
+            return ExitCode::from(2);
+        }
+    };
+
     // Threat-model §15.1 (cloister-7aaab1): /resolve allow-list is
     // empty-default = deny-all. Operators authorize specific URL prefixes
     // via LEYLINE_SIGN_RESOLVE_ALLOW=<caller>=<prefix>[,<prefix>...][;...].
@@ -203,14 +216,13 @@ async fn main() -> ExitCode {
         // authorize signing-key URLs (via too-broad string-prefix match).
         // Hard-fail before binding the socket — fail-closed is the only
         // safe disposition for a misconfigured allow-list.
-        if let Err(violations) = validate_resolve_allow(&resolve_allow) {
+        if let Err(violations) = validate_resolve_allow(&resolve_allow, &sign_allow) {
             for v in &violations {
                 error!(
                     target: "leyline_sign_helper",
                     op = "start",
                     outcome = "resolve_allow_unsafe",
-                    prefix = %v.prefix,
-                    matched = v.matched,
+                    prefix = v.prefix(),
                     "{}",
                     v,
                 );
@@ -226,16 +238,6 @@ async fn main() -> ExitCode {
         );
     }
 
-    // 2026-05-13 cycle Cross-cut A: per-caller `/sign` URL allow-list.
-    // Grammar documented in `host::allowlist::CallerAllowList`.
-    let sign_allow_env = std::env::var("LEYLINE_SIGN_SIGN_ALLOW").unwrap_or_default();
-    let sign_allow = match CallerAllowList::parse("LEYLINE_SIGN_SIGN_ALLOW", &sign_allow_env) {
-        Ok(a) => a,
-        Err(e) => {
-            error!(target: "leyline_sign_helper", "LEYLINE_SIGN_SIGN_ALLOW parse failed: {}", e);
-            return ExitCode::from(2);
-        }
-    };
     if sign_allow.is_empty() {
         if args.require_sign_allow {
             error!(

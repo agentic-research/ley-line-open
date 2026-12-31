@@ -72,16 +72,22 @@ Signs with, or resolves, a key its host's keystore holds, over HTTP: `POST
   `<caller>=<prefix>[,<prefix>…][;…]`; the caller `*` is every caller.
   `--require-sign-allow` and `--require-resolve-allow` refuse to start with an
   empty list. An empty resolve list denies every URL; an empty sign list allows
-  every one. A resolve entry that could name a signing key is refused at start.
-  A resolve list that names no caller, `<prefix>[,<prefix>…]`, is `*`'s.
+  every one. A caller resolves every key whose URL begins with a prefix it is
+  given, so two callers with prefixes that overlap share those keys. A resolve
+  entry that covers a prefix of the sign list, or whose own text suggests a
+  signing key (`master`, `-sk`), is refused at start. A resolve list that names
+  no caller, `<prefix>[,<prefix>…]`, is `*`'s, and each of its prefixes begins
+  with a scheme.
 - **Where.** `--bind 127.0.0.1:8786` by default, and no address but a loopback
   one. `--bind unix:<absolute path>` binds a unix socket of mode 0600 instead.
   - Only the helper's user may be able to write the socket's directory, and
-    only that user or root to replace the directory or one above it. The mode
-    bits say so; ACLs are not read.
+    only that user or root to change where the path leads: each directory on
+    it, and each that holds a symlink on the way. The mode bits say so; ACLs
+    are not read. A file `<socket name>.lock` stays beside the socket.
   - `--peer-uid <uid>`, once per user and at least once, names whose processes
     may connect. The helper asks the kernel for a connection's user and closes
-    one it does not name before reading its request.
+    one it does not name before reading its request. The socket's mode admits
+    the helper's own user and root, so those are the ones worth naming.
   - The token is required over the socket as over TCP. The user says who may
     speak to the helper; callers of one user share a uid, so the token says
     which of them is speaking.

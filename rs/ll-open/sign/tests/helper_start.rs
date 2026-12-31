@@ -172,5 +172,9 @@ fn a_resolve_list_that_names_a_signing_key_or_nothing_is_refused() {
         assert_eq!(code, 2, "{value}: {log}");
         assert!(log.contains(said), "{value}: {log}");
     }
-    let _running = Running::start(&args, &[(NAME, "vault=file:///k")]);
+    let sign = ("LEYLINE_SIGN_SIGN_ALLOW", "router=file:///keys/root");
+    let (code, log) = refused(&args, &[(NAME, "vault=file:///keys/"), sign]);
+    assert_eq!(code, 2, "{log}");
+    assert!(log.contains("LEYLINE_SIGN_SIGN_ALLOW signs with"), "{log}");
+    let _running = Running::start(&args, &[(NAME, "vault=file:///k/"), sign]);
 }

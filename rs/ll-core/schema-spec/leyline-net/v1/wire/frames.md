@@ -38,9 +38,25 @@ ciphertext.
 | `ToolResult` | @1 | `isError` | `Bool` |
 | `Content.body` (union) | @0 | `text` | `Text` |
 | `Content.body` (union) | @1 | `binary` | `BinaryContent` |
-| `Content.body` (union) | @2 | `resource` | `Data` (opaque, forwarded verbatim) |
+| `Content.body` (union) | @2 | `resource` | `Data` (an MCP resource's contents as JSON; see below) |
 | `BinaryContent` | @0 | `data` | `Data` |
 | `BinaryContent` | @1 | `mimeType` | `Text` |
+
+### A resource item
+
+The bytes of `Content.body.resource` are the UTF-8 JSON of the object MCP
+puts in an embedded resource's `resource`: a `TextResourceContents` or a
+`BlobResourceContents`. A producer writes, for example,
+
+```json
+{"uri":"file:///x/foo.rs","mimeType":"text/x-rust","text":"fn main() {}"}
+```
+
+and a gateway re-emits it as `{"type":"resource","resource":<those bytes>}`.
+MCP has no form for bytes with no URI, so a gateway refuses an item that is
+not such an object rather than guess one. The frame itself puts no rule on
+the bytes, as it puts none on `ToolCall.argumentsJson`: a vector's `opaque`
+decodes as a frame and is no resource.
 
 ## Envelope
 

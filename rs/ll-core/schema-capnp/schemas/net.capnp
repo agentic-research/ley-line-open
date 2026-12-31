@@ -175,8 +175,8 @@ struct Content {
   body :union {
     text     @0 :Text;            # type:"text"     — JSON-stringified or prose
     binary   @1 :BinaryContent;   # type:"image"    — bytes + MIME
-    resource @2 :Data;            # type:"resource" — opaque to the gateway;
-                                  # the client decodes it. Forwarded verbatim.
+    resource @2 :Data;            # type:"resource" — the JSON of MCP's resource
+                                  # contents (leyline-net/v1 wire/frames.md).
   }
 }
 

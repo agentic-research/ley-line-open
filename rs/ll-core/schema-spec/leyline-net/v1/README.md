@@ -12,7 +12,8 @@ consumers of `clients/go/leyline-schema/net`, and any future runtime.
 transport negotiation, or the raptorq FEC layer — those are closed
 leyline-net concerns. It does NOT re-specify MCP semantics; `ToolResult`
 mirrors the MCP `tools/call` result shape so gateways can re-emit it
-verbatim.
+verbatim. A `resource` item is the JSON of MCP's resource contents
+(`wire/frames.md`, "A resource item").
 
 ## What this capability is
 

@@ -201,7 +201,7 @@ fn held_directory(path: &Path, user: u32) -> Result<PathBuf, String> {
                 ));
             }
             // In a sticky directory the link's owner can replace it too.
-            if found.uid() != user && found.uid() != 0 {
+            if !trusted(found.uid(), user) {
                 return Err(changeable(&next, &found, user));
             }
             let target = std::fs::read_link(&next)
@@ -243,13 +243,18 @@ fn check(directory: &Path, user: u32, last: bool) -> Result<(), String> {
     let held = if last {
         found.uid() == user && !others_write
     } else {
-        (found.uid() == user || found.uid() == 0) && (!others_write || sticky)
+        trusted(found.uid(), user) && (!others_write || sticky)
     };
     if held {
         Ok(())
     } else {
         Err(changeable(directory, &found, user))
     }
+}
+
+/// Root can replace anything `user` holds, so its entries are as good.
+fn trusted(owner: u32, user: u32) -> bool {
+    owner == user || owner == 0
 }
 
 fn changeable(at: &Path, found: &std::fs::Metadata, user: u32) -> String {
@@ -368,6 +373,12 @@ mod tests {
             std::os::unix::fs::lchown(open.join("link"), Some(1), None).unwrap();
             assert!(refusal(&open.join("link/s")).contains("uid 1"));
         }
+    }
+
+    #[test]
+    fn an_entry_is_trusted_from_root_and_the_user_alone() {
+        assert!(trusted(501, 501) && trusted(0, 501) && trusted(0, 0));
+        assert!(!trusted(502, 501) && !trusted(501, 0));
     }
 
     #[test]

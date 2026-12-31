@@ -142,6 +142,11 @@ jobs:
           version: 3.49.1
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # `task ci` builds about 30 GB. Run 53046222664 passed it and then failed
+      # with "No space left on device" in the step after.
+      - name: Free runner disk
+        run: task ci:free-runner-disk
+
       # System deps (libfuse for fuser, capnproto + libcapnp-dev for schema
       # build.rs, libdbus-1-dev for keyring) live in Taskfile deps:ci —
       # single source across ci.yml/release.yml/release-dryrun.yml/

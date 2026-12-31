@@ -116,6 +116,13 @@ tasks:
     cmds:
       - sh tools/lint_workflow_parity.sh
 
+  ci:free-runner-disk:
+    desc: |
+      Delete the SDKs GitHub's Linux image carries and this repository never
+      uses. Refuses to run anywhere but on a GitHub-hosted Linux runner.
+    cmds:
+      - sh tools/free_runner_disk.sh
+
   lint:cache-contract:
     desc: Verify the Taskfile-owned compiler-cache and release-artifact contract
     cmds:

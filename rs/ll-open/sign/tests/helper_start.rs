@@ -26,24 +26,33 @@ fn helper(args: &[&str], env: &[(&str, &str)]) -> Command {
 
 /// The exit code and log of a helper that must not start.
 fn refused(args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
-    let out = helper(args, env).output().unwrap();
-    let log = String::from_utf8(out.stderr).unwrap();
-    (out.status.code().unwrap(), log)
+    match Running::try_start(args, env) {
+        Ok(_) => panic!("{args:?} started"),
+        Err(refusal) => refusal,
+    }
 }
 
 struct Running(Child);
 
 impl Running {
     fn start(args: &[&str], env: &[(&str, &str)]) -> Self {
-        let mut child = helper(args, env).spawn().unwrap();
+        Self::try_start(args, env).unwrap_or_else(|(_, log)| panic!("{log}"))
+    }
+
+    /// A helper that listens, or the exit code and log of one that does not.
+    fn try_start(args: &[&str], env: &[(&str, &str)]) -> Result<Self, (i32, String)> {
+        let mut running = Self(helper(args, env).spawn().unwrap());
         let mut log = String::new();
-        let mut lines = BufReader::new(child.stderr.take().unwrap());
+        let mut lines = BufReader::new(running.0.stderr.take().unwrap());
         while !log.contains("leyline-sign-helper listening") {
-            assert_ne!(lines.read_line(&mut log).unwrap(), 0, "{log}");
+            if lines.read_line(&mut log).unwrap() == 0 {
+                let status = running.0.wait().unwrap();
+                return Err((status.code().unwrap(), log));
+            }
         }
         // Keep reading, so the helper never waits on a full pipe.
         std::thread::spawn(move || std::io::copy(&mut lines, &mut std::io::sink()));
-        Self(child)
+        Ok(running)
     }
 
     /// The exit code after SIGTERM.
@@ -137,6 +146,9 @@ fn a_bind_the_helper_cannot_hold_is_refused() {
         let (code, log) = refused(&args, &[]);
         assert_eq!(code, 2, "{args:?}: {log}");
     }
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (code, log) = refused(&["--bind", &held.local_addr().unwrap().to_string()], &[]);
+    assert_eq!(code, 3, "{log}");
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o770)).unwrap();
     let (code, log) = refused(&["--bind", &bind, "--peer-uid", &me], &[]);
     assert_eq!(code, 2, "{log}");
@@ -149,7 +161,10 @@ fn a_resolve_list_that_names_a_signing_key_or_nothing_is_refused() {
     let args = ["--bind", "127.0.0.1:0", "--require-resolve-allow"];
     for (value, said) in [
         ("keychain://com.cloister/master-sk", "signing-key substring"),
-        ("vault=keychain://com.cloister/master-sk", "signing-key substring"),
+        (
+            "vault=keychain://com.cloister/master-sk",
+            "signing-key substring",
+        ),
         ("vault=file:///k;keychain://k", "missing '='"),
         ("", "--require-resolve-allow is set"),
     ] {

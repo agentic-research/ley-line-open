@@ -29,8 +29,12 @@ fn a_declared_reply_is_the_tools_output_schema() {
     let leaf = json!({ "within": [], "name": "leaf" });
     for (reply, conforms) in [
         (
-            json!({ "color": "red", "parts": [{ "within": [leaf], "name": "root" }], "owner": { "name": "a" } }),
+            json!({ "color": "red", "parts": [{ "within": [leaf], "name": "root" }], "owner": { "name": "a", "mark": null } }),
             true,
+        ),
+        (
+            json!({ "color": "red", "parts": [], "owner": { "name": "a", "mark": 0 } }),
+            false,
         ),
         (json!({ "color": "blue", "parts": [], "none": null }), true),
         (

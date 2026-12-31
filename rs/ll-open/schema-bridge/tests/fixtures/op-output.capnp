@@ -18,7 +18,7 @@ struct Found $Traits.doc("What was found.") {
 
 enum Color { red @0; blue @1; }
 struct Part { within @0 :List(Part); name @1 :Text; }
-struct Owner { name @0 :Text; }
+struct Owner { name @0 :Text; mark @1 :Void; }
 
 # Nothing Found reaches.
 enum Unused { one @0; }

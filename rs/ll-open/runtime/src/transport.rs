@@ -750,6 +750,23 @@ mod tests {
     /// Every key the schema defines passes, at the top level, inside struct
     /// fields and inside list elements (bead ley-line-open-7c72ef).
     #[test]
+    fn a_receipts_evidence_is_what_the_grant_named() {
+        let mut message = capnp::message::Builder::new_default();
+        let evidence = crate::EvidenceRef {
+            media_type: "application/jwt".to_owned(),
+            digest: "blake3-256:00ff".to_owned(),
+        };
+        set_evidence(message.init_root(), &evidence).unwrap();
+        let written = message
+            .get_root_as_reader::<execution_capnp::evidence_ref::Reader<'_>>()
+            .unwrap();
+        assert_eq!(written.get_media_type().unwrap(), "application/jwt");
+        let digest = written.get_digest().unwrap();
+        assert_eq!(digest.get_algorithm().unwrap(), "blake3-256");
+        assert_eq!(digest.get_value().unwrap(), "00ff");
+    }
+
+    #[test]
     fn a_spec_of_known_keys_passes() {
         refuse_unknown_execution_keys::<Spec>("spec", &spec()).expect("known keys pass");
     }

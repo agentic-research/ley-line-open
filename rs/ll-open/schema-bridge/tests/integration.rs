@@ -1915,11 +1915,11 @@ fn go_emit_payload_only_union_skips_custom_marshalers() {
 //   - anonymous-inline union → the whole struct def is a `oneOf`
 //     whose branches inline base fields + exactly one variant key
 //     (flat encoding, per cloister-77172d).
-//   - Data → `{"type":"string","contentEncoding":"base64"}` — the
-//     wire-JSON view (Go's encoding/json base64s []byte). zod's
-//     `z.instanceof(Uint8Array)` validates the in-memory value, not
-//     the wire text, so the emitters already diverge on Data's
-//     runtime representation; the wire name/optionality still agree.
+//   - Data → an array of byte values, as capnp's JSON encoding writes
+//     it. zod's `z.instanceof(Uint8Array)` validates the in-memory
+//     value, not the wire text, so the emitters already diverge on
+//     Data's runtime representation; the wire name/optionality still
+//     agree.
 //   - consts → `$defs` entries of the form `{"const": <value>}`.
 //   - no `description` fields: capnp's CodeGeneratorRequest does not
 //     carry doc comments (capnp discards comments at parse), and the
@@ -2169,7 +2169,7 @@ fn jsonschema_struct_scalars_golden() {
                 "epoch": { "oneOf": [{ "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807 }, { "type": "string", "pattern": "^(0|-?[1-9][0-9]{0,18})$" }] },
                 "force": { "type": "boolean" },
                 "weight": { "type": "number" },
-                "payload": { "type": "string", "contentEncoding": "base64" },
+                "payload": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
                 "limit": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
               },
               "required": ["title", "priority", "epoch", "force", "weight", "payload", "limit"],
@@ -2450,8 +2450,8 @@ fn jsonschema_anonymous_inline_union_emits_flat_oneof() {
         "emit:\n{emitted}"
     );
     assert_eq!(
-        branches[1]["properties"]["passkey"]["type"], "string",
-        "passkey is Data → base64 string — emit:\n{emitted}"
+        branches[1]["properties"]["passkey"]["type"], "array",
+        "passkey is Data → its bytes — emit:\n{emitted}"
     );
     assert_eq!(
         branches[2]["properties"]["bootstrapCode"]["type"], "string",

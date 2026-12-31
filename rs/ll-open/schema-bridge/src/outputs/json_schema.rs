@@ -31,8 +31,8 @@
 //     fields plus exactly one variant key — the flat encoding, per
 //     cloister-77172d. `oneOf` (not `anyOf`) because capnp's wire
 //     discriminant selects exactly one variant.
-//   - Data → `{"type":"string","contentEncoding":"base64"}` — the
-//     wire-JSON view (Go's encoding/json base64-encodes []byte).
+//   - Data → an array of integers from 0 to 255, which is what capnp's
+//     JSON encoding writes and the only form it reads.
 //     zod's `z.instanceof(Uint8Array)` validates the decoded
 //     in-memory value instead; the emitters already diverge on Data's
 //     runtime representation, and this emitter describes wire text.
@@ -395,7 +395,12 @@ fn scalar_pairs(s: ScalarType) -> String {
         ScalarType::Void => r#""type": "null""#.to_owned(),
         ScalarType::Bool => r#""type": "boolean""#.to_owned(),
         ScalarType::Text => r#""type": "string""#.to_owned(),
-        ScalarType::Data => r#""type": "string", "contentEncoding": "base64""#.to_owned(),
+        // The bytes as numbers: a base64 string is for a field that says so
+        // with `$Json.base64`, which the input refuses.
+        ScalarType::Data => {
+            r#""type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }"#
+                .to_owned()
+        }
         _ => integer.unwrap_or_else(|| r#""type": "number""#.to_owned()),
     }
 }

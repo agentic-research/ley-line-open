@@ -12,3 +12,8 @@ Section: Changed
   nothing, and a receipt carries `outputs`, `workloadIdentityEvidence` and
   `actorProvenanceEvidence`, the last two as the grant named them. In the
   library, `AuthorizedExecution` and `ReceiptContext` have two new fields.
+- **The schemas say what the daemon reads for bytes, and `status` names a run's
+  last event** (bead `ley-line-open-6bb789`). A `Data` field's JSON Schema is an
+  array of bytes, as capnp's JSON encoding writes it. It had said a base64
+  string, which the daemon refuses, so no signed grant met both. `lastEvent` is
+  the sequence of the run's latest event; it had always been 0.

@@ -241,7 +241,7 @@
       "properties": {
         "algorithm": { "type": "string", "description": "Signature algorithm; ed25519 is the only value this contract defines." },
         "keyId": { "type": "string", "description": "Unauthenticated issuer key hint. A verifier checks every trusted key regardless and never selects one by this." },
-        "value": { "type": "string", "contentEncoding": "base64", "description": "Raw signature bytes; 64 for ed25519." }
+        "value": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "description": "Raw signature bytes; 64 for ed25519." }
       },
       "required": ["algorithm", "keyId", "value"],
       "additionalProperties": false
@@ -764,7 +764,7 @@
       "properties": {
         "algorithm": { "type": "string", "description": "Signature algorithm; ed25519 is the only value this contract defines." },
         "keyId": { "type": "string", "description": "Unauthenticated issuer key hint. A verifier checks every trusted key regardless and never selects one by this." },
-        "value": { "type": "string", "contentEncoding": "base64", "description": "Raw signature bytes; 64 for ed25519." }
+        "value": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "description": "Raw signature bytes; 64 for ed25519." }
       },
       "required": ["algorithm", "keyId", "value"],
       "additionalProperties": false

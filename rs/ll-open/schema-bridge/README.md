@@ -193,10 +193,11 @@ Mapping semantics mirror the zod emitter:
 - **anonymous-inline unions** → the whole struct def is a `oneOf`
   whose branches inline base fields + exactly one variant key (flat
   encoding, cloister-77172d).
-- **Data** → `{"type":"string","contentEncoding":"base64"}` — the
-  wire-JSON view (Go's `encoding/json` base64s `[]byte`); zod's
-  `z.instanceof(Uint8Array)` validates the decoded in-memory value
-  instead.
+- **Data** → an array of integers from 0 to 255, which is what capnp's JSON
+  encoding writes and the only form it reads. zod's
+  `z.instanceof(Uint8Array)` validates the decoded in-memory value instead,
+  and Go's `encoding/json` writes the generated `[]byte` as base64, so
+  neither type's own JSON is this one.
 - **integers** → bounded by their width: a `UInt16` is 0 to 65535. A
   64-bit integer is a number in its exact range or a decimal string,
   since capnp's JSON encoding writes the string and reads both. The zod

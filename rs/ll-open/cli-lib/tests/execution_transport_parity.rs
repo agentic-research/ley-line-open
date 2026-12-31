@@ -37,6 +37,7 @@ use clap::Parser;
 use leyline_cli_lib::daemon::execution::{ExecutionDaemonExt, ExecutionHandler};
 use leyline_cli_lib::daemon::{client::ExecutionClient, execution_contract as contract, socket};
 use leyline_cli_lib::{Commands, cmd_execution};
+use leyline_public_schema::execution_capnp;
 use leyline_runtime::{BackendClass, ExecutionService, RunState};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -573,6 +574,37 @@ async fn one_request_through_every_surface_yields_the_same_lifecycle_and_receipt
     }
 }
 
+/// The fixture's grant is unsigned, so no call above sends a signature. Its
+/// JSON is what `leyline execution-author grant` writes and the daemon reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signature_the_daemon_reads_conforms_to_the_start_tool() {
+    let mut message = capnp::message::Builder::new_default();
+    let mut signature = message.init_root::<execution_capnp::grant_signature::Builder<'_>>();
+    signature.set_algorithm("ed25519");
+    signature.set_key_id("key");
+    signature.set_value(&[0, 127, 255]);
+    let wire = capnp_json::to_json(signature.into_reader()).expect("signature JSON");
+
+    let tools = Surfaces::new().rpc("tools/list", json!({})).await;
+    let start = tools["tools"]
+        .as_array()
+        .and_then(|tools| {
+            tools
+                .iter()
+                .find(|tool| tool["name"] == "llo_execution_start")
+        })
+        .expect("the start tool is listed");
+    let schema = json!({
+        "$ref": "#/$defs/GrantSignature",
+        "$defs": start["inputSchema"]["$defs"],
+    });
+    let mut value: Value = serde_json::from_str(&wire).expect("JSON");
+    assert_conforms(&value, &schema);
+    value["value"] = json!([256]);
+    let validator = jsonschema::validator_for(&schema).expect("a listed schema compiles");
+    assert!(!validator.is_valid(&value), "a byte is at most 255");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_run_reads_identically_through_every_surface() {
     let surfaces = Surfaces::new();
@@ -650,6 +682,7 @@ async fn one_run_reads_identically_through_every_surface() {
     assert_identical(&surfaces, &unknown, |_| {}).await;
     assert_identical(&surfaces, &status, |outcome| {
         assert_eq!(ok(outcome)["state"], "running");
+        assert_eq!(ok(outcome)["lastEvent"], "4");
     })
     .await;
     assert_identical(&surfaces, &collect, |outcome| {
@@ -680,6 +713,12 @@ async fn one_run_reads_identically_through_every_surface() {
             states,
             ["accepted", "provisioning", "ready", "running", "cancelled"]
         );
+    })
+    .await;
+    // The last of those five events is the one that reached the state.
+    assert_identical(&surfaces, &status, |outcome| {
+        assert_eq!(ok(outcome)["state"], "cancelled");
+        assert_eq!(ok(outcome)["lastEvent"], "5");
     })
     .await;
     let receipt = assert_identical(&surfaces, &collect, |_| {}).await;

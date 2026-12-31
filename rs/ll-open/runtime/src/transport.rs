@@ -366,11 +366,11 @@ pub fn status_json<B: crate::Backend>(
     output.set_provisioned(service.is_provisioned());
     output.set_backend(&capabilities.backend_id);
     if !run_id.is_empty() {
-        let record = service
-            .status(run_id)?
-            .ok_or_else(|| ExecutionError::invalid("run_id not found"))?;
-        output.set_run_id(&record.run_id);
-        output.set_state(to_schema_state(record.state));
+        // The state and the event that reached it, from one read.
+        let run = service.inspect(run_id, 0)?;
+        output.set_run_id(&run.run_id);
+        output.set_state(to_schema_state(run.state));
+        output.set_last_event(run.events.last().map_or(0, |event| event.sequence));
     } else {
         // Set, though empty: the generated schema requires it.
         output.set_run_id("");

@@ -820,6 +820,8 @@ impl<B: Backend> ExecutionService<B> {
                 run_spec_digest: authorized.spec_digest,
                 run_grant_digest: authorized.grant_digest,
                 confinement_digest: authorized.confinement_digest,
+                workload_identity_evidence: authorized.workload_identity_evidence,
+                actor_provenance_evidence: authorized.actor_provenance_evidence,
                 backend_class: authorized.backend,
                 input_roots: std::iter::once(rootfs)
                     .chain(

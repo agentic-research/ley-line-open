@@ -2,8 +2,9 @@
 //
 // The `JsonSchema` emitter produces a `$defs` bag of type schemas — one
 // entry per struct. That is the wrong shape for an MCP tool registry: a
-// registry is an ARRAY of `{name, description, inputSchema}` objects,
-// one per operation. This emitter produces exactly that array so its
+// registry is an ARRAY of `{name, description, inputSchema}` objects (and
+// `outputSchema`, for an operation that declares its reply), one per
+// operation. This emitter produces exactly that array so its
 // output is "pluckable" into a consumer's `tools/list` response (rosary
 // wraps it as `json!({ "tools": <array> })`).
 //
@@ -28,17 +29,26 @@
 // by `OpInfo.input`, or the annotated struct itself when `input` is
 // empty.
 //
-// Divergence from the `$defs` emitter, by design: the `inputSchema`
-// object carries NO `additionalProperties: false`. MCP tool inputSchemas
-// are open by convention (the live rosary registry omits it); adding it
-// would make a generated schema drift from every hand-written tool.
+// An op that names its reply (`OpInfo.output`) is a contract on both sides:
+// its tool carries an `outputSchema`, a `$ref` to the reply's definition with
+// the definitions it reaches, and its `inputSchema` is closed
+// (`additionalProperties: false`), as every nested object already is. MCP
+// holds a server to the first: a tool that declares an `outputSchema` returns
+// `structuredContent` that conforms to it.
+//
+// An op that names no reply carries neither, a divergence from the `$defs`
+// emitter by design. MCP tool inputSchemas are open by convention (the live
+// rosary registry omits `additionalProperties`); adding it would make a
+// generated schema drift from every hand-written tool.
 // Property/type/description/default rendering is shared verbatim with
 // `json_schema` (`render_property`), so the two emitters can't drift on
 // field-shape.
 
 use std::fmt::Write as _;
 
-use super::json_schema::{escape_json_string, render_definitions, render_property};
+use super::json_schema::{
+    escape_json_string, render_definitions, render_property, render_reachable_definitions,
+};
 use crate::error::{Result, SchemaBridgeError};
 use crate::ir::{OpInfo, Schema, Struct};
 
@@ -144,8 +154,7 @@ fn render_tool(schema: &Schema, op_struct: &Struct, op: &OpInfo) -> Result<Strin
         writeln!(out, "      }},").expect("write! to String is infallible");
     }
 
-    // `required` is the non-`$Optional` field subset. NOTE: no
-    // `additionalProperties` key — MCP inputSchemas are open (see header).
+    // `required` is the non-`$Optional` field subset.
     let required: Vec<String> = input_struct
         .fields
         .iter()
@@ -155,7 +164,7 @@ fn render_tool(schema: &Schema, op_struct: &Struct, op: &OpInfo) -> Result<Strin
     if input_struct
         .fields
         .iter()
-        .any(|field| field.ty.has_reference())
+        .any(|field| field.ty.reference().is_some())
     {
         let defs = render_definitions(schema)?;
         writeln!(out, r#"      "$defs": {{"#).expect("write! to String is infallible");
@@ -163,12 +172,45 @@ fn render_tool(schema: &Schema, op_struct: &Struct, op: &OpInfo) -> Result<Strin
         out.push('\n');
         writeln!(out, "      }},").expect("write! to String is infallible");
     }
-    writeln!(out, r#"      "required": [{}]"#, required.join(", "))
-        .expect("write! to String is infallible");
-
-    writeln!(out, "    }}").expect("write! to String is infallible");
+    let required = required.join(", ");
+    if op.output.is_empty() {
+        // No `additionalProperties` key: this inputSchema is open (see header).
+        writeln!(out, r#"      "required": [{required}]"#).expect("write! to String is infallible");
+        writeln!(out, "    }}").expect("write! to String is infallible");
+    } else {
+        writeln!(out, r#"      "required": [{required}],"#)
+            .expect("write! to String is infallible");
+        writeln!(out, r#"      "additionalProperties": false"#)
+            .expect("write! to String is infallible");
+        writeln!(out, "    }},").expect("write! to String is infallible");
+        out.push_str(&render_output_schema(schema, op_struct, &op.output)?);
+    }
     write!(out, "  }}").expect("write! to String is infallible");
     Ok(out)
+}
+
+// `type` sits beside the `$ref` because MCP 2025-11-25 requires an
+// `outputSchema` whose root says `"type": "object"`; every capnp struct,
+// a union included, is a JSON object.
+fn render_output_schema(schema: &Schema, op_struct: &Struct, output: &str) -> Result<String> {
+    if schema.find_struct(output).is_none() {
+        return Err(SchemaBridgeError::UnresolvedReference {
+            name: format!("$Op output struct `{output}`"),
+            location: format!("struct {}", op_struct.name),
+        });
+    }
+    Ok(format!(
+        r##"    "outputSchema": {{
+      "type": "object",
+      "$ref": "#/$defs/{}",
+      "$defs": {{
+{}
+      }}
+    }}
+"##,
+        escape_json_string(output),
+        render_reachable_definitions(schema, output).join(",\n"),
+    ))
 }
 
 fn render_tool_property(field: &crate::ir::StructField) -> String {

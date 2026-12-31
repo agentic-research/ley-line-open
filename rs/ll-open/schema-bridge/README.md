@@ -184,8 +184,8 @@ so each capnp struct lands as a `$defs` entry
 
 Mapping semantics mirror the zod emitter:
 
-- **structs** → object schemas with ALL fields `required` (capnp has
-  no optional fields) and `additionalProperties: false` (the
+- **structs** → object schemas with every field `required` unless it is
+  marked `$Traits.optional` (capnp has no optional fields) and `additionalProperties: false` (the
   `.strict()` typo-rejection invariant, cloister-cf2e6a).
 - **named-group unions** → the discriminant property is a `oneOf` of
   single-key branch objects (`"kind": {"durableObject": {…}}`), Void
@@ -197,13 +197,20 @@ Mapping semantics mirror the zod emitter:
   wire-JSON view (Go's `encoding/json` base64s `[]byte`); zod's
   `z.instanceof(Uint8Array)` validates the decoded in-memory value
   instead.
+- **integers** → bounded by their width: a `UInt16` is 0 to 65535. A
+  64-bit integer is a number in its exact range or a decimal string,
+  since capnp's JSON encoding writes the string and reads both. The zod
+  output bounds the narrower widths the same way and holds a 64-bit
+  field to what a JavaScript number holds exactly, ±(2^53 − 1); it does
+  not read the string, so convert one before validating. The Go output
+  types the field, and `encoding/json` refuses a number that does not
+  fit. `tests/fixtures/integer-bounds.json` pins the bounds in both.
 - **consts** → `{"const": <value>}` `$defs` entries. Non-finite float
   consts are a hard error — JSON has no Inf/NaN literal and no
   sentinel that stays valid JSON.
-- **no `description` fields**: capnp's CodeGeneratorRequest carries no
-  doc comments (capnp discards comments at parse). Descriptions arrive
-  via an annotation vocabulary when a consumer needs them, not
-  invented here.
+- **descriptions** come from `$Traits.doc`; `#` comments are not carried.
+  `../../ll-core/schema-spec/_traits.md` says what every output writes for
+  each trait.
 
 Determinism: direct string emission in IR declaration order (enums,
 structs, consts — the zod/go order); no map-keyed serialization, so

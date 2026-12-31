@@ -316,8 +316,9 @@ impl Surfaces {
         argv
     }
 
-    /// `tools/call` over the MCP socket, with the token. The tool name is
-    /// the envelope's `op`; its arguments are the rest of the envelope.
+    /// `tools/call` over the MCP socket. The tool name is the envelope's
+    /// `op`; its arguments are the rest of the envelope. The reply, and every
+    /// request but `start`'s, is held to the schema `tools/list` gives for it.
     async fn mcp(&self, op: &Op) -> Outcome {
         let mut arguments = op.envelope();
         let name = arguments
@@ -325,13 +326,46 @@ impl Surfaces {
             .expect("envelope object")
             .remove("op")
             .expect("envelope op");
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
-        })
-        .to_string();
+        let tools = self.rpc("tools/list", json!({})).await;
+        let tool = tools["tools"]
+            .as_array()
+            .and_then(|tools| tools.iter().find(|tool| tool["name"] == name))
+            .unwrap_or_else(|| panic!("{name} is not listed: {tools}"));
+        // The fixture's spec and grant leave fields at their defaults, which
+        // the daemon reads as such and the schema asks a caller to write.
+        if !matches!(op, Op::Start { .. }) {
+            assert_conforms(&arguments, &tool["inputSchema"]);
+        }
+        let result = self
+            .rpc("tools/call", json!({"name": name, "arguments": arguments}))
+            .await;
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("tools/call result without text content: {result}"));
+        let outcome = outcome(serde_json::from_str(text).expect("tool text is JSON"));
+        assert_eq!(
+            result["isError"],
+            Value::Bool(matches!(outcome, Outcome::Err(..))),
+            "MCP isError must say whether the operation failed: {result}"
+        );
+        // A tool that declares its reply answers with it as
+        // `structuredContent`, conforming to the `outputSchema` it lists; a
+        // failure is not that reply.
+        let structured = result.get("structuredContent");
+        match &outcome {
+            Outcome::Ok(value) => {
+                assert_eq!(structured, Some(value), "{result}");
+                assert_conforms(value, &tool["outputSchema"]);
+            }
+            Outcome::Err(..) => assert_eq!(structured, None, "{result}"),
+        }
+        outcome
+    }
+
+    /// One JSON-RPC request over the MCP socket, with the token: its result.
+    async fn rpc(&self, method: &str, params: Value) -> Value {
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
         let mut stream = tokio::net::UnixStream::connect(&self.mcp)
             .await
             .expect("connect MCP socket");
@@ -355,19 +389,22 @@ impl Surfaces {
             .split_once("\r\n\r\n")
             .expect("an HTTP response has a head and a body");
         assert!(head.starts_with("HTTP/1.1 200"), "MCP status: {head}");
-        let reply: Value = serde_json::from_str(body).expect("JSON-RPC reply");
-        let result = &reply["result"];
-        let text = result["content"][0]["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("tools/call result without text content: {reply}"));
-        let outcome = outcome(serde_json::from_str(text).expect("tool text is JSON"));
-        assert_eq!(
-            result["isError"],
-            Value::Bool(matches!(outcome, Outcome::Err(..))),
-            "MCP isError must say whether the operation failed: {reply}"
-        );
-        outcome
+        let mut reply: Value = serde_json::from_str(body).expect("JSON-RPC reply");
+        assert!(reply["result"].is_object(), "{method}: {reply}");
+        reply["result"].take()
     }
+}
+
+/// `value` against a schema the daemon lists, which must be one: an absent
+/// schema would admit anything.
+fn assert_conforms(value: &Value, schema: &Value) {
+    assert!(schema.is_object(), "no schema for {value}");
+    let errors: Vec<String> = jsonschema::validator_for(schema)
+        .expect("a listed schema compiles")
+        .iter_errors(value)
+        .map(|error| format!("{}: {error}", error.instance_path))
+        .collect();
+    assert!(errors.is_empty(), "{value}: {errors:?}");
 }
 
 fn write(dir: &Path, name: &str, value: &Value) -> String {
@@ -673,6 +710,14 @@ async fn one_run_reads_identically_through_every_surface() {
         digest(&receipt["confinementDigest"]),
         data.context.confinement_digest
     );
+    // The evidence the run was authorized with, as its grant named it.
+    let Op::Start { grant, .. } = &start else {
+        unreachable!("start is a start");
+    };
+    for role in ["workloadIdentityEvidence", "actorProvenanceEvidence"] {
+        assert!(receipt[role].is_object(), "{role}: {receipt}");
+        assert_eq!(receipt[role], grant[role], "{role}");
+    }
     assert_eq!(receipt["backend"]["backendId"], data.backend_id);
     assert_eq!(
         digest(&receipt["backend"]["evidence"]["digest"]),

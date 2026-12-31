@@ -124,12 +124,16 @@ fn every_scalar_with_an_implicit_default_accepts_absence() {
     let cases: &[(&str, ScalarType, &str)] = &[
         ("t", ScalarType::Text, r#"z.string().default("")"#),
         ("b", ScalarType::Bool, "z.boolean().default(false)"),
-        ("i8", ScalarType::Int8, "z.number().int().default(0)"),
+        (
+            "i8",
+            ScalarType::Int8,
+            "z.number().int().min(-128).max(127).default(0)",
+        ),
         ("i64", ScalarType::Int64, "z.number().int().default(0)"),
         (
             "u32",
             ScalarType::UInt32,
-            "z.number().int().nonnegative().default(0)",
+            "z.number().int().nonnegative().max(4294967295).default(0)",
         ),
         ("f64", ScalarType::Float64, "z.number().default(0)"),
         (

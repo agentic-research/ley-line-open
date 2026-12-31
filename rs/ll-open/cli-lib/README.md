@@ -56,6 +56,11 @@ The execution MCP definitions checked into
 artifact with fresh output, so changing the IDL requires regenerating it
 before the CLI can compile the drift-free registry.
 
+Each of these tools declares its reply: `tools/list` gives an `outputSchema`,
+and a successful `tools/call` carries the reply as `structuredContent` beside
+the text. A failure is text alone, with `isError: true`.
+`tests/execution_transport_parity.rs` holds every reply to its schema.
+
 An embedding such as Cloister keeps policy and trust-root selection on its
 side, then uses the Rust client against the daemon socket:
 

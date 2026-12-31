@@ -76,53 +76,50 @@ pub struct McpTool {
 
 const GENERATED_EXECUTION_TOOLS: &str = include_str!("execution-tools.json");
 
+/// The IDL-generated execution/v1 tool definitions, as schema-bridge wrote
+/// them.
+fn generated_execution_definitions() -> &'static [Value] {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        serde_json::from_str(GENERATED_EXECUTION_TOOLS)
+            .expect("schema-bridge execution tool definitions must be valid JSON")
+    })
+}
+
 /// Return the complete IDL-generated execution/v1 MCP registry.
 ///
 /// The generated artifact carries names, descriptions, input schemas, and
 /// their nested `$defs` graph. Keeping the whole registry data-driven means a
 /// new `$Op` cannot silently land in the schema while being omitted from the
-/// live MCP surface. `McpTool` stores static strings because the server-json
-/// generator borrows them; the one-time owned parse is intentionally promoted
-/// to the process lifetime here.
-fn generated_execution_tools() -> Vec<McpTool> {
-    static TOOLS: OnceLock<Vec<McpTool>> = OnceLock::new();
-    TOOLS
-        .get_or_init(|| {
-            let generated: Vec<Value> = serde_json::from_str(GENERATED_EXECUTION_TOOLS)
-                .expect("schema-bridge execution tool definitions must be valid JSON");
-            generated
-                .into_iter()
-                .map(|tool| {
-                    let name = tool
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_else(|| panic!("generated execution tool has no name"))
-                        .to_owned();
-                    let description = tool
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or_else(|| {
-                            panic!("generated execution tool has no description: {name}")
-                        })
-                        .to_owned();
-                    let schema = tool.get("inputSchema").cloned().unwrap_or_else(|| {
-                        panic!("generated execution tool has no inputSchema: {name}")
-                    });
-                    McpTool {
-                        name: Box::leak(name.into_boxed_str()),
-                        description: Box::leak(description.into_boxed_str()),
-                        schema,
-                    }
-                })
-                .collect()
-        })
+/// live MCP surface.
+fn generated_execution_tools() -> impl Iterator<Item = McpTool> {
+    generated_execution_definitions().iter().map(|tool| {
+        let text = |key: &str| {
+            tool[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("generated execution tool has no {key}: {tool}"))
+        };
+        assert!(
+            tool["inputSchema"].is_object(),
+            "generated execution tool has no inputSchema: {tool}"
+        );
+        McpTool {
+            name: text("name"),
+            description: text("description"),
+            schema: tool["inputSchema"].clone(),
+        }
+    })
+}
+
+/// The schema of the reply `name` declares, for a tool that declares one:
+/// each execution/v1 tool. `tools/list` gives it as `outputSchema`, and a
+/// tool that has one answers with `structuredContent` that conforms to it,
+/// as MCP requires.
+fn output_schema(name: &str) -> Option<&'static Value> {
+    generated_execution_definitions()
         .iter()
-        .map(|tool| McpTool {
-            name: tool.name,
-            description: tool.description,
-            schema: tool.schema.clone(),
-        })
-        .collect()
+        .find(|tool| tool["name"] == name)
+        .and_then(|tool| tool.get("outputSchema"))
 }
 
 /// Build the canonical tool registry. The MCP `tools/list` response,
@@ -1142,11 +1139,15 @@ fn handle_tools_list(grant: &McpGrant, id: Value) -> JsonRpcResponse {
         .into_iter()
         .filter(|t| authorize_call(grant, t.name).is_ok())
         .map(|t| {
-            json!({
+            let mut tool = json!({
                 "name": t.name,
                 "description": t.description,
                 "inputSchema": t.schema,
-            })
+            });
+            if let Some(schema) = output_schema(t.name) {
+                tool["outputSchema"] = schema.clone();
+            }
+            tool
         })
         .collect();
     JsonRpcResponse::ok(Some(id), json!({"tools": tools}))
@@ -1217,19 +1218,21 @@ pub(crate) fn handle_tools_call(
     // Surface inner-op failures via `isError: true` per the MCP spec. We
     // detect failure by parsing the response and checking `ok == false` —
     // the convention every base op uses.
-    let is_error = serde_json::from_str::<Value>(&response)
-        .ok()
-        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
-        .map(|ok| !ok)
-        .unwrap_or(false);
+    let reply = serde_json::from_str::<Value>(&response).ok();
+    let is_error = reply.as_ref().is_some_and(|reply| reply["ok"] == false);
 
-    JsonRpcResponse::ok(
-        Some(id),
-        json!({
-            "content": [{"type": "text", "text": response}],
-            "isError": is_error,
-        }),
-    )
+    let mut result = json!({
+        "content": [{"type": "text", "text": response}],
+        "isError": is_error,
+    });
+    // A failure is not the reply the tool declares, so it is text alone.
+    if let Some(reply) = reply
+        && !is_error
+        && output_schema(name).is_some()
+    {
+        result["structuredContent"] = reply;
+    }
+    JsonRpcResponse::ok(Some(id), result)
 }
 
 fn type_of(v: &Value) -> &'static str {

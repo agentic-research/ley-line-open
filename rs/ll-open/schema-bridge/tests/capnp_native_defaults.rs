@@ -159,12 +159,12 @@ fn capnp_declared_defaults_reach_the_generated_zod() {
     );
     assert_eq!(
         rendered(&zod, "count"),
-        "z.number().int().default(7)",
+        "z.number().int().min(-2147483648).max(2147483647).default(7)",
         "declared Int32 default must survive\n\n{zod}",
     );
     assert_eq!(
         rendered(&zod, "size"),
-        "z.number().int().nonnegative().default(42)",
+        "z.number().int().nonnegative().max(65535).default(42)",
         "declared UInt16 default must survive\n\n{zod}",
     );
 }

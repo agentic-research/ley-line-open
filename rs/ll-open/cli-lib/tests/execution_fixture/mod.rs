@@ -127,9 +127,10 @@ fn digest(mut digest: execution_capnp::digest_ref::Builder<'_>, value: &str) {
     digest.set_value(value);
 }
 
-fn evidence(mut evidence: execution_capnp::evidence_ref::Builder<'_>) {
-    evidence.set_media_type("application/test-evidence");
-    digest(evidence.init_digest(), &"a".repeat(64));
+/// Evidence of one role: its media type and digest differ from the others'.
+fn evidence(mut evidence: execution_capnp::evidence_ref::Builder<'_>, role: char) {
+    evidence.set_media_type(format!("application/test-evidence-{role}"));
+    digest(evidence.init_digest(), &role.to_string().repeat(64));
 }
 
 pub fn spec_bytes() -> Vec<u8> {
@@ -161,9 +162,9 @@ pub fn grant_bytes_for(spec: &[u8], class: BackendClass) -> Vec<u8> {
     grant.set_expires_at_unix_ms(2_000);
     grant.set_replay_key("replay-transport");
     digest(grant.reborrow().init_run_spec_digest(), &spec_digest);
-    evidence(grant.reborrow().init_issuer_evidence());
-    evidence(grant.reborrow().init_workload_identity_evidence());
-    evidence(grant.reborrow().init_actor_provenance_evidence());
+    evidence(grant.reborrow().init_issuer_evidence(), '1');
+    evidence(grant.reborrow().init_workload_identity_evidence(), '2');
+    evidence(grant.reborrow().init_actor_provenance_evidence(), '3');
     digest(grant.reborrow().init_confinement_digest(), &"b".repeat(64));
     grant.set_backend_class(match class {
         BackendClass::Native => execution_capnp::BackendClass::Native,

@@ -372,6 +372,8 @@ pub fn status_json<B: crate::Backend>(
         output.set_run_id(&record.run_id);
         output.set_state(to_schema_state(record.state));
     } else {
+        // Set, though empty: the generated schema requires it.
+        output.set_run_id("");
         output.set_state(execution_capnp::RunState::Accepted);
     }
     encode_status(output_message)
@@ -482,6 +484,14 @@ pub fn collect_json<B: crate::Backend>(
         receipt.reborrow().init_confinement_digest(),
         &receipt_data.context.confinement_digest,
     )?;
+    set_evidence(
+        receipt.reborrow().init_workload_identity_evidence(),
+        &receipt_data.context.workload_identity_evidence,
+    )?;
+    set_evidence(
+        receipt.reborrow().init_actor_provenance_evidence(),
+        &receipt_data.context.actor_provenance_evidence,
+    )?;
     let mut backend = receipt.reborrow().init_backend();
     backend.set_backend_class(to_schema_backend(receipt_data.context.backend_class));
     backend.set_backend_id(&receipt_data.backend_id);
@@ -517,6 +527,9 @@ pub fn collect_json<B: crate::Backend>(
     for (index, root) in receipt_data.context.input_roots.iter().enumerate() {
         set_digest(roots.reborrow().get(index as u32), root)?;
     }
+    // A spec that declares an output is refused, so there is none to list; the
+    // generated schema requires both lists all the same.
+    receipt.reborrow().init_outputs(0);
     let mut usage = receipt.reborrow().init_usage();
     usage.set_wall_time_ms(
         receipt_data
@@ -548,6 +561,7 @@ pub fn collect_json<B: crate::Backend>(
             entry.set_bytes_from_target(summary.bytes_from_target);
         }
     }
+    output.init_outputs(0);
     encode_collect(output_message)
 }
 
@@ -683,6 +697,14 @@ fn to_schema_mechanism(mechanism: crate::CeilingMechanism) -> execution_capnp::C
         crate::CeilingMechanism::Hypervisor => execution_capnp::CeilingMechanism::Hypervisor,
         crate::CeilingMechanism::Cgroup => execution_capnp::CeilingMechanism::Cgroup,
     }
+}
+
+fn set_evidence(
+    mut builder: execution_capnp::evidence_ref::Builder<'_>,
+    evidence: &crate::EvidenceRef,
+) -> Result<(), ExecutionError> {
+    builder.set_media_type(&evidence.media_type);
+    set_digest(builder.init_digest(), &evidence.digest)
 }
 
 fn set_digest(

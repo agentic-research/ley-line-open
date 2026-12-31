@@ -47,3 +47,5 @@ proptest = "1.8"
 # every assertion to whitespace. Dev-only — the emitter itself builds
 # JSON text directly, keeping the runtime dep set at capnp + thiserror.
 serde_json = { workspace = true }
+# Runs the emitted JSON Schema against values at each integer's bounds.
+jsonschema = "0.33"

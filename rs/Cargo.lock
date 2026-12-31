@@ -5131,6 +5131,7 @@ dependencies = [
  "gix-merge",
  "hex",
  "ignore",
+ "jsonschema",
  "leyline-core",
  "leyline-fs",
  "leyline-hdc",
@@ -5370,6 +5371,7 @@ version = "0.33.1"
 dependencies = [
  "capnp",
  "indoc",
+ "jsonschema",
  "proptest",
  "serde_json",
  "thiserror 2.0.18",

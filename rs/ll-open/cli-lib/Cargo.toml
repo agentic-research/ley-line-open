@@ -177,6 +177,9 @@ tower = "0.5"
 # across the test suite, not just an inline SAFETY comment. Same
 # pattern the `leyline-sign` dev-deps introduced under cloister-da0f35.
 serial_test = "3"
+# Holds each execution/v1 tool's requests and replies to the schemas
+# `tools/list` gives (tests/execution_transport_parity.rs).
+jsonschema = "0.33"
 # Property tests of the proposal merge (bead ley-line-open-238c85).
 proptest = "1.8"
 

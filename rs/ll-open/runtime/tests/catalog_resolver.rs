@@ -2,17 +2,23 @@ use std::collections::BTreeMap;
 
 use leyline_runtime::{
     ArtifactIdentity, AuthorizedExecution, CatalogBuilder, CatalogResolver, CpuLimits, DigestRef,
-    ErrorCode, ExecutionResolver, MemoryLimits, ResourceLimits, SchemaIntent, WorkspaceGrant,
+    ErrorCode, EvidenceRef, ExecutionResolver, MemoryLimits, ResourceLimits, SchemaIntent, WorkspaceGrant,
     WorkspaceInput, WorkspaceOperation,
 };
 
 fn authorized() -> AuthorizedExecution {
+    let evidence = EvidenceRef {
+        media_type: "application/test-evidence".into(),
+        digest: "blake3-256:evidence".into(),
+    };
     AuthorizedExecution {
         run_id: "run-1".into(),
         grant_id: "grant-1".into(),
         replay_key: "replay-1".into(),
         spec_digest: "blake3-256:spec".into(),
         grant_digest: "blake3-256:grant".into(),
+        workload_identity_evidence: evidence.clone(),
+        actor_provenance_evidence: evidence,
         confinement_digest: "blake3-256:confinement".into(),
         // Committed by digest alone — this exercises the resolver, not the
         // grant reader that verifies a carried document against its digest.

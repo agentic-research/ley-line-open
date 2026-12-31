@@ -53,6 +53,7 @@
 // No map-keyed serialization anywhere, so key order is stable across
 // runs by construction.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::error::{Result, SchemaBridgeError};
@@ -118,6 +119,31 @@ pub(crate) fn render_definitions(schema: &Schema) -> Result<Vec<String>> {
         defs.push(render_const_def(c)?);
     }
     Ok(defs)
+}
+
+/// The `$defs` entries a schema of struct `root` needs and no others: `root`
+/// itself and every enum and struct its fields or union variants reach, in
+/// the order [`render_definitions`] writes them.
+pub(crate) fn render_reachable_definitions(schema: &Schema, root: &str) -> Vec<String> {
+    let mut reached = BTreeSet::from([root]);
+    let mut unread = vec![root];
+    while let Some(s) = unread.pop().map(|name| schema.find_struct(name)) {
+        let Some(s) = s else { continue };
+        let variants = s.union.iter().flat_map(|u| &u.variants).map(|v| &v.ty);
+        for ty in s.fields.iter().map(|f| &f.ty).chain(variants) {
+            if let Some(name) = ty.reference()
+                && reached.insert(name)
+            {
+                unread.push(name);
+            }
+        }
+    }
+    let enums = schema.enums.iter().filter(|e| reached.contains(&*e.name));
+    let structs = schema.structs.iter().filter(|s| reached.contains(&*s.name));
+    enums
+        .map(render_enum_def)
+        .chain(structs.map(render_struct_def))
+        .collect()
 }
 
 // `"Tier": { "type": "string", "enum": ["hypervisor", "cluster"] }` —
@@ -302,7 +328,7 @@ fn render_type(t: &FieldType) -> String {
 // pub(crate) so the tool-definitions emitter shares one type mapping.
 pub(crate) fn type_schema_pairs(t: &FieldType) -> String {
     match t {
-        FieldType::Scalar(s) => scalar_pairs(*s).to_owned(),
+        FieldType::Scalar(s) => scalar_pairs(*s),
         // Struct and enum refs both resolve within this document —
         // schema-bridge only processes one capnp file per invocation,
         // so every referent has a $defs entry (the parser fails on
@@ -343,27 +369,34 @@ pub(crate) fn render_property(field: &StructField) -> String {
     format!("{{ {inner} }}")
 }
 
-fn scalar_pairs(s: ScalarType) -> &'static str {
+fn scalar_pairs(s: ScalarType) -> String {
+    // Every integer carries its width's exact range.
+    let integer = s
+        .integer_range()
+        .map(|(min, max)| format!(r#""type": "integer", "minimum": {min}, "maximum": {max}"#));
     match s {
+        // capnp's JSON encoding writes a 64-bit integer as its decimal
+        // string, since a reader that parses numbers as doubles loses
+        // precision past 2^53, and reads either form. A pattern cannot say
+        // where the range ends within the last digit, so the decoder does.
+        ScalarType::Int64 | ScalarType::UInt64 => {
+            let decimal = if s == ScalarType::Int64 {
+                "0|-?[1-9][0-9]{0,18}"
+            } else {
+                "0|[1-9][0-9]{0,19}"
+            };
+            format!(
+                r#""oneOf": [{{ {} }}, {{ "type": "string", "pattern": "^({decimal})$" }}]"#,
+                integer.expect("an integer type")
+            )
+        }
         // Bare Void fields (outside unions) are `null` in capnp's
         // JSON encoding, same as Void union payloads.
-        ScalarType::Void => r#""type": "null""#,
-        ScalarType::Bool => r#""type": "boolean""#,
-        // All signed widths collapse to `integer` — same collapse the
-        // zod emitter makes (`z.number().int()`); the capnp schema
-        // remains the authority on width. 64-bit values above 2^53
-        // lose precision in any JSON number pipeline; that constraint
-        // is capnp-JSON's, not this emitter's.
-        ScalarType::Int8 | ScalarType::Int16 | ScalarType::Int32 | ScalarType::Int64 => {
-            r#""type": "integer""#
-        }
-        // Unsigned adds `minimum: 0`, mirroring zod's `.nonnegative()`.
-        ScalarType::UInt8 | ScalarType::UInt16 | ScalarType::UInt32 | ScalarType::UInt64 => {
-            r#""type": "integer", "minimum": 0"#
-        }
-        ScalarType::Float32 | ScalarType::Float64 => r#""type": "number""#,
-        ScalarType::Text => r#""type": "string""#,
-        ScalarType::Data => r#""type": "string", "contentEncoding": "base64""#,
+        ScalarType::Void => r#""type": "null""#.to_owned(),
+        ScalarType::Bool => r#""type": "boolean""#.to_owned(),
+        ScalarType::Text => r#""type": "string""#.to_owned(),
+        ScalarType::Data => r#""type": "string", "contentEncoding": "base64""#.to_owned(),
+        _ => integer.unwrap_or_else(|| r#""type": "number""#.to_owned()),
     }
 }
 

@@ -82,10 +82,11 @@ pub struct Struct {
 }
 
 // Lowered `$Op` annotation (`_traits.capnp` `OpInfo`). The
-// tool-definitions emitter uses `name` (verbatim MCP tool name) and
+// tool-definitions emitter uses `name` (verbatim MCP tool name),
 // `input` (the struct whose schema is the `inputSchema`; empty ⇒ the
-// annotated struct itself). `output`/`errors` are carried for future
-// RPC-scaffolding targets and are not consumed by any emitter today.
+// annotated struct itself) and `output` (the struct whose schema is the
+// `outputSchema`; empty ⇒ the tool declares none). `errors` is carried for
+// future RPC-scaffolding targets and is not consumed by any emitter today.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpInfo {
     pub name: String,
@@ -162,14 +163,15 @@ pub enum FieldType {
 }
 
 impl FieldType {
-    /// Whether JSON Schema renders this field with a `$ref`, including refs
-    /// nested below lists or maps. MCP tool inputs carrying such a field need
-    /// a local `$defs` graph to remain self-contained.
-    pub(crate) fn has_reference(&self) -> bool {
+    /// The definition JSON Schema renders this field with a `$ref` to, if
+    /// any, including a ref nested below lists or maps. MCP tool schemas
+    /// carrying such a field need a local `$defs` graph to remain
+    /// self-contained.
+    pub(crate) fn reference(&self) -> Option<&str> {
         match self {
-            Self::StructRef(_) | Self::EnumRef(_) => true,
-            Self::List(inner) | Self::Map(inner) => inner.has_reference(),
-            Self::Scalar(_) => false,
+            Self::StructRef(name) | Self::EnumRef(name) => Some(name),
+            Self::List(inner) | Self::Map(inner) => inner.reference(),
+            Self::Scalar(_) => None,
         }
     }
 }
@@ -225,4 +227,24 @@ pub enum ScalarType {
     Float64,
     Text,
     Data,
+}
+
+impl ScalarType {
+    /// The least and greatest value of an integer type, `None` for the
+    /// others. `i128` holds every width's bounds exactly.
+    pub(crate) fn integer_range(self) -> Option<(i128, i128)> {
+        Some(match self {
+            Self::Int8 => (i8::MIN.into(), i8::MAX.into()),
+            Self::Int16 => (i16::MIN.into(), i16::MAX.into()),
+            Self::Int32 => (i32::MIN.into(), i32::MAX.into()),
+            Self::Int64 => (i64::MIN.into(), i64::MAX.into()),
+            Self::UInt8 => (0, u8::MAX.into()),
+            Self::UInt16 => (0, u16::MAX.into()),
+            Self::UInt32 => (0, u32::MAX.into()),
+            Self::UInt64 => (0, u64::MAX.into()),
+            Self::Void | Self::Bool | Self::Float32 | Self::Float64 | Self::Text | Self::Data => {
+                return None;
+            }
+        })
+    }
 }

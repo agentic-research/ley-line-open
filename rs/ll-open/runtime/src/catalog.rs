@@ -278,12 +278,18 @@ mod tests {
             }}]}}"#,
             "a".repeat(64)
         );
+        let evidence = crate::EvidenceRef {
+            media_type: "application/test-evidence".into(),
+            digest: "blake3-256:evidence".into(),
+        };
         let authorized = AuthorizedExecution {
             run_id: "run-1".into(),
             grant_id: "grant-1".into(),
             replay_key: "replay-1".into(),
             spec_digest: "blake3-256:spec".into(),
             grant_digest: "blake3-256:grant".into(),
+            workload_identity_evidence: evidence.clone(),
+            actor_provenance_evidence: evidence,
             confinement_digest: "blake3-256:confinement".into(),
             // The issuer committed by digest alone. Distinct from carrying a
             // document that disagrees with it — that is refused at

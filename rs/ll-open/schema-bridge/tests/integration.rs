@@ -296,7 +296,7 @@ fn list_of_lists_recurses() {
     // The TS form `readonly readonly T[][]` reads `ReadonlyArray<ReadonlyArray<T>>`
     // which is the correct nesting. Per cloister-818f2b.
     assert!(
-        emitted.contains("rows: z.array(z.array(z.number().int()).readonly()).readonly()"),
+        emitted.contains("rows: z.array(z.array(z.number().int().min(-2147483648).max(2147483647)).readonly()).readonly()"),
         "emit:\n{emitted}"
     );
     assert!(
@@ -2165,12 +2165,12 @@ fn jsonschema_struct_scalars_golden() {
               "type": "object",
               "properties": {
                 "title": { "type": "string" },
-                "priority": { "type": "integer" },
-                "epoch": { "type": "integer" },
+                "priority": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 },
+                "epoch": { "oneOf": [{ "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807 }, { "type": "string", "pattern": "^(0|-?[1-9][0-9]{0,18})$" }] },
                 "force": { "type": "boolean" },
                 "weight": { "type": "number" },
                 "payload": { "type": "string", "contentEncoding": "base64" },
-                "limit": { "type": "integer", "minimum": 0 }
+                "limit": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
               },
               "required": ["title", "priority", "epoch", "force", "weight", "payload", "limit"],
               "additionalProperties": false
@@ -2292,7 +2292,7 @@ fn jsonschema_list_emits_array_and_recurses() {
     );
     assert!(
         emitted.contains(
-            r#""rows": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } }"#
+            r#""rows": { "type": "array", "items": { "type": "array", "items": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 } } }"#
         ),
         "emit:\n{emitted}"
     );
@@ -2949,6 +2949,8 @@ fn expected_property(spec: &FieldSpec) -> serde_json::Value {
         }
         "integer" => {
             p.insert("type".into(), json!("integer"));
+            p.insert("minimum".into(), json!(i32::MIN));
+            p.insert("maximum".into(), json!(i32::MAX));
         }
         "boolean" => {
             p.insert("type".into(), json!("boolean"));

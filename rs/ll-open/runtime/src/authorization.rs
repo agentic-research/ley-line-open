@@ -447,7 +447,8 @@ impl<S: EvidenceStore> EvidenceVerifier for CasDsseEvidenceVerifier<S> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EvidenceRef {
     pub media_type: String,
     pub digest: String,
@@ -528,6 +529,10 @@ pub struct AuthorizedExecution {
     pub replay_key: String,
     pub spec_digest: String,
     pub grant_digest: String,
+    /// The grant's evidence of the workload's identity and of the actor
+    /// behind it, as the verifier accepted them.
+    pub workload_identity_evidence: EvidenceRef,
+    pub actor_provenance_evidence: EvidenceRef,
     pub confinement_digest: String,
     /// The confinement/v1 document `confinement_digest` was taken over, when
     /// the issuer carried it.
@@ -665,13 +670,13 @@ pub fn authorize_with_verifier(
         &binding,
         verifier,
     )?;
-    validate_evidence(
+    let workload_identity_evidence = validate_evidence(
         grant.get_workload_identity_evidence(),
         EvidenceField::WorkloadIdentity,
         &binding,
         verifier,
     )?;
-    validate_evidence(
+    let actor_provenance_evidence = validate_evidence(
         grant.get_actor_provenance_evidence(),
         EvidenceField::ActorProvenance,
         &binding,
@@ -770,6 +775,8 @@ pub fn authorize_with_verifier(
         replay_key,
         spec_digest,
         grant_digest,
+        workload_identity_evidence,
+        actor_provenance_evidence,
         confinement_digest,
         confinement_manifest,
         connections,
@@ -1086,7 +1093,7 @@ fn validate_evidence(
     field: EvidenceField,
     binding: &EvidenceBinding,
     verifier: &dyn EvidenceVerifier,
-) -> Result<(), ExecutionError> {
+) -> Result<EvidenceRef, ExecutionError> {
     let evidence =
         value.map_err(|error| ExecutionError::invalid(format!("invalid {field}: {error}")))?;
     let media_type = nonempty(
@@ -1094,8 +1101,9 @@ fn validate_evidence(
         field.as_str(),
     )?;
     let digest = read_digest(evidence.get_digest(), &format!("{field}.digest"))?;
-    verifier.verify(field, binding, &EvidenceRef { media_type, digest })?;
-    Ok(())
+    let evidence = EvidenceRef { media_type, digest };
+    verifier.verify(field, binding, &evidence)?;
+    Ok(evidence)
 }
 
 fn read_intent(

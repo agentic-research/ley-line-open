@@ -744,6 +744,8 @@ pub struct ReceiptContext {
     pub run_spec_digest: String,
     pub run_grant_digest: String,
     pub confinement_digest: String,
+    pub workload_identity_evidence: crate::EvidenceRef,
+    pub actor_provenance_evidence: crate::EvidenceRef,
     pub backend_class: BackendClass,
     pub input_roots: Vec<String>,
 }

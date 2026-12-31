@@ -552,7 +552,10 @@ SHA-256 in the release's `SHA256SUMS`:
 | `execution.tools.json` | The MCP tool definitions `capnpc-schema-bridge-tooldefs` emits from `execution.capnp`. |
 
 `execution.tools.json` is a projection: JSON Schema for the eight
-`llo_execution_*` payloads. A consumer that wants its own types for `RunSpec`,
+`llo_execution_*` payloads, each tool's request in `inputSchema` and its reply
+in `outputSchema`. Both are closed. The daemon writes a 64-bit integer as a
+decimal string (`"startedAtUnixMs": "1785542400000"`) and reads a string or a
+number, and the schemas admit both. A consumer that wants its own types for `RunSpec`,
 `RunGrant` and `RunReceipt` compiles the schema assets instead. The traits file
 ships as `traits.capnp`, without its leading underscore, and
 `execution.capnp` imports it as `../../_traits.capnp`, so lay the two out

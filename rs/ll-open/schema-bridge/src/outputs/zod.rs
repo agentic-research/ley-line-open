@@ -408,7 +408,7 @@ fn capnp_implicit_default(t: &FieldType, schema: &Schema) -> Option<String> {
 
 fn render_zod_type(t: &FieldType) -> String {
     match t {
-        FieldType::Scalar(s) => render_zod_scalar(*s).to_owned(),
+        FieldType::Scalar(s) => render_zod_scalar(*s),
         FieldType::StructRef(name) => format!("{name}Schema"),
         FieldType::EnumRef(name) => format!("{name}Schema"),
         // `z.array(T).readonly()` emits a schema whose inferred output
@@ -429,20 +429,35 @@ fn render_zod_type(t: &FieldType) -> String {
     }
 }
 
-fn render_zod_scalar(s: ScalarType) -> &'static str {
-    match s {
+// Every integer is bounded by its width: capnp cannot hold a UInt16 of 70000,
+// so a document that carries one is refused where it is read. A 64-bit field
+// reaches past what a JavaScript number holds exactly, so its bound is zod's
+// own: `.int()` refuses a value outside +/-(2^53 - 1), which JSON.parse may
+// already have rounded.
+fn render_zod_scalar(s: ScalarType) -> String {
+    let fixed = match s {
         ScalarType::Void => "z.void()",
         ScalarType::Bool => "z.boolean()",
-        ScalarType::Int8 | ScalarType::Int16 | ScalarType::Int32 | ScalarType::Int64 => {
-            "z.number().int()"
-        }
-        ScalarType::UInt8 | ScalarType::UInt16 | ScalarType::UInt32 | ScalarType::UInt64 => {
-            "z.number().int().nonnegative()"
-        }
         ScalarType::Float32 | ScalarType::Float64 => "z.number()",
         ScalarType::Text => "z.string()",
         ScalarType::Data => "z.instanceof(Uint8Array)",
-    }
+        ScalarType::Int64 => "z.number().int()",
+        ScalarType::UInt64 => "z.number().int().nonnegative()",
+        ScalarType::Int8
+        | ScalarType::Int16
+        | ScalarType::Int32
+        | ScalarType::UInt8
+        | ScalarType::UInt16
+        | ScalarType::UInt32 => {
+            let (min, max) = s.integer_range().expect("an integer type");
+            return if min == 0 {
+                format!("z.number().int().nonnegative().max({max})")
+            } else {
+                format!("z.number().int().min({min}).max({max})")
+            };
+        }
+    };
+    fixed.to_owned()
 }
 
 fn render_ts_type(t: &FieldType) -> String {

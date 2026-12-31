@@ -1,0 +1,11 @@
+{
+  "description": "Each integer width of integers.capnp at both its bounds and one past each. tests/integer_bounds.rs holds the JSON Schema output to it, and tools/zod_typecheck.sh the zod output. A 64-bit field's cases are in those two readers: JSON Schema writes its exact range, and zod refuses what a JavaScript number does not hold exactly.",
+  "fields": {
+    "i8": { "min": -128, "max": 127 },
+    "i16": { "min": -32768, "max": 32767 },
+    "i32": { "min": -2147483648, "max": 2147483647 },
+    "u8": { "min": 0, "max": 255 },
+    "u16": { "min": 0, "max": 65535 },
+    "u32": { "min": 0, "max": 4294967295 }
+  }
+}

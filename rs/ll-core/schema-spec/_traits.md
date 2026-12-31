@@ -62,13 +62,21 @@ What each schema-bridge emitter does with the field and op traits:
 | `$Map` | object with `additionalProperties` | object with `additionalProperties` | `z.record(...)`, `Readonly<Record<string, T>>` | `map[string]T` |
 | `$Position` | dropped | `"x-leyline-cli-position": n` on the input property | dropped | dropped |
 | `$ValueName` | dropped | `"x-leyline-cli-value-name": "text"` on the input property | dropped | dropped |
+| `OpInfo.output` | — | `outputSchema` on the tool, and `additionalProperties: false` on its `inputSchema`; neither when empty | — | — |
 | `OpInfo.tags` | — | `_meta["leyline.dev/cliTags"]` on the tool, omitted when empty | — | — |
 
 Two fields of one struct claiming the same `$Position` are refused.
 The `tooldefs` emitter turns each `$Op` struct into an MCP `tools/list`
 entry `{name, description, inputSchema}`, using `$Op.name` as the tool
 name and the struct's `$Doc` as the tool description
-(ley-line-open-beb8bb).
+(ley-line-open-beb8bb). An op that names its `output` also gets an
+`outputSchema`: a `$ref` to that struct, with the definitions it reaches. MCP
+then requires the server to answer with `structuredContent` that conforms to
+it. Such an op's `inputSchema` is closed, so an argument it does not declare
+is refused by a client that validates.
+
+`schema-bridge`'s `tests/trait_outputs.rs` holds this table's source,
+`_traits.capnp`'s comments, to what the emitters write.
 
 ## §3 Worked examples
 

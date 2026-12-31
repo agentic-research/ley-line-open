@@ -5,7 +5,33 @@
     "inputSchema": {
       "type": "object",
       "properties": {},
-      "required": []
+      "required": [],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "$ref": "#/$defs/CapabilitiesOutput",
+      "$defs": {
+    "CapabilityDescriptor": {
+      "type": "object",
+      "description": "One supported execution interface or backend class.",
+      "properties": {
+        "name": { "type": "string", "description": "Stable interface or backend identifier." },
+        "version": { "type": "string", "description": "Implementation or contract version." }
+      },
+      "required": ["name", "version"],
+      "additionalProperties": false
+    },
+    "CapabilitiesOutput": {
+      "type": "object",
+      "description": "Read-only execution capability discovery result.",
+      "properties": {
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/CapabilityDescriptor" }, "description": "Supported interfaces and backend classes." }
+      },
+      "required": ["capabilities"],
+      "additionalProperties": false
+    }
+      }
     }
   },
   {
@@ -16,7 +42,28 @@
       "properties": {
         "runId": { "type": "string", "description": "Optional run to inspect; empty means substrate status." }
       },
-      "required": []
+      "required": [],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "$ref": "#/$defs/StatusOutput",
+      "$defs": {
+    "RunState": { "type": "string", "description": "Append-only execution lifecycle state.", "enum": ["accepted", "provisioning", "ready", "running", "succeeded", "failed", "cancelled", "cleaning", "cleaned"] },
+    "StatusOutput": {
+      "type": "object",
+      "description": "Read-only substrate or run status.",
+      "properties": {
+        "provisioned": { "type": "boolean", "description": "Whether the selected backend is explicitly provisioned." },
+        "backend": { "type": "string", "description": "Selected backend implementation identifier; empty when unavailable." },
+        "runId": { "type": "string", "description": "Run identifier; empty for substrate status." },
+        "state": { "$ref": "#/$defs/RunState", "description": "Current state; accepted is the neutral value for substrate-only status." },
+        "lastEvent": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Latest observed event sequence; zero when no run was selected." }
+      },
+      "required": ["provisioned", "backend", "runId", "state", "lastEvent"],
+      "additionalProperties": false
+    }
+      }
     }
   },
   {
@@ -89,7 +136,7 @@
       "type": "object",
       "description": "OCI linux.resources.memory, the subset LLO enforces.",
       "properties": {
-        "limit": { "type": "integer", "minimum": 0, "description": "OCI memory.limit: maximum memory in bytes; zero means no ceiling." }
+        "limit": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "OCI memory.limit: maximum memory in bytes; zero means no ceiling." }
       },
       "required": ["limit"],
       "additionalProperties": false
@@ -98,8 +145,8 @@
       "type": "object",
       "description": "OCI linux.resources.cpu bandwidth: at most quota microseconds of CPU per period.",
       "properties": {
-        "quota": { "type": "integer", "minimum": 0, "description": "OCI cpu.quota: CPU microseconds allowed per period; zero means no ceiling." },
-        "period": { "type": "integer", "minimum": 0, "description": "OCI cpu.period in microseconds; zero means the cgroup v2 default, 100000. Nonzero without a quota is refused." }
+        "quota": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "OCI cpu.quota: CPU microseconds allowed per period; zero means no ceiling." },
+        "period": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "OCI cpu.period in microseconds; zero means the cgroup v2 default, 100000. Nonzero without a quota is refused." }
       },
       "required": ["quota", "period"],
       "additionalProperties": false
@@ -108,7 +155,7 @@
       "type": "object",
       "description": "OCI linux.resources.pids.",
       "properties": {
-        "limit": { "type": "integer", "minimum": 0, "description": "OCI pids.limit: maximum tasks in the run's process tree; zero means no ceiling." }
+        "limit": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "OCI pids.limit: maximum tasks in the run's process tree; zero means no ceiling." }
       },
       "required": ["limit"],
       "additionalProperties": false
@@ -117,8 +164,8 @@
       "type": "object",
       "description": "Resolved or requested resource ceilings: OCI linux.resources memory, cpu and pids, plus the LLO-only wall clock and output size. A ceiling the selected tier cannot enforce is refused by name, never accepted silently.",
       "properties": {
-        "wallTimeMs": { "type": "integer", "minimum": 0, "description": "Maximum wall-clock runtime in milliseconds; zero means no ceiling requested. LLO-only: OCI does not model it." },
-        "outputBytes": { "type": "integer", "minimum": 0, "description": "Maximum collected output bytes; zero means no ceiling. LLO-only. Ordinal 1 is deliberate: an old-shape message's memoryBytes decodes here and is refused." },
+        "wallTimeMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Maximum wall-clock runtime in milliseconds; zero means no ceiling requested. LLO-only: OCI does not model it." },
+        "outputBytes": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Maximum collected output bytes; zero means no ceiling. LLO-only. Ordinal 1 is deliberate: an old-shape message's memoryBytes decodes here and is refused." },
         "memory": { "$ref": "#/$defs/MemoryLimits", "description": "OCI linux.resources.memory." },
         "cpu": { "$ref": "#/$defs/CpuLimits", "description": "OCI linux.resources.cpu quota and period." },
         "pids": { "$ref": "#/$defs/PidsLimits", "description": "OCI linux.resources.pids." }
@@ -142,7 +189,7 @@
       "properties": {
         "name": { "type": "string", "description": "RunSpec workspace name this grant resolves." },
         "graphRoot": { "$ref": "#/$defs/DigestRef", "description": "Authorized input Graph root." },
-        "expectedGeneration": { "type": "integer", "minimum": 0, "description": "Optimistic-concurrency generation for mutation." },
+        "expectedGeneration": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Optimistic-concurrency generation for mutation." },
         "operations": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceOperation" }, "description": "Exact operations permitted on this workspace." },
         "writeScope": { "type": "array", "items": { "type": "string" }, "description": "Paths the run may write, create, rename or delete, relative to the workspace root: an exact file path, or a directory prefix ending in '/'. The single entry '/' is the whole workspace. Present and non-empty exactly when operations include mutate or commit, and otherwise omitted: an explicit empty list is refused, so no scope has one encoding. Reads stay governed by graphRoot. A daemon that enforces it advertises cloister/execution/v1/workspace-write-scope." }
       },
@@ -205,7 +252,7 @@
       "properties": {
         "grantId": { "type": "string", "description": "Issuer-unique grant identifier." },
         "issuerEvidence": { "$ref": "#/$defs/EvidenceRef", "description": "Verified issuer/signature evidence. Must be bound to this run — see the evidence-binding rule in README.md." },
-        "expiresAtUnixMs": { "type": "integer", "minimum": 0, "description": "Absolute expiry in Unix milliseconds." },
+        "expiresAtUnixMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Absolute expiry in Unix milliseconds." },
         "replayKey": { "type": "string", "description": "Idempotency and replay-protection key." },
         "runSpecDigest": { "$ref": "#/$defs/DigestRef", "description": "Digest of the authorized RunSpec." },
         "workloadIdentityEvidence": { "$ref": "#/$defs/EvidenceRef", "description": "Verified Interlace/WIMSE workload identity evidence. Must be bound to this run — see the evidence-binding rule in README.md." },
@@ -241,10 +288,10 @@
       "type": "object",
       "description": "One append-only lifecycle event.",
       "properties": {
-        "sequence": { "type": "integer", "minimum": 0, "description": "Monotonic per-run event sequence." },
+        "sequence": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Monotonic per-run event sequence." },
         "runId": { "type": "string", "description": "Run identifier." },
         "state": { "$ref": "#/$defs/RunState", "description": "Lifecycle state after this event." },
-        "timestampMs": { "type": "integer", "minimum": 0, "description": "Substrate-observed Unix timestamp in milliseconds." },
+        "timestampMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Substrate-observed Unix timestamp in milliseconds." },
         "detailDigest": { "$ref": "#/$defs/DigestRef", "description": "Optional event detail digest; empty digest means absent." }
       },
       "required": ["sequence", "runId", "state", "timestampMs"],
@@ -264,10 +311,10 @@
       "type": "object",
       "description": "Terminal resource accounting.",
       "properties": {
-        "wallTimeMs": { "type": "integer", "minimum": 0, "description": "Observed wall-clock runtime." },
-        "cpuMillis": { "type": "integer", "minimum": 0, "description": "Observed cumulative CPU time." },
-        "peakMemory": { "type": "integer", "minimum": 0, "description": "Observed peak memory bytes." },
-        "outputBytes": { "type": "integer", "minimum": 0, "description": "Collected output bytes." }
+        "wallTimeMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Observed wall-clock runtime." },
+        "cpuMillis": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Observed cumulative CPU time." },
+        "peakMemory": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Observed peak memory bytes." },
+        "outputBytes": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Collected output bytes." }
       },
       "required": ["wallTimeMs", "cpuMillis", "peakMemory", "outputBytes"],
       "additionalProperties": false
@@ -303,13 +350,13 @@
       "properties": {
         "name": { "type": "string", "description": "The connection's name." },
         "target": { "type": "string", "description": "The literal dialed: `127.0.0.1:30080`, or `[::1]:30080` for IPv6." },
-        "accepted": { "type": "integer", "minimum": 0, "description": "Connections accepted on this run's endpoint from this run's peer." },
-        "dialed": { "type": "integer", "minimum": 0, "description": "Of those, the ones whose upstream dial succeeded." },
-        "refused": { "type": "integer", "minimum": 0, "description": "Of those, the ones closed without an upstream (hold expired, dial error, connection cap)." },
-        "foreignPeers": { "type": "integer", "minimum": 0, "description": "Connections closed at accept because the peer was not this run's; not counted in accepted." },
+        "accepted": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Connections accepted on this run's endpoint from this run's peer." },
+        "dialed": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Of those, the ones whose upstream dial succeeded." },
+        "refused": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Of those, the ones closed without an upstream (hold expired, dial error, connection cap)." },
+        "foreignPeers": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Connections closed at accept because the peer was not this run's; not counted in accepted." },
         "complete": { "type": "boolean", "description": "True when every accepted connection has a final record, so accepted = dialed + refused; false (the broker crashed) makes every count a lower bound." },
-        "bytesToTarget": { "type": "integer", "minimum": 0, "description": "Bytes copied from the workload to the target." },
-        "bytesFromTarget": { "type": "integer", "minimum": 0, "description": "Bytes copied from the target to the workload." }
+        "bytesToTarget": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Bytes copied from the workload to the target." },
+        "bytesFromTarget": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Bytes copied from the target to the workload." }
       },
       "required": ["name", "target", "accepted", "dialed", "refused", "foreignPeers", "complete", "bytesToTarget", "bytesFromTarget"],
       "additionalProperties": false
@@ -331,8 +378,8 @@
         "inputRoots": { "type": "array", "items": { "$ref": "#/$defs/DigestRef" }, "description": "Content roots materialized for the run: the rootfs first, then each granted workspace's graph root in grant order." },
         "outputs": { "type": "array", "items": { "$ref": "#/$defs/ArtifactResult" }, "description": "Declared collected outputs only." },
         "usage": { "$ref": "#/$defs/ResourceUsage", "description": "Terminal resource accounting." },
-        "startedAtUnixMs": { "type": "integer", "minimum": 0, "description": "Substrate-observed start time." },
-        "completedAtUnixMs": { "type": "integer", "minimum": 0, "description": "Substrate-observed terminal time." },
+        "startedAtUnixMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Substrate-observed start time." },
+        "completedAtUnixMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Substrate-observed terminal time." },
         "connectionsDigest": { "$ref": "#/$defs/DigestRef", "description": "The connectionsDigest of the document the run's broker attested in its ready report; absent for a run without connections." },
         "connections": { "type": "array", "items": { "$ref": "#/$defs/ConnectionOutcome" }, "description": "One outcome per declared connection, in document order; absent for a run without connections." }
       },
@@ -394,7 +441,7 @@
         "backend": { "type": "string", "description": "Selected backend implementation identifier; empty when unavailable." },
         "runId": { "type": "string", "description": "Run identifier; empty for substrate status." },
         "state": { "$ref": "#/$defs/RunState", "description": "Current state; accepted is the neutral value for substrate-only status." },
-        "lastEvent": { "type": "integer", "minimum": 0, "description": "Latest observed event sequence; zero when no run was selected." }
+        "lastEvent": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Latest observed event sequence; zero when no run was selected." }
       },
       "required": ["provisioned", "backend", "runId", "state", "lastEvent"],
       "additionalProperties": false
@@ -445,7 +492,7 @@
       "description": "Read one run and its append-only events.",
       "properties": {
         "runId": { "type": "string", "description": "Run identifier." },
-        "afterSequence": { "type": "integer", "minimum": 0, "description": "Return events strictly after this sequence." }
+        "afterSequence": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Return events strictly after this sequence." }
       },
       "required": ["runId"],
       "additionalProperties": false
@@ -521,7 +568,25 @@
       "additionalProperties": false
     }
       },
-      "required": ["backendClass", "idempotencyKey"]
+      "required": ["backendClass", "idempotencyKey"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "$ref": "#/$defs/ProvisionOutput",
+      "$defs": {
+    "ProvisionOutput": {
+      "type": "object",
+      "description": "Provisioning result.",
+      "properties": {
+        "provisioned": { "type": "boolean", "description": "True when the backend is ready." },
+        "backendId": { "type": "string", "description": "Selected backend implementation identifier." },
+        "casRoot": { "type": "string", "description": "Absolute host path of the content-addressed rootfs store the provider serves, after provisioning made it exist (on macOS, on a case-sensitive volume it attached); empty when the provider does not report one." }
+      },
+      "required": ["provisioned", "backendId", "casRoot"],
+      "additionalProperties": false
+    }
+      }
     }
   },
   {
@@ -594,7 +659,7 @@
       "type": "object",
       "description": "OCI linux.resources.memory, the subset LLO enforces.",
       "properties": {
-        "limit": { "type": "integer", "minimum": 0, "description": "OCI memory.limit: maximum memory in bytes; zero means no ceiling." }
+        "limit": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "OCI memory.limit: maximum memory in bytes; zero means no ceiling." }
       },
       "required": ["limit"],
       "additionalProperties": false
@@ -603,8 +668,8 @@
       "type": "object",
       "description": "OCI linux.resources.cpu bandwidth: at most quota microseconds of CPU per period.",
       "properties": {
-        "quota": { "type": "integer", "minimum": 0, "description": "OCI cpu.quota: CPU microseconds allowed per period; zero means no ceiling." },
-        "period": { "type": "integer", "minimum": 0, "description": "OCI cpu.period in microseconds; zero means the cgroup v2 default, 100000. Nonzero without a quota is refused." }
+        "quota": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "OCI cpu.quota: CPU microseconds allowed per period; zero means no ceiling." },
+        "period": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "OCI cpu.period in microseconds; zero means the cgroup v2 default, 100000. Nonzero without a quota is refused." }
       },
       "required": ["quota", "period"],
       "additionalProperties": false
@@ -613,7 +678,7 @@
       "type": "object",
       "description": "OCI linux.resources.pids.",
       "properties": {
-        "limit": { "type": "integer", "minimum": 0, "description": "OCI pids.limit: maximum tasks in the run's process tree; zero means no ceiling." }
+        "limit": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "OCI pids.limit: maximum tasks in the run's process tree; zero means no ceiling." }
       },
       "required": ["limit"],
       "additionalProperties": false
@@ -622,8 +687,8 @@
       "type": "object",
       "description": "Resolved or requested resource ceilings: OCI linux.resources memory, cpu and pids, plus the LLO-only wall clock and output size. A ceiling the selected tier cannot enforce is refused by name, never accepted silently.",
       "properties": {
-        "wallTimeMs": { "type": "integer", "minimum": 0, "description": "Maximum wall-clock runtime in milliseconds; zero means no ceiling requested. LLO-only: OCI does not model it." },
-        "outputBytes": { "type": "integer", "minimum": 0, "description": "Maximum collected output bytes; zero means no ceiling. LLO-only. Ordinal 1 is deliberate: an old-shape message's memoryBytes decodes here and is refused." },
+        "wallTimeMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Maximum wall-clock runtime in milliseconds; zero means no ceiling requested. LLO-only: OCI does not model it." },
+        "outputBytes": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Maximum collected output bytes; zero means no ceiling. LLO-only. Ordinal 1 is deliberate: an old-shape message's memoryBytes decodes here and is refused." },
         "memory": { "$ref": "#/$defs/MemoryLimits", "description": "OCI linux.resources.memory." },
         "cpu": { "$ref": "#/$defs/CpuLimits", "description": "OCI linux.resources.cpu quota and period." },
         "pids": { "$ref": "#/$defs/PidsLimits", "description": "OCI linux.resources.pids." }
@@ -647,7 +712,7 @@
       "properties": {
         "name": { "type": "string", "description": "RunSpec workspace name this grant resolves." },
         "graphRoot": { "$ref": "#/$defs/DigestRef", "description": "Authorized input Graph root." },
-        "expectedGeneration": { "type": "integer", "minimum": 0, "description": "Optimistic-concurrency generation for mutation." },
+        "expectedGeneration": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Optimistic-concurrency generation for mutation." },
         "operations": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceOperation" }, "description": "Exact operations permitted on this workspace." },
         "writeScope": { "type": "array", "items": { "type": "string" }, "description": "Paths the run may write, create, rename or delete, relative to the workspace root: an exact file path, or a directory prefix ending in '/'. The single entry '/' is the whole workspace. Present and non-empty exactly when operations include mutate or commit, and otherwise omitted: an explicit empty list is refused, so no scope has one encoding. Reads stay governed by graphRoot. A daemon that enforces it advertises cloister/execution/v1/workspace-write-scope." }
       },
@@ -710,7 +775,7 @@
       "properties": {
         "grantId": { "type": "string", "description": "Issuer-unique grant identifier." },
         "issuerEvidence": { "$ref": "#/$defs/EvidenceRef", "description": "Verified issuer/signature evidence. Must be bound to this run — see the evidence-binding rule in README.md." },
-        "expiresAtUnixMs": { "type": "integer", "minimum": 0, "description": "Absolute expiry in Unix milliseconds." },
+        "expiresAtUnixMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Absolute expiry in Unix milliseconds." },
         "replayKey": { "type": "string", "description": "Idempotency and replay-protection key." },
         "runSpecDigest": { "$ref": "#/$defs/DigestRef", "description": "Digest of the authorized RunSpec." },
         "workloadIdentityEvidence": { "$ref": "#/$defs/EvidenceRef", "description": "Verified Interlace/WIMSE workload identity evidence. Must be bound to this run — see the evidence-binding rule in README.md." },
@@ -746,10 +811,10 @@
       "type": "object",
       "description": "One append-only lifecycle event.",
       "properties": {
-        "sequence": { "type": "integer", "minimum": 0, "description": "Monotonic per-run event sequence." },
+        "sequence": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Monotonic per-run event sequence." },
         "runId": { "type": "string", "description": "Run identifier." },
         "state": { "$ref": "#/$defs/RunState", "description": "Lifecycle state after this event." },
-        "timestampMs": { "type": "integer", "minimum": 0, "description": "Substrate-observed Unix timestamp in milliseconds." },
+        "timestampMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Substrate-observed Unix timestamp in milliseconds." },
         "detailDigest": { "$ref": "#/$defs/DigestRef", "description": "Optional event detail digest; empty digest means absent." }
       },
       "required": ["sequence", "runId", "state", "timestampMs"],
@@ -769,10 +834,10 @@
       "type": "object",
       "description": "Terminal resource accounting.",
       "properties": {
-        "wallTimeMs": { "type": "integer", "minimum": 0, "description": "Observed wall-clock runtime." },
-        "cpuMillis": { "type": "integer", "minimum": 0, "description": "Observed cumulative CPU time." },
-        "peakMemory": { "type": "integer", "minimum": 0, "description": "Observed peak memory bytes." },
-        "outputBytes": { "type": "integer", "minimum": 0, "description": "Collected output bytes." }
+        "wallTimeMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Observed wall-clock runtime." },
+        "cpuMillis": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Observed cumulative CPU time." },
+        "peakMemory": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Observed peak memory bytes." },
+        "outputBytes": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Collected output bytes." }
       },
       "required": ["wallTimeMs", "cpuMillis", "peakMemory", "outputBytes"],
       "additionalProperties": false
@@ -808,13 +873,13 @@
       "properties": {
         "name": { "type": "string", "description": "The connection's name." },
         "target": { "type": "string", "description": "The literal dialed: `127.0.0.1:30080`, or `[::1]:30080` for IPv6." },
-        "accepted": { "type": "integer", "minimum": 0, "description": "Connections accepted on this run's endpoint from this run's peer." },
-        "dialed": { "type": "integer", "minimum": 0, "description": "Of those, the ones whose upstream dial succeeded." },
-        "refused": { "type": "integer", "minimum": 0, "description": "Of those, the ones closed without an upstream (hold expired, dial error, connection cap)." },
-        "foreignPeers": { "type": "integer", "minimum": 0, "description": "Connections closed at accept because the peer was not this run's; not counted in accepted." },
+        "accepted": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Connections accepted on this run's endpoint from this run's peer." },
+        "dialed": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Of those, the ones whose upstream dial succeeded." },
+        "refused": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Of those, the ones closed without an upstream (hold expired, dial error, connection cap)." },
+        "foreignPeers": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Connections closed at accept because the peer was not this run's; not counted in accepted." },
         "complete": { "type": "boolean", "description": "True when every accepted connection has a final record, so accepted = dialed + refused; false (the broker crashed) makes every count a lower bound." },
-        "bytesToTarget": { "type": "integer", "minimum": 0, "description": "Bytes copied from the workload to the target." },
-        "bytesFromTarget": { "type": "integer", "minimum": 0, "description": "Bytes copied from the target to the workload." }
+        "bytesToTarget": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Bytes copied from the workload to the target." },
+        "bytesFromTarget": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Bytes copied from the target to the workload." }
       },
       "required": ["name", "target", "accepted", "dialed", "refused", "foreignPeers", "complete", "bytesToTarget", "bytesFromTarget"],
       "additionalProperties": false
@@ -836,8 +901,8 @@
         "inputRoots": { "type": "array", "items": { "$ref": "#/$defs/DigestRef" }, "description": "Content roots materialized for the run: the rootfs first, then each granted workspace's graph root in grant order." },
         "outputs": { "type": "array", "items": { "$ref": "#/$defs/ArtifactResult" }, "description": "Declared collected outputs only." },
         "usage": { "$ref": "#/$defs/ResourceUsage", "description": "Terminal resource accounting." },
-        "startedAtUnixMs": { "type": "integer", "minimum": 0, "description": "Substrate-observed start time." },
-        "completedAtUnixMs": { "type": "integer", "minimum": 0, "description": "Substrate-observed terminal time." },
+        "startedAtUnixMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Substrate-observed start time." },
+        "completedAtUnixMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Substrate-observed terminal time." },
         "connectionsDigest": { "$ref": "#/$defs/DigestRef", "description": "The connectionsDigest of the document the run's broker attested in its ready report; absent for a run without connections." },
         "connections": { "type": "array", "items": { "$ref": "#/$defs/ConnectionOutcome" }, "description": "One outcome per declared connection, in document order; absent for a run without connections." }
       },
@@ -899,7 +964,7 @@
         "backend": { "type": "string", "description": "Selected backend implementation identifier; empty when unavailable." },
         "runId": { "type": "string", "description": "Run identifier; empty for substrate status." },
         "state": { "$ref": "#/$defs/RunState", "description": "Current state; accepted is the neutral value for substrate-only status." },
-        "lastEvent": { "type": "integer", "minimum": 0, "description": "Latest observed event sequence; zero when no run was selected." }
+        "lastEvent": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Latest observed event sequence; zero when no run was selected." }
       },
       "required": ["provisioned", "backend", "runId", "state", "lastEvent"],
       "additionalProperties": false
@@ -950,7 +1015,7 @@
       "description": "Read one run and its append-only events.",
       "properties": {
         "runId": { "type": "string", "description": "Run identifier." },
-        "afterSequence": { "type": "integer", "minimum": 0, "description": "Return events strictly after this sequence." }
+        "afterSequence": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Return events strictly after this sequence." }
       },
       "required": ["runId"],
       "additionalProperties": false
@@ -1026,7 +1091,25 @@
       "additionalProperties": false
     }
       },
-      "required": ["spec", "grant"]
+      "required": ["spec", "grant"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "$ref": "#/$defs/StartOutput",
+      "$defs": {
+    "RunState": { "type": "string", "description": "Append-only execution lifecycle state.", "enum": ["accepted", "provisioning", "ready", "running", "succeeded", "failed", "cancelled", "cleaning", "cleaned"] },
+    "StartOutput": {
+      "type": "object",
+      "description": "Accepted run identity and initial state.",
+      "properties": {
+        "runId": { "type": "string", "description": "Stable run identifier." },
+        "state": { "$ref": "#/$defs/RunState", "description": "Initial state after acceptance." }
+      },
+      "required": ["runId", "state"],
+      "additionalProperties": false
+    }
+      }
     }
   },
   {
@@ -1036,9 +1119,51 @@
       "type": "object",
       "properties": {
         "runId": { "type": "string", "description": "Run identifier." },
-        "afterSequence": { "type": "integer", "minimum": 0, "description": "Return events strictly after this sequence." }
+        "afterSequence": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Return events strictly after this sequence." }
       },
-      "required": ["runId"]
+      "required": ["runId"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "$ref": "#/$defs/InspectOutput",
+      "$defs": {
+    "RunState": { "type": "string", "description": "Append-only execution lifecycle state.", "enum": ["accepted", "provisioning", "ready", "running", "succeeded", "failed", "cancelled", "cleaning", "cleaned"] },
+    "DigestRef": {
+      "type": "object",
+      "description": "Algorithm-tagged content digest.",
+      "properties": {
+        "algorithm": { "type": "string", "description": "Digest algorithm, for example blake3-256 or sha256." },
+        "value": { "type": "string", "description": "Lowercase digest bytes encoded as hexadecimal text." }
+      },
+      "required": ["algorithm", "value"],
+      "additionalProperties": false
+    },
+    "RunEvent": {
+      "type": "object",
+      "description": "One append-only lifecycle event.",
+      "properties": {
+        "sequence": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Monotonic per-run event sequence." },
+        "runId": { "type": "string", "description": "Run identifier." },
+        "state": { "$ref": "#/$defs/RunState", "description": "Lifecycle state after this event." },
+        "timestampMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Substrate-observed Unix timestamp in milliseconds." },
+        "detailDigest": { "$ref": "#/$defs/DigestRef", "description": "Optional event detail digest; empty digest means absent." }
+      },
+      "required": ["sequence", "runId", "state", "timestampMs"],
+      "additionalProperties": false
+    },
+    "InspectOutput": {
+      "type": "object",
+      "description": "Current run state and ordered new events.",
+      "properties": {
+        "runId": { "type": "string", "description": "Run identifier." },
+        "state": { "$ref": "#/$defs/RunState", "description": "Current lifecycle state." },
+        "events": { "type": "array", "items": { "$ref": "#/$defs/RunEvent" }, "description": "Events after the requested sequence." }
+      },
+      "required": ["runId", "state", "events"],
+      "additionalProperties": false
+    }
+      }
     }
   },
   {
@@ -1050,7 +1175,25 @@
         "runId": { "type": "string", "description": "Run identifier." },
         "idempotencyKey": { "type": "string", "description": "Caller-stable retry key." }
       },
-      "required": ["runId", "idempotencyKey"]
+      "required": ["runId", "idempotencyKey"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "$ref": "#/$defs/CancelOutput",
+      "$defs": {
+    "RunState": { "type": "string", "description": "Append-only execution lifecycle state.", "enum": ["accepted", "provisioning", "ready", "running", "succeeded", "failed", "cancelled", "cleaning", "cleaned"] },
+    "CancelOutput": {
+      "type": "object",
+      "description": "Cancellation request result.",
+      "properties": {
+        "runId": { "type": "string", "description": "Run identifier." },
+        "state": { "$ref": "#/$defs/RunState", "description": "Observed state after the request." }
+      },
+      "required": ["runId", "state"],
+      "additionalProperties": false
+    }
+      }
     }
   },
   {
@@ -1061,7 +1204,146 @@
       "properties": {
         "runId": { "type": "string", "description": "Terminal run identifier." }
       },
-      "required": ["runId"]
+      "required": ["runId"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "$ref": "#/$defs/CollectOutput",
+      "$defs": {
+    "BackendClass": { "type": "string", "description": "Isolation class required by resolved policy.", "enum": ["native", "microVm"] },
+    "RunState": { "type": "string", "description": "Append-only execution lifecycle state.", "enum": ["accepted", "provisioning", "ready", "running", "succeeded", "failed", "cancelled", "cleaning", "cleaned"] },
+    "CeilingMechanism": { "type": "string", "description": "How a tier applies one resource ceiling, or that it does not.", "enum": ["unenforced", "supervisor", "hypervisor", "cgroup"] },
+    "DigestRef": {
+      "type": "object",
+      "description": "Algorithm-tagged content digest.",
+      "properties": {
+        "algorithm": { "type": "string", "description": "Digest algorithm, for example blake3-256 or sha256." },
+        "value": { "type": "string", "description": "Lowercase digest bytes encoded as hexadecimal text." }
+      },
+      "required": ["algorithm", "value"],
+      "additionalProperties": false
+    },
+    "EvidenceRef": {
+      "type": "object",
+      "description": "Content-addressed identity, provenance, or enforcement evidence.",
+      "properties": {
+        "mediaType": { "type": "string", "description": "Versioned media type identifying the external evidence contract." },
+        "digest": { "$ref": "#/$defs/DigestRef", "description": "Digest of the canonical evidence bytes." }
+      },
+      "required": ["mediaType", "digest"],
+      "additionalProperties": false
+    },
+    "ArtifactRef": {
+      "type": "object",
+      "description": "Immutable content-addressed executable or data artifact.",
+      "properties": {
+        "digest": { "$ref": "#/$defs/DigestRef", "description": "Artifact content digest." },
+        "mediaType": { "type": "string", "description": "Artifact media type." }
+      },
+      "required": ["digest", "mediaType"],
+      "additionalProperties": false
+    },
+    "ArtifactResult": {
+      "type": "object",
+      "description": "Collected named output.",
+      "properties": {
+        "name": { "type": "string", "description": "Output declaration name." },
+        "artifact": { "$ref": "#/$defs/ArtifactRef", "description": "Immutable collected artifact." }
+      },
+      "required": ["name", "artifact"],
+      "additionalProperties": false
+    },
+    "ResourceUsage": {
+      "type": "object",
+      "description": "Terminal resource accounting.",
+      "properties": {
+        "wallTimeMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Observed wall-clock runtime." },
+        "cpuMillis": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Observed cumulative CPU time." },
+        "peakMemory": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Observed peak memory bytes." },
+        "outputBytes": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Collected output bytes." }
+      },
+      "required": ["wallTimeMs", "cpuMillis", "peakMemory", "outputBytes"],
+      "additionalProperties": false
+    },
+    "EnforcedCeilings": {
+      "type": "object",
+      "description": "Which resource ceilings the selected backend actually applied, and by what mechanism, one entry per ResourceLimits field. A ceiling means different things under a hypervisor, a cgroup, and a supervisor, so the number alone attests less than it appears to.",
+      "properties": {
+        "wallTime": { "$ref": "#/$defs/CeilingMechanism", "description": "ResourceLimits.wallTimeMs." },
+        "outputBytes": { "$ref": "#/$defs/CeilingMechanism", "description": "ResourceLimits.outputBytes." },
+        "memory": { "$ref": "#/$defs/CeilingMechanism", "description": "ResourceLimits.memory.limit." },
+        "cpu": { "$ref": "#/$defs/CeilingMechanism", "description": "ResourceLimits.cpu quota and period." },
+        "pids": { "$ref": "#/$defs/CeilingMechanism", "description": "ResourceLimits.pids.limit." }
+      },
+      "required": ["wallTime", "outputBytes", "memory", "cpu", "pids"],
+      "additionalProperties": false
+    },
+    "BackendEvidence": {
+      "type": "object",
+      "description": "Implementation and enforcement evidence for the selected backend class.",
+      "properties": {
+        "backendClass": { "$ref": "#/$defs/BackendClass", "description": "Isolation class actually used." },
+        "backendId": { "type": "string", "description": "Versioned implementation identifier." },
+        "evidence": { "$ref": "#/$defs/EvidenceRef", "description": "Content-addressed backend enforcement evidence." },
+        "enforced": { "$ref": "#/$defs/EnforcedCeilings", "description": "Per-ceiling enforcement mechanism actually applied by this backend. Absent on receipts from producers that predate it; a consumer treats absence as unknown, never as unenforced." }
+      },
+      "required": ["backendClass", "backendId", "evidence"],
+      "additionalProperties": false
+    },
+    "ConnectionOutcome": {
+      "type": "object",
+      "description": "What one declared connection carried during a run, as the supervisor assembled it from the broker's per-connection records. No payload byte, guest address or peer pid.",
+      "properties": {
+        "name": { "type": "string", "description": "The connection's name." },
+        "target": { "type": "string", "description": "The literal dialed: `127.0.0.1:30080`, or `[::1]:30080` for IPv6." },
+        "accepted": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Connections accepted on this run's endpoint from this run's peer." },
+        "dialed": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Of those, the ones whose upstream dial succeeded." },
+        "refused": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Of those, the ones closed without an upstream (hold expired, dial error, connection cap)." },
+        "foreignPeers": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Connections closed at accept because the peer was not this run's; not counted in accepted." },
+        "complete": { "type": "boolean", "description": "True when every accepted connection has a final record, so accepted = dialed + refused; false (the broker crashed) makes every count a lower bound." },
+        "bytesToTarget": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Bytes copied from the workload to the target." },
+        "bytesFromTarget": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Bytes copied from the target to the workload." }
+      },
+      "required": ["name", "target", "accepted", "dialed", "refused", "foreignPeers", "complete", "bytesToTarget", "bytesFromTarget"],
+      "additionalProperties": false
+    },
+    "RunReceipt": {
+      "type": "object",
+      "description": "Terminal substrate evidence; may be embedded by a separate APAS attester.",
+      "properties": {
+        "schemaVersion": { "type": "string", "description": "Receipt contract identifier." },
+        "runId": { "type": "string", "description": "Run identifier." },
+        "terminalState": { "$ref": "#/$defs/RunState", "description": "Terminal lifecycle state." },
+        "eventLogRoot": { "$ref": "#/$defs/DigestRef", "description": "Root of the ordered event log." },
+        "runSpecDigest": { "$ref": "#/$defs/DigestRef", "description": "Executed intent digest." },
+        "runGrantDigest": { "$ref": "#/$defs/DigestRef", "description": "Verified authority digest." },
+        "confinementDigest": { "$ref": "#/$defs/DigestRef", "description": "Policy digest actually enforced." },
+        "workloadIdentityEvidence": { "$ref": "#/$defs/EvidenceRef", "description": "Workload identity evidence used for authorization." },
+        "actorProvenanceEvidence": { "$ref": "#/$defs/EvidenceRef", "description": "Delegated actor/provenance evidence used for authorization." },
+        "backend": { "$ref": "#/$defs/BackendEvidence", "description": "Backend identity and enforcement evidence." },
+        "inputRoots": { "type": "array", "items": { "$ref": "#/$defs/DigestRef" }, "description": "Content roots materialized for the run: the rootfs first, then each granted workspace's graph root in grant order." },
+        "outputs": { "type": "array", "items": { "$ref": "#/$defs/ArtifactResult" }, "description": "Declared collected outputs only." },
+        "usage": { "$ref": "#/$defs/ResourceUsage", "description": "Terminal resource accounting." },
+        "startedAtUnixMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Substrate-observed start time." },
+        "completedAtUnixMs": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }, { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }], "description": "Substrate-observed terminal time." },
+        "connectionsDigest": { "$ref": "#/$defs/DigestRef", "description": "The connectionsDigest of the document the run's broker attested in its ready report; absent for a run without connections." },
+        "connections": { "type": "array", "items": { "$ref": "#/$defs/ConnectionOutcome" }, "description": "One outcome per declared connection, in document order; absent for a run without connections." }
+      },
+      "required": ["schemaVersion", "runId", "terminalState", "eventLogRoot", "runSpecDigest", "runGrantDigest", "confinementDigest", "workloadIdentityEvidence", "actorProvenanceEvidence", "backend", "inputRoots", "outputs", "usage", "startedAtUnixMs", "completedAtUnixMs"],
+      "additionalProperties": false
+    },
+    "CollectOutput": {
+      "type": "object",
+      "description": "Declared outputs and terminal receipt.",
+      "properties": {
+        "outputs": { "type": "array", "items": { "$ref": "#/$defs/ArtifactResult" }, "description": "Declared collected outputs." },
+        "receipt": { "$ref": "#/$defs/RunReceipt", "description": "Terminal substrate receipt." }
+      },
+      "required": ["outputs", "receipt"],
+      "additionalProperties": false
+    }
+      }
     }
   },
   {
@@ -1073,7 +1355,25 @@
         "runId": { "type": "string", "description": "Run identifier." },
         "idempotencyKey": { "type": "string", "description": "Caller-stable retry key." }
       },
-      "required": ["runId", "idempotencyKey"]
+      "required": ["runId", "idempotencyKey"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "$ref": "#/$defs/CleanupOutput",
+      "$defs": {
+    "RunState": { "type": "string", "description": "Append-only execution lifecycle state.", "enum": ["accepted", "provisioning", "ready", "running", "succeeded", "failed", "cancelled", "cleaning", "cleaned"] },
+    "CleanupOutput": {
+      "type": "object",
+      "description": "Cleanup result.",
+      "properties": {
+        "runId": { "type": "string", "description": "Run identifier." },
+        "state": { "$ref": "#/$defs/RunState", "description": "cleaned when all ephemeral resources are released." }
+      },
+      "required": ["runId", "state"],
+      "additionalProperties": false
+    }
+      }
     }
   }
 ]

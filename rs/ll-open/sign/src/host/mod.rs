@@ -4,8 +4,8 @@
 // Sign-only trust-anchor-helper host implementation (ADR-0019,
 // cloister-99165e).
 //
-// This module is the heart of `leyline-sign-helper` — a loopback-only HTTP
-// daemon that mediates OS-keystore-backed Ed25519 signing. Key bytes never
+// This module is the heart of `leyline-sign-helper` — an HTTP daemon on
+// loopback or a unix socket that mediates OS-keystore-backed Ed25519 signing. Key bytes never
 // leave this process; callers (workerd, scripts, anything on the host)
 // submit a payload and receive a signature.
 //
@@ -17,6 +17,7 @@
 //                   invalidation per ADR-0019 §"Keystore-byte caching policy")
 //   - `cache`     — the byte-hash-indexed parsed-key cache
 //   - `ratelimit` — token-bucket per source UID (default 1000 sigs/sec)
+//   - `listen`    — the unix socket and its peer check
 //   - `server`    — axum routes + middleware
 //   - `health`    — GET /healthz handler
 //
@@ -53,6 +54,7 @@ pub mod cache;
 pub mod error;
 pub mod health;
 pub mod keystore;
+pub mod listen;
 pub mod ratelimit;
 pub mod server;
 pub mod sign;

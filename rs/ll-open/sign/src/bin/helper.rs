@@ -4,18 +4,18 @@
 // `leyline-sign-helper` — sign-only trust-anchor-helper daemon (ADR-0019,
 // cloister-99165e).
 //
-// HTTP server crate choice: **axum 0.7**.
+// HTTP server crate choice: **axum**.
 //
 // Rationale:
 //   - tokio is required anyway for the keyring crate's blocking-fs ops
 //     (we spawn_blocking around them) AND for the per-call 5s timeout
 //     (tokio::time::timeout is the natural fit). Once tokio is in the
 //     dep graph, axum costs nothing additional vs tiny_http.
-//   - axum 0.7 + tower has a well-audited middleware story (RequestBodyLimitLayer,
+//   - axum + tower has a well-audited middleware story (RequestBodyLimitLayer,
 //     TimeoutLayer, etc.) — even though we hand-roll the per-route limits
 //     here to get the constant-time 413 behavior right.
-//   - Future expansion: HTTP/2, UDS, structured tracing integration —
-//     all are cheap on axum, expensive on tiny_http.
+//   - Its `Listener` trait serves TCP and a unix socket alike; HTTP/2 and
+//     structured tracing are cheap on axum, expensive on tiny_http.
 //   - Trade-off: larger dep graph than tiny_http (~25 transitive crates
 //     vs ~3). ADR-0019 §"Two independent shifts in this ADR" is honest
 //     about this: Rust ≠ smaller trust base. axum's surface IS larger
@@ -26,18 +26,22 @@
 //   1. parse CLI args
 //   2. setup tracing (logs go to stderr, structured per ADR-0019 req. 11)
 //   3. headless-platform warning (if applicable)
-//   4. bind loopback only at fixed 127.0.0.1:8786 (req. 2)
+//   4. bind loopback only at fixed 127.0.0.1:8786 (req. 2), or the unix
+//      socket `--bind unix:<path>` names (host/listen.rs)
 //      - on EADDRINUSE: log error + exit non-zero (NO port fallback)
 //   5. serve axum app
 //   6. on SIGTERM / SIGINT: drain in-flight up to 5s (matches
 //      SIGN_TIMEOUT), exit cleanly. No SIGHUP handler (req. ops §2).
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
 
+use axum::serve::Listener;
 use clap::Parser;
-use leyline_sign::host::allowlist::{SignAllowList, validate_resolve_allow_prefixes};
+use leyline_sign::host::allowlist::{CallerAllowList, validate_resolve_allow};
 use leyline_sign::host::auth::AuthConfig;
+use leyline_sign::host::listen::{BindError, PeerListener};
 use leyline_sign::host::server::{AppState, SIGN_TIMEOUT, build_router};
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
@@ -53,10 +57,17 @@ const DEFAULT_RATE: u32 = 1000;
     about = "Sign-only trust-anchor-helper (ADR-0019)"
 )]
 struct Args {
-    /// Bind address. MUST be loopback. Default 127.0.0.1:8786 per ADR-0019
-    /// normative req. 2.
+    /// Bind address. A loopback one (default 127.0.0.1:8786 per ADR-0019
+    /// normative req. 2), or `unix:<absolute path>` for a unix socket of mode
+    /// 0600 in a directory only this user can write.
     #[arg(long, default_value = DEFAULT_BIND)]
     bind: String,
+
+    /// A user, by uid, whose processes may connect to the unix socket. Repeat
+    /// for each. Required with `--bind unix:`; a connection of another user is
+    /// closed before its request is read. The bearer token is still required.
+    #[arg(long, value_name = "UID")]
+    peer_uid: Vec<u32>,
 
     /// Per-UID rate limit (sigs/sec) — ADR-0019 normative req. 10.
     #[arg(long, default_value_t = DEFAULT_RATE)]
@@ -87,6 +98,12 @@ struct Args {
     /// this flag.
     #[arg(long, default_value_t = false)]
     require_sign_allow: bool,
+
+    /// Require a non-empty `/resolve` URL allow-list at startup. An empty one
+    /// denies every URL; a supervisor unit whose helper exists to resolve
+    /// passes this flag to learn of it at start.
+    #[arg(long, default_value_t = false)]
+    require_resolve_allow: bool,
 }
 
 #[tokio::main]
@@ -94,45 +111,12 @@ async fn main() -> ExitCode {
     let args = Args::parse();
     init_tracing();
 
-    // Loopback-only bind validation (ADR-0019 normative req. 2).
-    let addr: SocketAddr = match args.bind.parse() {
-        Ok(a) => a,
-        Err(e) => {
-            error!(target: "leyline_sign_helper", "invalid --bind {:?}: {}", args.bind, e);
-            return ExitCode::from(2);
-        }
-    };
-    if !is_loopback(&addr) {
-        error!(
-            target: "leyline_sign_helper",
-            "refusing to bind to {} — only loopback (127.0.0.1 / ::1) is permitted (ADR-0019)",
-            addr,
-        );
-        return ExitCode::from(2);
-    }
-
     // Headless-platform diagnostics. Best-effort; doesn't gate startup.
     warn_if_headless();
 
-    let listener = match TcpListener::bind(addr).await {
+    let listener = match bind(&args).await {
         Ok(l) => l,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            // ADR-0019 normative req. 2: on EADDRINUSE, log structured
-            // error + exit non-zero. MUST NOT fall back to a different
-            // port (workerd's binding wouldn't find it).
-            error!(
-                target: "leyline_sign_helper",
-                op = "bind",
-                outcome = "eaddrinuse",
-                addr = %addr,
-                "port already in use (another helper or unrelated process holds it); exiting"
-            );
-            return ExitCode::from(3);
-        }
-        Err(e) => {
-            error!(target: "leyline_sign_helper", "bind failed: {}", e);
-            return ExitCode::from(1);
-        }
+        Err(code) => return code,
     };
 
     // Threat-model §15.2 (cloister-7afedc): production binary requires
@@ -184,18 +168,30 @@ async fn main() -> ExitCode {
 
     // Threat-model §15.1 (cloister-7aaab1): /resolve allow-list is
     // empty-default = deny-all. Operators authorize specific URL prefixes
-    // via LEYLINE_SIGN_RESOLVE_ALLOW=<prefix1>,<prefix2>. For the vault
-    // KEK path: `LEYLINE_SIGN_RESOLVE_ALLOW=keychain://com.cloister/vault-kek-`
+    // via LEYLINE_SIGN_RESOLVE_ALLOW=<caller>=<prefix>[,<prefix>...][;...].
+    // For the vault KEK path:
+    // `LEYLINE_SIGN_RESOLVE_ALLOW=vault=keychain://com.cloister/vault-kek-`
     // (or whatever scheme + prefix the deploy uses). Signing-key URLs
     // (e.g., `keychain://com.cloister/master-sk`) MUST NOT be on the list.
-    let resolve_allow: Vec<String> = std::env::var("LEYLINE_SIGN_RESOLVE_ALLOW")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let resolve_allow_env = std::env::var("LEYLINE_SIGN_RESOLVE_ALLOW").unwrap_or_default();
+    let resolve_allow = match CallerAllowList::parse_resolve(&resolve_allow_env) {
+        Ok(a) => a,
+        Err(e) => {
+            error!(target: "leyline_sign_helper", "LEYLINE_SIGN_RESOLVE_ALLOW parse failed: {}", e);
+            return ExitCode::from(2);
+        }
+    };
     if resolve_allow.is_empty() {
+        if args.require_resolve_allow {
+            error!(
+                target: "leyline_sign_helper",
+                op = "start",
+                outcome = "resolve_allow_required_but_unset",
+                "--require-resolve-allow is set but LEYLINE_SIGN_RESOLVE_ALLOW is unset/empty. \
+                 Refusing to start. Set the env to `caller=prefix[,prefix...][;...]`."
+            );
+            return ExitCode::from(2);
+        }
         info!(
             target: "leyline_sign_helper",
             op = "start",
@@ -207,7 +203,7 @@ async fn main() -> ExitCode {
         // authorize signing-key URLs (via too-broad string-prefix match).
         // Hard-fail before binding the socket — fail-closed is the only
         // safe disposition for a misconfigured allow-list.
-        if let Err(violations) = validate_resolve_allow_prefixes(&resolve_allow) {
+        if let Err(violations) = validate_resolve_allow(&resolve_allow) {
             for v in &violations {
                 error!(
                     target: "leyline_sign_helper",
@@ -224,15 +220,16 @@ async fn main() -> ExitCode {
         info!(
             target: "leyline_sign_helper",
             op = "start",
-            allow_count = resolve_allow.len(),
-            "/resolve allow-list configured"
+            outcome = "resolve_allow_enabled",
+            caller_count = resolve_allow.caller_count(),
+            "/resolve per-caller URL allow-list configured"
         );
     }
 
     // 2026-05-13 cycle Cross-cut A: per-caller `/sign` URL allow-list.
-    // Grammar documented in `host::allowlist::SignAllowList::parse`.
+    // Grammar documented in `host::allowlist::CallerAllowList`.
     let sign_allow_env = std::env::var("LEYLINE_SIGN_SIGN_ALLOW").unwrap_or_default();
-    let sign_allow = match SignAllowList::parse(&sign_allow_env) {
+    let sign_allow = match CallerAllowList::parse("LEYLINE_SIGN_SIGN_ALLOW", &sign_allow_env) {
         Ok(a) => a,
         Err(e) => {
             error!(target: "leyline_sign_helper", "LEYLINE_SIGN_SIGN_ALLOW parse failed: {}", e);
@@ -300,10 +297,10 @@ async fn main() -> ExitCode {
         target: "leyline_sign_helper",
         op = "start",
         outcome = "ok",
-        addr = %addr,
+        addr = %args.bind,
         rate_limit = args.rate_limit,
         auth = auth_mode,
-        resolve_allow_count = resolve_allow.len(),
+        resolve_allow_caller_count = resolve_allow.caller_count(),
         sign_allow_caller_count = sign_allow.caller_count(),
         "leyline-sign-helper listening"
     );
@@ -341,9 +338,10 @@ async fn main() -> ExitCode {
         }
     };
 
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await;
+    let serve_result = match listener {
+        Bound::Tcp(l) => serve(l, app, shutdown).await,
+        Bound::Unix(l) => serve(l, app, shutdown).await,
+    };
 
     // After shutdown signal, hyper drains in-flight up to its default;
     // we additionally cap the wait to SIGN_TIMEOUT to match the per-call
@@ -360,6 +358,78 @@ async fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+enum Bound {
+    Tcp(TcpListener),
+    Unix(PeerListener),
+}
+
+/// Listen where `--bind` says, or say why not and give the exit code.
+async fn bind(args: &Args) -> Result<Bound, ExitCode> {
+    if let Some(path) = args.bind.strip_prefix("unix:") {
+        return PeerListener::bind(Path::new(path), args.peer_uid.clone())
+            .map(Bound::Unix)
+            .map_err(|e| {
+                error!(target: "leyline_sign_helper", op = "bind", "{e}");
+                match e {
+                    BindError::InUse(_) => ExitCode::from(3),
+                    BindError::Refused { .. } => ExitCode::from(2),
+                    BindError::Io { .. } => ExitCode::from(1),
+                }
+            });
+    }
+    if !args.peer_uid.is_empty() {
+        error!(
+            target: "leyline_sign_helper",
+            "--peer-uid needs --bind unix:<path>: a loopback connection carries no peer user",
+        );
+        return Err(ExitCode::from(2));
+    }
+
+    // Loopback-only bind validation (ADR-0019 normative req. 2).
+    let addr: SocketAddr = args.bind.parse().map_err(|e| {
+        error!(target: "leyline_sign_helper", "invalid --bind {:?}: {}", args.bind, e);
+        ExitCode::from(2)
+    })?;
+    if !is_loopback(&addr) {
+        error!(
+            target: "leyline_sign_helper",
+            "refusing to bind to {} — only loopback (127.0.0.1 / ::1) is permitted (ADR-0019)",
+            addr,
+        );
+        return Err(ExitCode::from(2));
+    }
+    TcpListener::bind(addr).await.map(Bound::Tcp).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            // ADR-0019 normative req. 2: on EADDRINUSE, log structured
+            // error + exit non-zero. MUST NOT fall back to a different
+            // port (workerd's binding wouldn't find it).
+            error!(
+                target: "leyline_sign_helper",
+                op = "bind",
+                outcome = "eaddrinuse",
+                addr = %addr,
+                "port already in use (another helper or unrelated process holds it); exiting"
+            );
+            return ExitCode::from(3);
+        }
+        error!(target: "leyline_sign_helper", "bind failed: {}", e);
+        ExitCode::from(1)
+    })
+}
+
+async fn serve<L: Listener>(
+    listener: L,
+    app: axum::Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()>
+where
+    L::Addr: std::fmt::Debug,
+{
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
 }
 
 fn init_tracing() {

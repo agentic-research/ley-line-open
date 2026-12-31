@@ -21,9 +21,11 @@
 #![cfg(all(feature = "host", not(target_arch = "wasm32")))]
 
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use base64ct::{Base64UrlUnpadded, Encoding};
+use leyline_sign::host::allowlist::CallerAllowList;
 use leyline_sign::host::auth::AuthConfig;
 use leyline_sign::host::server::{AppState, build_router};
 use serde_json::Value;
@@ -52,14 +54,14 @@ struct AdvHelper {
 
 impl AdvHelper {
     async fn start() -> Self {
-        Self::start_with(1000, default_auth(), Vec::new()).await
+        Self::start_with(1000, default_auth(), CallerAllowList::empty()).await
     }
 
     async fn start_with_rate(rate: u32) -> Self {
-        Self::start_with(rate, default_auth(), Vec::new()).await
+        Self::start_with(rate, default_auth(), CallerAllowList::empty()).await
     }
 
-    async fn start_with(rate: u32, auth: AuthConfig, resolve_allow: Vec<String>) -> Self {
+    async fn start_with(rate: u32, auth: AuthConfig, resolve_allow: CallerAllowList) -> Self {
         let tmp = TempDir::new().unwrap();
         let seed_path = tmp.path().join("seed");
         std::fs::write(&seed_path, [0xAAu8; 32]).unwrap();
@@ -98,6 +100,11 @@ fn default_auth() -> AuthConfig {
         ("router".to_owned(), ROUTER_TOKEN.to_owned()),
         ("notme-bundle".to_owned(), NOTME_TOKEN.to_owned()),
     ])
+}
+
+/// A `/resolve` allow-list that gives every caller `prefix`.
+fn any_caller(prefix: &str) -> CallerAllowList {
+    CallerAllowList::from_pairs([("*", prefix)])
 }
 
 fn client() -> reqwest::Client {
@@ -159,6 +166,31 @@ async fn resolve_must_reject_signing_key_urls() {
          Threat-model §15.1 / bead cloister-7aaab1.",
         resolve_resp.status(),
     );
+}
+
+// Cloister's ask 21: `/resolve` gives a caller the URLs its own list names,
+// and none of another caller's.
+#[tokio::test]
+async fn resolve_allow_is_per_caller_not_global() {
+    let dir = TempDir::new().unwrap();
+    let url = format!("file://{}/kek", dir.path().display());
+    let key = dir.path().join("kek");
+    std::fs::write(&key, [0x5Au8; 32]).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let allow = CallerAllowList::parse_resolve(&format!("router={url};notme-bundle=file:///other"));
+    let h = AdvHelper::start_with(1000, default_auth(), allow.unwrap()).await;
+
+    let resolve = |token| {
+        client()
+            .get(h.url(&format!("/resolve?url={}", urlencode(&url))))
+            .bearer_auth(token)
+            .send()
+    };
+    let own = resolve(ROUTER_TOKEN).await.unwrap();
+    assert_eq!(own.status(), 200);
+    assert_eq!(own.bytes().await.unwrap()[..], [0x5Au8; 32]);
+    let other = resolve(NOTME_TOKEN).await.unwrap();
+    assert_eq!(other.status(), 403, "notme-bundle read router's key");
 }
 
 // ── §15.2 — POST /sign MUST require caller authentication ──────────────────
@@ -466,15 +498,15 @@ async fn sign_body_size_cap_boundary() {
 // for the `router` caller (no other URL). Other tests in this block
 // vary the allow-list to probe the gate.
 
-fn allow_only_seed(seed_path: &str) -> leyline_sign::host::allowlist::SignAllowList {
-    leyline_sign::host::allowlist::SignAllowList::from_pairs([(
+fn allow_only_seed(seed_path: &str) -> CallerAllowList {
+    CallerAllowList::from_pairs([(
         "router".to_owned(),
         format!("file://{}", seed_path),
     )])
 }
 
 async fn start_adv_with_sign_allow(
-    sign_allow: leyline_sign::host::allowlist::SignAllowList,
+    sign_allow: CallerAllowList,
 ) -> AdvHelper {
     let tmp = TempDir::new().unwrap();
     let seed_path = tmp.path().join("seed");
@@ -486,7 +518,7 @@ async fn start_adv_with_sign_allow(
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = AppState::with_full_config(1000, default_auth(), Vec::new(), sign_allow);
+    let state = AppState::with_full_config(1000, default_auth(), CallerAllowList::empty(), sign_allow);
     let app = build_router(state);
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -544,11 +576,11 @@ async fn sign_allows_url_matching_caller_prefix() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seed_url = format!("file://{}", seed_path.display());
-    let sign_allow = leyline_sign::host::allowlist::SignAllowList::from_pairs([(
+    let sign_allow = CallerAllowList::from_pairs([(
         "router".to_owned(),
         seed_url.clone(),
     )]);
-    let state = AppState::with_full_config(1000, default_auth(), Vec::new(), sign_allow);
+    let state = AppState::with_full_config(1000, default_auth(), CallerAllowList::empty(), sign_allow);
     let app = build_router(state);
     let _task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -582,13 +614,13 @@ async fn sign_allow_is_per_caller_not_global() {
         std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     let seed_url = format!("file://{}", seed_path.display());
-    let sign_allow = leyline_sign::host::allowlist::SignAllowList::from_pairs([(
+    let sign_allow = CallerAllowList::from_pairs([(
         "router".to_owned(),
         seed_url.clone(),
     )]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = AppState::with_full_config(1000, default_auth(), Vec::new(), sign_allow);
+    let state = AppState::with_full_config(1000, default_auth(), CallerAllowList::empty(), sign_allow);
     let app = build_router(state);
     let _task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -628,7 +660,7 @@ async fn backend_failures_collapse_to_constant_time_404() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     use leyline_sign::host::auth::AuthConfig;
-    let state = AppState::with_config(1000, AuthConfig::Disabled, vec!["file://".to_owned()]);
+    let state = AppState::with_config(1000, AuthConfig::Disabled, any_caller("file://"));
     let _task = tokio::spawn(async move {
         let _ = axum::serve(listener, build_router(state)).await;
     });
@@ -661,7 +693,7 @@ async fn malformed_uri_returns_400_at_parse_boundary() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     use leyline_sign::host::auth::AuthConfig;
-    let state = AppState::with_config(1000, AuthConfig::Disabled, vec!["keyring://".to_owned()]);
+    let state = AppState::with_config(1000, AuthConfig::Disabled, any_caller("keyring://"));
     let _task = tokio::spawn(async move {
         let _ = axum::serve(listener, build_router(state)).await;
     });
@@ -788,7 +820,7 @@ async fn concurrent_resolve_for_same_spec_smoke() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     use leyline_sign::host::auth::AuthConfig;
-    let state = AppState::with_config(10_000, AuthConfig::Disabled, vec!["file://".to_owned()]);
+    let state = AppState::with_config(10_000, AuthConfig::Disabled, any_caller("file://"));
     let _task = tokio::spawn(async move {
         let _ = axum::serve(listener, build_router(state)).await;
     });
@@ -868,7 +900,7 @@ async fn resolve_ttl_cache_serves_cached_bytes_within_window() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     use leyline_sign::host::auth::AuthConfig;
-    let state = AppState::with_config(10_000, AuthConfig::Disabled, vec!["file://".to_owned()]);
+    let state = AppState::with_config(10_000, AuthConfig::Disabled, any_caller("file://"));
     let _task = tokio::spawn(async move {
         let _ = axum::serve(listener, build_router(state)).await;
     });
@@ -987,7 +1019,7 @@ async fn healthz_strips_platform_when_auth_required() {
 
 #[tokio::test]
 async fn healthz_emits_platform_when_auth_disabled() {
-    let h = AdvHelper::start_with(1000, AuthConfig::Disabled, Vec::new()).await;
+    let h = AdvHelper::start_with(1000, AuthConfig::Disabled, CallerAllowList::empty()).await;
     let body: Value = client()
         .get(h.url("/healthz"))
         .send()
@@ -1037,7 +1069,7 @@ async fn healthz_strips_cli_presence_when_auth_required() {
 
 #[tokio::test]
 async fn healthz_emits_cli_presence_when_auth_disabled() {
-    let h = AdvHelper::start_with(1000, AuthConfig::Disabled, Vec::new()).await;
+    let h = AdvHelper::start_with(1000, AuthConfig::Disabled, CallerAllowList::empty()).await;
     let body: Value = client()
         .get(h.url("/healthz"))
         .send()

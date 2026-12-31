@@ -1,23 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 cloister contributors
 //
-// Per-caller URL allow-list for the `/sign` endpoint.
+// Per-caller URL allow-lists: which URLs each caller may name to `/sign`
+// (`LEYLINE_SIGN_SIGN_ALLOW`) and to `/resolve` (`LEYLINE_SIGN_RESOLVE_ALLOW`).
 //
-// Closes the 2026-05-13 adversarial cycle's Cross-cut A:
+// Without one, a caller with a token could send
+// `{url: "op://attacker-vault/their-key/field", ...}` and have its payload
+// signed under the attacker's key (the 2026-05-13 adversarial cycle's
+// Cross-cut A), or read every key another caller may read.
 //
-//   POST /sign did not pin which URL a given caller could ask the helper
-//   to sign with. A bearer-token holder (caller_name=router) could send
-//   `{url: "op://attacker-vault/their-key/field", ...}` and the helper
-//   would resolve the URL through nono and sign the caller's payload
-//   under the attacker's key. The /resolve surface gates URL access via
-//   `LEYLINE_SIGN_RESOLVE_ALLOW`; /sign had no analogue.
+// The server consults the list after authentication and before
+// `keystore::resolve_bytes`. An empty `/resolve` list denies every URL. An
+// empty `/sign` list is refused at startup under `--require-sign-allow`, and
+// otherwise allows every URL with a warning (for local dev only).
 //
-// This module supplies the analogue. `SignAllowList` is consulted in
-// `host::server::post_sign` after authentication and before
-// `keystore::resolve_bytes`. Default deny-all when `--require-sign-allow`
-// is set; warn-and-allow otherwise (for local dev only).
-//
-// # Env-var grammar (`LEYLINE_SIGN_SIGN_ALLOW`)
+// # Grammar
 //
 // ```text
 //   ALLOW_LIST    := CALLER_ENTRY (";" CALLER_ENTRY)*
@@ -47,15 +44,9 @@
 //
 // Multiple callers, each with their own prefix (semicolons):
 // ```text
-//   LEYLINE_SIGN_SIGN_ALLOW="router=keychain://com.cloister/master-sk;notme=keyring://com.cloister/notme/cloister"
+//   LEYLINE_SIGN_RESOLVE_ALLOW="vault=keychain://com.cloister/vault-kek-;notme=keyring://com.cloister/notme/kek"
 // ```
-// `router` is pinned to the master-sk; `notme` is pinned to its own
-// keyring entry. Neither caller can sign over the other's URL.
-//
-// Multiple callers AND multiple prefixes per caller:
-// ```text
-//   LEYLINE_SIGN_SIGN_ALLOW="router=keychain://a,keychain://b;notme=file:///etc/notme-seed"
-// ```
+// Neither caller can resolve the other's URL.
 //
 // Wildcard caller `*` (use sparingly — preferred only for local-dev
 // where there's effectively one caller):
@@ -63,6 +54,13 @@
 //   LEYLINE_SIGN_SIGN_ALLOW="*=file:///tmp/dev-seed"
 // ```
 // Any authenticated caller may sign over `file:///tmp/dev-seed`.
+//
+// ## The `/resolve` list without callers
+//
+// `LEYLINE_SIGN_RESOLVE_ALLOW` was one comma-separated list of prefixes for
+// every caller. A list whose first `=` has no caller name before it (there is
+// no `=`, or a `:` comes first, as in a URL) still reads so, as the list of
+// `*`. A `;` is refused in it: it separates callers, and none is named.
 //
 // ## Common pitfalls
 //
@@ -84,19 +82,19 @@
 //   - isolation-friend F-iso-1 (P1): /sign doesn't consult resolve_allow
 //   - trust-root-friend NEW-2 (P2, cloister-9bee1f): /resolve allow-list
 //     entries that could match a signing-key URL are rejected at startup
-//     (see `validate_resolve_allow_prefixes` below the SignAllowList impl).
+//     (see `validate_resolve_allow` below)
 
 use std::collections::HashMap;
 
 /// A parsed per-caller URL prefix allow-list.
 #[derive(Clone, Debug, Default)]
-pub struct SignAllowList {
+pub struct CallerAllowList {
     // `caller_name -> Vec<prefix>`. Wildcard caller `*` is stored under
     // its own key and consulted when no exact caller match exists.
     map: HashMap<String, Vec<String>>,
 }
 
-impl SignAllowList {
+impl CallerAllowList {
     pub fn empty() -> Self {
         Self {
             map: HashMap::new(),
@@ -104,7 +102,8 @@ impl SignAllowList {
     }
 
     /// True iff no caller has any allowed prefix. Used by the binary to
-    /// decide whether `--require-sign-allow` should hard-fail at start.
+    /// decide whether `--require-sign-allow` or `--require-resolve-allow`
+    /// should hard-fail at start.
     pub fn is_empty(&self) -> bool {
         self.map.values().all(|v| v.is_empty())
     }
@@ -128,10 +127,29 @@ impl SignAllowList {
         Self { map }
     }
 
-    /// Parse the env-var grammar described in the module preamble. Empty
+    /// Read `LEYLINE_SIGN_RESOLVE_ALLOW`: the grammar, or the form without
+    /// callers that the module preamble describes.
+    pub fn parse_resolve(input: &str) -> Result<Self, String> {
+        const VARIABLE: &str = "LEYLINE_SIGN_RESOLVE_ALLOW";
+        let names_a_caller = input
+            .split_once('=')
+            .is_some_and(|(caller, _)| !caller.contains(':'));
+        if names_a_caller {
+            return Self::parse(VARIABLE, input);
+        }
+        if input.contains(';') {
+            return Err(format!(
+                "{VARIABLE}: ';' separates callers and none is named (want caller=prefix[,prefix...])"
+            ));
+        }
+        let prefixes = input.split(',').map(str::trim).filter(|p| !p.is_empty());
+        Ok(Self::from_pairs(prefixes.map(|prefix| ("*", prefix))))
+    }
+
+    /// Read `variable`'s value in the grammar of the module preamble. Empty
     /// or whitespace-only input returns an empty allow-list (caller
     /// decides whether to require non-empty).
-    pub fn parse(input: &str) -> Result<Self, &'static str> {
+    pub fn parse(variable: &str, input: &str) -> Result<Self, String> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Ok(Self::empty());
@@ -142,12 +160,12 @@ impl SignAllowList {
             if entry.is_empty() {
                 continue;
             }
-            let (caller, prefix_list) = entry.split_once('=').ok_or(
-                "LEYLINE_SIGN_SIGN_ALLOW: entry missing '=' (want caller=prefix[,prefix...])",
-            )?;
+            let (caller, prefix_list) = entry.split_once('=').ok_or_else(|| {
+                format!("{variable}: entry missing '=' (want caller=prefix[,prefix...])")
+            })?;
             let caller = caller.trim().to_owned();
             if caller.is_empty() {
-                return Err("LEYLINE_SIGN_SIGN_ALLOW: empty caller name");
+                return Err(format!("{variable}: empty caller name"));
             }
             let mut prefixes = Vec::new();
             for prefix in prefix_list.split(',') {
@@ -158,14 +176,14 @@ impl SignAllowList {
                 prefixes.push(p.to_owned());
             }
             if prefixes.is_empty() {
-                return Err("LEYLINE_SIGN_SIGN_ALLOW: caller has no prefixes");
+                return Err(format!("{variable}: caller has no prefixes"));
             }
             map.entry(caller).or_default().extend(prefixes);
         }
         Ok(Self { map })
     }
 
-    /// Is `caller` permitted to sign over `url`?
+    /// Is `caller` permitted to name `url`?
     ///
     /// Match rule:
     ///   1. If `caller` has an exact entry, any of its prefixes match → true.
@@ -246,14 +264,14 @@ impl std::fmt::Display for ResolveAllowViolation {
     }
 }
 
-/// Validate the parsed `LEYLINE_SIGN_RESOLVE_ALLOW` entries against the
+/// Validate every caller's `LEYLINE_SIGN_RESOLVE_ALLOW` prefixes against the
 /// signing-key substring blocklist. Returns Ok if every prefix is safe,
-/// or a non-empty `Vec` of violations otherwise.
+/// or a non-empty `Vec` of violations, in prefix order, otherwise.
 ///
-/// Empty input is Ok (deny-all is already safe).
-pub fn validate_resolve_allow_prefixes(
-    entries: &[String],
-) -> Result<(), Vec<ResolveAllowViolation>> {
+/// An empty list is Ok (deny-all is already safe).
+pub fn validate_resolve_allow(allow: &CallerAllowList) -> Result<(), Vec<ResolveAllowViolation>> {
+    let mut entries: Vec<&String> = allow.map.values().flatten().collect();
+    entries.sort();
     let mut violations = Vec::new();
     for entry in entries {
         let lower = entry.to_ascii_lowercase();
@@ -278,9 +296,13 @@ pub fn validate_resolve_allow_prefixes(
 mod tests {
     use super::*;
 
+    fn parse(input: &str) -> Result<CallerAllowList, String> {
+        CallerAllowList::parse("LEYLINE_SIGN_SIGN_ALLOW", input)
+    }
+
     #[test]
     fn empty_denies_everything() {
-        let a = SignAllowList::empty();
+        let a = CallerAllowList::empty();
         assert!(!a.is_allowed("router", "keychain://anything"));
         assert!(!a.is_allowed("*", "keychain://anything"));
         assert!(a.is_empty());
@@ -288,7 +310,7 @@ mod tests {
 
     #[test]
     fn exact_caller_match() {
-        let a = SignAllowList::from_pairs([("router", "keychain://com.cloister/master-sk")]);
+        let a = CallerAllowList::from_pairs([("router", "keychain://com.cloister/master-sk")]);
         assert!(a.is_allowed("router", "keychain://com.cloister/master-sk"));
         assert!(!a.is_allowed("notme", "keychain://com.cloister/master-sk"));
         assert!(!a.is_allowed("router", "keychain://other"));
@@ -296,7 +318,7 @@ mod tests {
 
     #[test]
     fn wildcard_caller() {
-        let a = SignAllowList::from_pairs([("*", "file:///etc/seed")]);
+        let a = CallerAllowList::from_pairs([("*", "file:///etc/seed")]);
         assert!(a.is_allowed("anybody", "file:///etc/seed"));
         assert!(a.is_allowed("nobody", "file:///etc/seed"));
         assert!(!a.is_allowed("anybody", "keychain://x"));
@@ -306,7 +328,7 @@ mod tests {
     fn caller_specific_overrides_not_wildcard_fallthrough() {
         // router has its own prefix; * has a different prefix. router
         // should still benefit from * when router's list doesn't match.
-        let a = SignAllowList::from_pairs([
+        let a = CallerAllowList::from_pairs([
             ("router", "keychain://com.cloister/master-sk"),
             ("*", "file:///allowed/for/all"),
         ]);
@@ -318,14 +340,14 @@ mod tests {
 
     #[test]
     fn parse_single_pair() {
-        let a = SignAllowList::parse("router=keychain://master-sk").unwrap();
+        let a = parse("router=keychain://master-sk").unwrap();
         assert_eq!(a.caller_count(), 1);
         assert!(a.is_allowed("router", "keychain://master-sk"));
     }
 
     #[test]
     fn parse_multiple_callers() {
-        let a = SignAllowList::parse("router=keychain://master-sk;notme=keyring://notme/cloister")
+        let a = parse("router=keychain://master-sk;notme=keyring://notme/cloister")
             .unwrap();
         assert_eq!(a.caller_count(), 2);
         assert!(a.is_allowed("router", "keychain://master-sk"));
@@ -335,7 +357,7 @@ mod tests {
 
     #[test]
     fn parse_multiple_prefixes_per_caller() {
-        let a = SignAllowList::parse("router=keychain://a,keychain://b").unwrap();
+        let a = parse("router=keychain://a,keychain://b").unwrap();
         assert!(a.is_allowed("router", "keychain://a-something"));
         assert!(a.is_allowed("router", "keychain://b-other"));
         assert!(!a.is_allowed("router", "keychain://c"));
@@ -343,47 +365,109 @@ mod tests {
 
     #[test]
     fn parse_wildcard() {
-        let a = SignAllowList::parse("*=file:///seed").unwrap();
+        let a = parse("*=file:///seed").unwrap();
         assert!(a.is_allowed("any", "file:///seed-1"));
     }
 
     #[test]
     fn parse_empty_input_is_empty_allowlist() {
-        assert!(SignAllowList::parse("").unwrap().is_empty());
-        assert!(SignAllowList::parse("   ").unwrap().is_empty());
+        assert!(parse("").unwrap().is_empty());
+        assert!(parse("   ").unwrap().is_empty());
     }
 
     #[test]
     fn parse_rejects_malformed() {
-        assert!(SignAllowList::parse("noequals").is_err());
-        assert!(SignAllowList::parse("=novalue").is_err());
-        assert!(SignAllowList::parse("nokey=").is_err());
-        assert!(SignAllowList::parse("router=a;noequals").is_err());
+        assert!(parse("noequals").is_err());
+        assert!(parse("=novalue").is_err());
+        assert!(parse("nokey=").is_err());
+        assert!(parse("router=a;noequals").is_err());
     }
 
     #[test]
     fn parse_skips_empty_segments() {
         // Operator might leave a trailing semicolon. Tolerate it.
-        let a = SignAllowList::parse("router=a;;").unwrap();
+        let a = parse("router=a;;").unwrap();
         assert!(a.is_allowed("router", "a-prefix"));
     }
 
-    // ── validate_resolve_allow_prefixes (cloister-9bee1f) ────────────────
+    #[test]
+    fn a_refusal_names_the_variable() {
+        for input in ["noequals", "=novalue", "nokey="] {
+            let e = CallerAllowList::parse("THE_VARIABLE", input).unwrap_err();
+            assert!(e.starts_with("THE_VARIABLE: "), "{e}");
+        }
+    }
 
-    fn v(prefixes: &[&str]) -> Vec<String> {
-        prefixes.iter().map(|s| (*s).to_owned()).collect()
+    // ── LEYLINE_SIGN_RESOLVE_ALLOW ───────────────────────────────────────
+
+    /// (value, caller, URL, allowed)
+    const RESOLVE_VECTORS: &[(&str, &str, &str, bool)] = &[
+        ("vault=keychain://v;notme=keyring://n", "vault", "keychain://v-1", true),
+        ("vault=keychain://v;notme=keyring://n", "notme", "keyring://n", true),
+        ("vault=keychain://v;notme=keyring://n", "vault", "keyring://n", false),
+        ("vault=keychain://v;notme=keyring://n", "notme", "keychain://v-1", false),
+        ("vault=keychain://v;notme=keyring://n", "other", "keychain://v-1", false),
+        ("vault=keychain://v,file:///k", "vault", "file:///k", true),
+        ("vault=keychain://v;*=file:///k", "other", "file:///k", true),
+        (" vault = keychain://v ", "vault", "keychain://v", true),
+        // Without a caller, every caller's.
+        ("keychain://v", "vault", "keychain://v-1", true),
+        ("keychain://v, file:///k", "anonymous", "file:///k", true),
+        ("keychain://v", "vault", "keyring://n", false),
+        ("keychain://v?a=b,file:///k", "vault", "keychain://v?a=b", true),
+        ("keychain://v?a=b,file:///k", "vault", "file:///k", true),
+        ("keychain://v?a=b", "keychain://v?a", "b", false),
+        ("", "vault", "keychain://v", false),
+        (" , ", "vault", "keychain://v", false),
+    ];
+
+    #[test]
+    fn a_caller_resolves_its_own_prefixes_and_no_others() {
+        for (value, caller, url, allowed) in RESOLVE_VECTORS {
+            let a = CallerAllowList::parse_resolve(value).unwrap();
+            assert_eq!(a.is_allowed(caller, url), *allowed, "{value:?} {caller} {url}");
+        }
+    }
+
+    #[test]
+    fn a_resolve_list_without_a_caller_refuses_a_caller_separator() {
+        for value in ["keychain://a;keychain://b", "keychain://a;vault=keychain://b", ";"] {
+            let e = CallerAllowList::parse_resolve(value).unwrap_err();
+            assert!(e.starts_with("LEYLINE_SIGN_RESOLVE_ALLOW: "), "{e}");
+        }
+        let e = CallerAllowList::parse_resolve("vault=keychain://a;keychain://b").unwrap_err();
+        assert!(e.starts_with("LEYLINE_SIGN_RESOLVE_ALLOW: "), "{e}");
+    }
+
+    #[test]
+    fn a_resolve_entry_that_names_a_signing_key_is_refused_in_either_form() {
+        for value in [
+            "keychain://com.cloister/kek,keychain://com.cloister/master-sk",
+            "vault=keychain://com.cloister/kek;notme=keychain://com.cloister/master-sk",
+        ] {
+            let a = CallerAllowList::parse_resolve(value).unwrap();
+            let e = validate_resolve_allow(&a).unwrap_err();
+            assert_eq!(e.len(), 1, "{value}");
+            assert_eq!(e[0].prefix, "keychain://com.cloister/master-sk");
+        }
+    }
+
+    // ── validate_resolve_allow (cloister-9bee1f) ─────────────────────────
+
+    fn v(prefixes: &[&str]) -> CallerAllowList {
+        CallerAllowList::from_pairs(prefixes.iter().map(|p| ("vault", *p)))
     }
 
     #[test]
     fn resolve_allow_empty_input_is_safe() {
-        assert!(validate_resolve_allow_prefixes(&[]).is_ok());
+        assert!(validate_resolve_allow(&v(&[])).is_ok());
     }
 
     #[test]
     fn resolve_allow_safe_vault_kek_prefix_passes() {
         // The textbook deploy: vault-KEK family with no signing-key tokens.
         assert!(
-            validate_resolve_allow_prefixes(&v(&[
+            validate_resolve_allow(&v(&[
                 "keychain://com.cloister/vault-kek-",
                 "file:///etc/cloister/vault-kek",
             ]))
@@ -394,7 +478,7 @@ mod tests {
     #[test]
     fn resolve_allow_rejects_master_sk_compound() {
         let err =
-            validate_resolve_allow_prefixes(&v(&["keychain://com.cloister/vault-kek-master-sk"]))
+            validate_resolve_allow(&v(&["keychain://com.cloister/vault-kek-master-sk"]))
                 .unwrap_err();
         assert_eq!(err.len(), 1);
         assert_eq!(err[0].matched, "master-sk");
@@ -403,35 +487,35 @@ mod tests {
     #[test]
     fn resolve_allow_rejects_bare_master() {
         let err =
-            validate_resolve_allow_prefixes(&v(&["keychain://com.cloister/master-"])).unwrap_err();
+            validate_resolve_allow(&v(&["keychain://com.cloister/master-"])).unwrap_err();
         assert_eq!(err[0].matched, "master");
     }
 
     #[test]
     fn resolve_allow_rejects_signing_token() {
         let err =
-            validate_resolve_allow_prefixes(&v(&["keychain://com.cloister/signing-"])).unwrap_err();
+            validate_resolve_allow(&v(&["keychain://com.cloister/signing-"])).unwrap_err();
         // "signing-key" doesn't match the bare "signing-" but "signing" does.
         assert_eq!(err[0].matched, "signing");
     }
 
     #[test]
     fn resolve_allow_rejects_dash_sk_suffix() {
-        let err = validate_resolve_allow_prefixes(&v(&["keychain://com.cloister/router-sk"]))
+        let err = validate_resolve_allow(&v(&["keychain://com.cloister/router-sk"]))
             .unwrap_err();
         assert_eq!(err[0].matched, "-sk");
     }
 
     #[test]
     fn resolve_allow_rejects_underscore_sk_suffix() {
-        let err = validate_resolve_allow_prefixes(&v(&["keychain://com.cloister/router_sk"]))
+        let err = validate_resolve_allow(&v(&["keychain://com.cloister/router_sk"]))
             .unwrap_err();
         assert_eq!(err[0].matched, "_sk");
     }
 
     #[test]
     fn resolve_allow_is_case_insensitive() {
-        let err = validate_resolve_allow_prefixes(&v(&["KEYCHAIN://COM.CLOISTER/MASTER-SK"]))
+        let err = validate_resolve_allow(&v(&["KEYCHAIN://COM.CLOISTER/MASTER-SK"]))
             .unwrap_err();
         assert_eq!(err[0].matched, "master-sk");
     }
@@ -439,7 +523,7 @@ mod tests {
     #[test]
     fn resolve_allow_collects_all_violations_not_just_first() {
         // Operator gets one clean error report, not one-fix-restart-repeat.
-        let err = validate_resolve_allow_prefixes(&v(&[
+        let err = validate_resolve_allow(&v(&[
             "keychain://com.cloister/vault-kek-",         // safe
             "keychain://com.cloister/master-sk",          // rejected
             "keychain://com.cloister/backup-signing-key", // rejected
@@ -454,7 +538,7 @@ mod tests {
     #[test]
     fn resolve_allow_violation_display_names_the_substring_and_the_prefix() {
         let err =
-            validate_resolve_allow_prefixes(&v(&["keychain://com.cloister/vault-kek-master-sk"]))
+            validate_resolve_allow(&v(&["keychain://com.cloister/vault-kek-master-sk"]))
                 .unwrap_err();
         let s = format!("{}", err[0]);
         assert!(s.contains("master-sk"));
@@ -469,7 +553,7 @@ mod tests {
         // diagnosis is more useful to the operator than the generic
         // "-sk" alone.
         let err =
-            validate_resolve_allow_prefixes(&v(&["keychain://com.cloister/master-sk-mirror"]))
+            validate_resolve_allow(&v(&["keychain://com.cloister/master-sk-mirror"]))
                 .unwrap_err();
         assert_eq!(err.len(), 1);
         assert_eq!(err[0].matched, "master-sk");

@@ -50,6 +50,34 @@ The signing/verification wiring in the CLI is opt-in via `LEYLINE_HEAD_SIGNING_K
   `leyline_verify_cert_path`: `0` either, `1` Interlace, `2` Signet), so a
   trusted issuer cannot present the other profile's claims.
 
+## The key helper (`leyline-sign-helper`, feature `host`)
+
+Signs with, or resolves, a key its host's keystore holds, over HTTP: `POST
+/sign`, `GET /resolve`, `GET /healthz` (cloister ADR-0019).
+
+- **Who may ask.** `LEYLINE_SIGN_CALLER_TOKENS=<caller>=<token>[,…]` names
+  callers by bearer token. `--require-auth` refuses to start without it.
+- **For which keys.** `LEYLINE_SIGN_SIGN_ALLOW` and
+  `LEYLINE_SIGN_RESOLVE_ALLOW` list the URL prefixes each caller may name, as
+  `<caller>=<prefix>[,<prefix>…][;…]`; the caller `*` is every caller.
+  `--require-sign-allow` and `--require-resolve-allow` refuse to start with an
+  empty list. An empty resolve list denies every URL; an empty sign list allows
+  every one. A resolve entry that could name a signing key is refused at start.
+  A resolve list that names no caller, `<prefix>[,<prefix>…]`, is `*`'s.
+- **Where.** `--bind 127.0.0.1:8786` by default, and no address but a loopback
+  one. `--bind unix:<absolute path>` binds a unix socket of mode 0600 instead.
+  - Only the helper's user may be able to write the socket's directory, and
+    only that user or root to replace the directory or one above it. The mode
+    bits say so; ACLs are not read.
+  - `--peer-uid <uid>`, once per user and at least once, names whose processes
+    may connect. The helper asks the kernel for a connection's user and closes
+    one it does not name before reading its request.
+  - The token is required over the socket as over TCP. The user says who may
+    speak to the helper; callers of one user share a uid, so the token says
+    which of them is speaking.
+  - A socket a dead helper left is replaced. One that answers is in use, and
+    the helper exits with status 3, as for a port in use.
+
 ## CMS + jj commit signing
 
 - **Certificate** — Ed25519 self-signed X.509 certificate generation.

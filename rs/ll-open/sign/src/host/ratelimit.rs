@@ -17,9 +17,8 @@
 // caller_name "anonymous" so the limiter still works without auth
 // configured (existing integration tests).
 //
-// Future: when we switch to UDS, SO_PEERCRED would let us tie the
-// authenticated caller_name to the peer process UID for additional
-// defense-in-depth.
+// Over a unix socket the peer's user is checked before the request is read
+// (host/listen.rs). It is not the key: callers of one user share a uid.
 
 use std::collections::HashMap;
 use std::sync::Arc;

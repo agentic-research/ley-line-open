@@ -58,7 +58,8 @@ v0.34.0 is the next release. Its work:
   (`apiVersion` `config.leyline/v1`) with `--check-config` and
   `--print-config`; runtime `LEYLINE_*`/`LLO_*` configuration is removed;
   `configDigest` is recorded in `status`, the `RunReceipt` and
-  `RunOutcome`; the sign helper adopts its document; release binaries carry
+  `RunOutcome`; the sign helper adopts its document, which first gains the
+  unix socket and per-caller resolve list the helper has; release binaries carry
   the NFS `mount`, so a release download can run the leyline-fs mount
   (consumers `cloister-55e6cd`, `cloister-0bc3d5`, `mache-0be425`). PR1, the
   specification, vectors, Python reference and the `leyline-runtime`

@@ -921,6 +921,12 @@ schema states a rule (D2 `x-leyline-default`) and `--print-config` shows its val
 | `--require-auth` | `auth.required` | boolean | `true` (today `false`) | Default-deny; dev mode states `false`. Flag removed (D10). |
 | `--require-sign-allow` | `signAllow.required` | boolean | `true` (today `false`) | Same. Flag removed. |
 
+**Since this table was drawn** (2026-12-31, cloister's asks 21 and 22) the helper gained `--bind
+unix:<path>`, `--peer-uid`, `--require-resolve-allow` and a `LEYLINE_SIGN_RESOLVE_ALLOW` per caller.
+`SignHelperConfig` expresses none of them. Before the helper reads it, `bind` takes `unix:<path>`,
+`peerUids` names the socket's users, and `resolveAllow` takes `required` and `callers` as `signAllow`
+does.
+
 ### Environment variables read at runtime (24)
 
 | Variable | Read at | Key / disposition | Type | Default |

@@ -37,7 +37,7 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::{Deserialize, Serialize};
 use tower_http::limit::RequestBodyLimitLayer;
 
-use crate::host::allowlist::SignAllowList;
+use crate::host::allowlist::CallerAllowList;
 use crate::host::auth::{AuthConfig, authenticate};
 use crate::host::cache::KeyCache;
 use crate::host::error::HelperError;
@@ -57,16 +57,17 @@ pub struct AppState {
     pub limiter: RateLimiter,
     pub started: Instant,
     pub auth: Arc<AuthConfig>,
-    /// URL prefixes the operator has explicitly authorized `/resolve` to
-    /// hand bytes back for. Default empty = deny all (threat-model §15.1).
-    /// Production deploys set this via LEYLINE_SIGN_RESOLVE_ALLOW env.
-    pub resolve_allow: Arc<Vec<String>>,
+    /// Per-caller URL prefixes the operator has explicitly authorized
+    /// `/resolve` to hand bytes back for. Default empty = deny all
+    /// (threat-model §15.1). Production deploys set this via the
+    /// LEYLINE_SIGN_RESOLVE_ALLOW env.
+    pub resolve_allow: Arc<CallerAllowList>,
     /// Per-caller URL allow-list for `/sign`. Empty = no gate (back-compat
     /// for existing integration tests). Production deploys set this via
     /// `LEYLINE_SIGN_SIGN_ALLOW` env and pass `--require-sign-allow` to
     /// refuse-on-empty at startup. Closes 2026-05-13 cycle Cross-cut A
     /// (trust-root F2 + isolation F-iso-1).
-    pub sign_allow: Arc<SignAllowList>,
+    pub sign_allow: Arc<CallerAllowList>,
 }
 
 impl AppState {
@@ -82,16 +83,16 @@ impl AppState {
             limiter: RateLimiter::new(rate_per_sec),
             started: Instant::now(),
             auth: Arc::new(AuthConfig::Disabled),
-            resolve_allow: Arc::new(Vec::new()),
-            sign_allow: Arc::new(SignAllowList::empty()),
+            resolve_allow: Arc::new(CallerAllowList::empty()),
+            sign_allow: Arc::new(CallerAllowList::empty()),
         }
     }
 
     /// Production-shape constructor. Auth + /resolve allow-list explicit;
     /// `/sign` allow-list defaults to empty (no gate). Use
     /// `with_full_config` to pin a sign allow-list.
-    pub fn with_config(rate_per_sec: u32, auth: AuthConfig, resolve_allow: Vec<String>) -> Self {
-        Self::with_full_config(rate_per_sec, auth, resolve_allow, SignAllowList::empty())
+    pub fn with_config(rate_per_sec: u32, auth: AuthConfig, resolve_allow: CallerAllowList) -> Self {
+        Self::with_full_config(rate_per_sec, auth, resolve_allow, CallerAllowList::empty())
     }
 
     /// Full production-shape constructor including the `/sign` per-caller
@@ -99,8 +100,8 @@ impl AppState {
     pub fn with_full_config(
         rate_per_sec: u32,
         auth: AuthConfig,
-        resolve_allow: Vec<String>,
-        sign_allow: SignAllowList,
+        resolve_allow: CallerAllowList,
+        sign_allow: CallerAllowList,
     ) -> Self {
         Self {
             cache: KeyCache::new(),
@@ -295,8 +296,8 @@ pub struct ResolveQuery {
 /// §15.1 (cloister-7aaab1): without the allow-list this endpoint would
 /// return raw bytes for ANY URL, including signing-key URLs (master_sk).
 /// Default deny-all; production deploys set
-/// `LEYLINE_SIGN_RESOLVE_ALLOW=<comma-separated-prefixes>` to authorize
-/// vault-KEK URLs and nothing else.
+/// `LEYLINE_SIGN_RESOLVE_ALLOW=<caller>=<prefix>[,<prefix>...][;...]` to
+/// authorize the vault to read vault-KEK URLs and nothing else.
 async fn get_resolve(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -327,13 +328,9 @@ async fn get_resolve(
         return HelperError::RateLimited.into_response();
     }
     // Threat-model §15.1: check allow-list BEFORE touching keystore. Empty
-    // allow-list = deny-all. Match by URL prefix (operator declares which
-    // URL families /resolve may emit).
-    let allowed = state
-        .resolve_allow
-        .iter()
-        .any(|prefix| q.url.starts_with(prefix.as_str()));
-    if !allowed {
+    // allow-list = deny-all. Match by the caller's URL prefixes (operator
+    // declares which URL families /resolve may give each caller).
+    if !state.resolve_allow.is_allowed(&caller, &q.url) {
         tracing::warn!(
             target: "leyline_sign_helper",
             op = "resolve",

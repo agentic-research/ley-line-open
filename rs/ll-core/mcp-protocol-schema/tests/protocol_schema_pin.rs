@@ -39,21 +39,27 @@
 //!
 //! ## Offline by construction
 //!
-//! The schema is vendored at `schema/mcp/`. A gate that fetches its own
+//! The schemas are vendored in this crate. A gate that fetches its own
 //! spec fails open the moment the network does.
 
 use leyline_mcp_protocol_schema::{
-    PINNED_REVISION, PINNED_SHA256, SOURCE_URL, vendored_relative_path,
+    PINNED_REVISION, PINNED_SHA256, PREVIOUS_REVISION, PREVIOUS_SHA256, SOURCE_URL,
+    previous_relative_path, vendored_relative_path,
 };
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+fn in_crate(relative: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative)
+}
+
 fn vendored_path() -> PathBuf {
-    PathBuf::from(format!(
-        "{}/{}",
-        env!("CARGO_MANIFEST_DIR"),
-        vendored_relative_path()
-    ))
+    in_crate(&vendored_relative_path())
+}
+
+fn previous_doc() -> serde_json::Value {
+    let bytes = std::fs::read(in_crate(&previous_relative_path())).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 fn vendored_bytes() -> Vec<u8> {
@@ -93,23 +99,25 @@ fn hex_lower(bytes: &[u8]) -> String {
 fn the_pinned_digest_matches_the_vendored_file() {
     // The digest, not the revision string, is the load-bearing half of
     // the pin (see module docs on this crate's `lib.rs`). Re-derive
-    // rather than trust: if the vendored bytes ever drift from
-    // PINNED_SHA256 — hand-edited, re-fetched from a moved `main`, or
+    // rather than trust: if the vendored bytes ever drift from their
+    // pin — hand-edited, re-fetched from a moved `main`, or
     // the wrong revision copied in — this fails instead of silently
     // shipping a mismatch between the claimed and actual pin.
-    let bytes = vendored_bytes();
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let actual = hex_lower(&hasher.finalize());
-    assert_eq!(
-        actual,
-        PINNED_SHA256,
-        "the vendored MCP wire schema at {} no longer hashes to \
-         PINNED_SHA256. Either the file was edited in place (re-derive and \
-         update the constant deliberately, with a comment explaining why) \
-         or the wrong content was vendored under this filename.",
-        vendored_path().display(),
-    );
+    for (path, pinned) in [
+        (vendored_path(), PINNED_SHA256),
+        (in_crate(&previous_relative_path()), PREVIOUS_SHA256),
+    ] {
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            hex_lower(&Sha256::digest(&bytes)),
+            pinned,
+            "the vendored MCP wire schema at {} no longer hashes to its \
+             pin. Either the file was edited in place (re-derive and \
+             update the constant deliberately, with a comment explaining why) \
+             or the wrong content was vendored under this filename.",
+            path.display(),
+        );
+    }
 }
 
 #[test]
@@ -125,6 +133,7 @@ fn the_vendored_schema_is_tracked_by_git() {
     let out = match std::process::Command::new("git")
         .args(["ls-files", "--error-unmatch"])
         .arg(&path)
+        .arg(in_crate(&previous_relative_path()))
         .output()
     {
         Ok(o) => o,
@@ -140,7 +149,7 @@ fn the_vendored_schema_is_tracked_by_git() {
 
     assert!(
         out.status.success(),
-        "the vendored MCP wire schema at {} is NOT tracked by git, so it \
+        "a vendored MCP wire schema beside {} is NOT tracked by git, so it \
          will be absent on a clean checkout even though it is present \
          here. `.gitignore` denies by default (line 3 is `*`); confirm the \
          `!schema/**` allow rule from ley-line-open-891dd5 still covers \
@@ -336,4 +345,33 @@ fn no_initialize_method_in_the_generated_set() {
         !leyline_mcp_protocol_schema::METHODS.contains(&"initialize"),
         "SEP-2567/2575 removed initialize; the 2026-07-28 fact set cannot contain it"
     );
+}
+
+#[test]
+fn the_previous_revision_is_the_one_with_the_initialize_lifecycle() {
+    // What a consumer vendors it for: a legacy client opens with
+    // `initialize`, which the pinned revision removed. The pinned file under
+    // this name would refuse every such message.
+    assert_eq!(PREVIOUS_REVISION, "2025-11-25");
+    let doc = previous_doc();
+    let request = jsonschema::validator_for(&serde_json::json!({
+        "$schema": doc["$schema"],
+        "$ref": "#/$defs/InitializeRequest",
+        "$defs": doc["$defs"],
+    }))
+    .expect("the previous revision compiles as a JSON Schema");
+    let initialize = |method: &str| {
+        serde_json::json!({
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": {
+                "protocolVersion": PREVIOUS_REVISION,
+                "capabilities": {},
+                "clientInfo": { "name": "client", "version": "1" },
+            },
+        })
+    };
+    assert!(request.is_valid(&initialize("initialize")));
+    assert!(!request.is_valid(&initialize("server/discover")));
 }

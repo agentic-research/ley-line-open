@@ -16,7 +16,7 @@
 //!
 //! # How the pin is enforced
 //!
-//! `build.rs` reads the vendored `schema/mcp/protocol.<REV>.json`,
+//! `build.rs` reads the vendored `protocol.<REV>.json` in this crate,
 //! fails COMPILATION on a digest mismatch, and derives every exported
 //! constant from the verified bytes: the `METHOD_*` constants and
 //! [`METHODS`] are the schema definitions' `properties.method.const`
@@ -26,6 +26,14 @@
 //! surface. `tests/protocol_schema_pin.rs` independently re-derives
 //! the digest and cross-checks the generated set against its own read
 //! of the JSON, so the generator itself cannot silently drift either.
+//!
+//! # The previous revision
+//!
+//! `protocol.2025-11-25.json` is vendored and pinned the same way, for a
+//! consumer that still answers that revision's clients: cloister reads each
+//! legacy message by its own revision's schema. Every `METHOD_*` constant is
+//! the pinned revision's; a method only the previous one defines
+//! (`initialize`) has none here.
 //!
 //! # Consumers
 //!
@@ -42,4 +50,10 @@ include!(concat!(env!("OUT_DIR"), "/protocol_facts.rs"));
 /// and an eventual crates.io package both carry the pin.
 pub fn vendored_relative_path() -> String {
     format!("protocol.{PINNED_REVISION}.json")
+}
+
+/// Path to the previous revision's vendored schema, relative to this crate's
+/// manifest dir.
+pub fn previous_relative_path() -> String {
+    format!("protocol.{PREVIOUS_REVISION}.json")
 }

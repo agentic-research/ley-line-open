@@ -12,7 +12,8 @@
 //! So this script is now the single authority:
 //!
 //! 1. It reads the vendored bytes and FAILS COMPILATION unless their
-//!    sha256 equals [`EXPECTED_SHA256`]. A tampered, truncated, or
+//!    sha256 equals [`EXPECTED_SHA256`] ([`PREVIOUS_SHA256`] for the
+//!    revision before it, vendored beside it). A tampered, truncated, or
 //!    swapped schema cannot produce a compiling crate.
 //! 2. Every protocol fact the crate exports is GENERATED from those
 //!    verified bytes: the method-name constants are the
@@ -25,7 +26,7 @@
 //!    the pin claims (SEP-2567/SEP-2575 removed `initialize`; that
 //!    absence is the 2026-07-28 revision's defining change).
 //!
-//! The one hand-typed value left anywhere is [`EXPECTED_SHA256`] itself
+//! The only hand-typed values left anywhere are the two sha256 pins
 //! — the root of trust has to live somewhere, and a digest is the only
 //! kind of fact that verifies rather than trusts its subject.
 
@@ -42,6 +43,16 @@ use sha2::{Digest, Sha256};
 /// protocol-version value peers exchange.
 const REVISION: &str = "2026-07-28";
 
+/// The revision before [`REVISION`], vendored beside it for a consumer that
+/// still answers that revision's clients (its `initialize` lifecycle and GET
+/// stream). Verified on every build like the pinned one; no constant but its
+/// name and digest is generated from it, so [`REVISION`] stays the one
+/// revision this repository's own code speaks.
+const PREVIOUS_REVISION: &str = "2025-11-25";
+
+/// sha256 of the vendored [`PREVIOUS_REVISION`] schema bytes.
+const PREVIOUS_SHA256: &str = "268a5f82ba70fd7e4b6dc4aa1e64f116f74b4d0edcb69dc046829c79dd4e97e7";
+
 /// Canonical upstream source, recorded for provenance. Never fetched
 /// here — the digest below is what is actually checked.
 const SOURCE_URL: &str = "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/main/schema/2026-07-28/schema.json";
@@ -53,35 +64,8 @@ const SOURCE_URL: &str = "https://raw.githubusercontent.com/modelcontextprotocol
 const EXPECTED_SHA256: &str = "ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203";
 
 fn main() {
-    // Inside the crate directory, not the repo-root schema/ convention:
-    // the crate must be self-contained so scratch builds that copy only
-    // the cargo workspace (cargo-mutants' baseline broke on the root
-    // path) and an eventual crates.io package both carry their pin.
-    let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-    let schema_path = Path::new(&manifest_dir).join(format!("protocol.{REVISION}.json"));
-    // Re-run when the vendored bytes change — the whole point is that a
-    // schema edit re-derives every fact (or fails the digest gate).
-    println!("cargo::rerun-if-changed={}", schema_path.display());
-
-    let bytes = fs::read(&schema_path).unwrap_or_else(|e| {
-        panic!(
-            "cannot read the vendored MCP wire schema at {}: {e}. \
-             The pin is the file + its digest; a missing file fails the build.",
-            schema_path.display()
-        )
-    });
-
-    let derived = hex(&Sha256::digest(&bytes));
-    assert_eq!(
-        derived,
-        EXPECTED_SHA256,
-        "vendored schema digest mismatch for {}: the bytes on disk are not \
-         the pinned 2026-07-28 revision. Refusing to generate protocol \
-         facts from unverified bytes. If the pin is being bumped \
-         deliberately, update EXPECTED_SHA256 in build.rs together with \
-         the vendored file (and its filename revision).",
-        schema_path.display()
-    );
+    let bytes = verified(REVISION, EXPECTED_SHA256);
+    verified(PREVIOUS_REVISION, PREVIOUS_SHA256);
 
     let schema: serde_json::Value =
         serde_json::from_slice(&bytes).expect("digest-verified schema must parse as JSON");
@@ -132,7 +116,13 @@ fn main() {
          pub const SOURCE_URL: &str = \"{SOURCE_URL}\";\n\n\
          /// sha256 the vendored bytes were verified against when this\n\
          /// crate compiled. A mismatch fails the BUILD, not a test.\n\
-         pub const PINNED_SHA256: &str = \"{EXPECTED_SHA256}\";\n"
+         pub const PINNED_SHA256: &str = \"{EXPECTED_SHA256}\";\n\n\
+         /// The revision before the pinned one, vendored for a consumer that\n\
+         /// still answers its clients. Nothing else here is generated from it.\n\
+         pub const PREVIOUS_REVISION: &str = \"{PREVIOUS_REVISION}\";\n\n\
+         /// sha256 the previous revision's bytes were verified against when\n\
+         /// this crate compiled.\n\
+         pub const PREVIOUS_SHA256: &str = \"{PREVIOUS_SHA256}\";\n"
     );
     for m in &methods {
         let _ = writeln!(
@@ -157,6 +147,41 @@ fn main() {
     let out_path =
         Path::new(&env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("protocol_facts.rs");
     fs::write(&out_path, out).expect("write generated protocol facts");
+}
+
+/// The vendored schema of `revision`, whose sha256 must be `expected`: any
+/// other bytes fail the build.
+fn verified(revision: &str, expected: &str) -> Vec<u8> {
+    // Inside the crate directory, not the repo-root schema/ convention:
+    // the crate must be self-contained so scratch builds that copy only
+    // the cargo workspace (cargo-mutants' baseline broke on the root
+    // path) and an eventual crates.io package both carry their pin.
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let schema_path = Path::new(&manifest_dir).join(format!("protocol.{revision}.json"));
+    // Re-run when the vendored bytes change — the whole point is that a
+    // schema edit re-derives every fact (or fails the digest gate).
+    println!("cargo::rerun-if-changed={}", schema_path.display());
+
+    let bytes = fs::read(&schema_path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read the vendored MCP wire schema at {}: {e}. \
+             The pin is the file + its digest; a missing file fails the build.",
+            schema_path.display()
+        )
+    });
+
+    let derived = hex(&Sha256::digest(&bytes));
+    assert_eq!(
+        derived,
+        expected,
+        "vendored schema digest mismatch for {}: the bytes on disk are not \
+         the pinned {revision} revision. Refusing to generate protocol \
+         facts from unverified bytes. If the pin is being bumped \
+         deliberately, update its sha256 in build.rs together with \
+         the vendored file (and its filename revision).",
+        schema_path.display()
+    );
+    bytes
 }
 
 /// `tools/call` → `METHOD_TOOLS_CALL`, `sampling/createMessage` →

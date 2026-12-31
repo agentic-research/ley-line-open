@@ -81,18 +81,17 @@ impl PeerListener {
         // that start together each remove what the other just bound.
         let lock = std::fs::File::open(&directory).map_err(failed)?;
         lock.lock().map_err(failed)?;
-        match std::fs::symlink_metadata(&bound) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(failed(e)),
-            Ok(found) if !found.file_type().is_socket() => {
+        // A path that cannot be looked at is left to the bind, which fails.
+        if let Ok(found) = std::fs::symlink_metadata(&bound) {
+            if !found.file_type().is_socket() {
                 return Err(refuse("it exists and is not a socket".to_owned()));
             }
-            Ok(_) => match std::os::unix::net::UnixStream::connect(&bound) {
+            match std::os::unix::net::UnixStream::connect(&bound) {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                     std::fs::remove_file(&bound).map_err(failed)?;
                 }
                 _ => return Err(BindError::InUse(path.to_owned())),
-            },
+            }
         }
         // Until the mode is set the peer check alone holds others off.
         let socket = UnixListener::bind(&bound).map_err(failed)?;
@@ -119,16 +118,16 @@ impl PeerListener {
                 return false;
             }
         };
-        let named = self.peers.contains(&uid);
-        if !named {
-            tracing::warn!(
-                target: "leyline_sign_helper",
-                op = "accept",
-                outcome = "peer_forbidden",
-                uid,
-            );
+        if self.peers.contains(&uid) {
+            return true;
         }
-        named
+        tracing::warn!(
+            target: "leyline_sign_helper",
+            op = "accept",
+            outcome = "peer_forbidden",
+            uid,
+        );
+        false
     }
 }
 
@@ -162,8 +161,8 @@ impl Drop for PeerListener {
 /// in its place. Reads mode bits, not ACLs.
 fn check_directory(directory: &Path, user: u32) -> Result<(), String> {
     for (depth, at) in directory.ancestors().enumerate() {
-        let found =
-            std::fs::symlink_metadata(at).map_err(|e| format!("directory {}: {e}", at.display()))?;
+        let found = std::fs::symlink_metadata(at)
+            .map_err(|e| format!("directory {}: {e}", at.display()))?;
         let others_write = found.mode() & 0o022 != 0;
         let sticky = found.mode() & 0o1000 != 0;
         let held = if depth == 0 {
@@ -279,6 +278,17 @@ mod tests {
         assert!(UnixStream::connect(&path).await.is_ok());
         drop(live);
 
+        // A stream cannot connect to a datagram socket, dead or not.
+        let other = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        let second = PeerListener::bind(&path, vec![me()]);
+        assert!(matches!(second, Err(BindError::InUse(_))), "{second:?}");
+        std::os::unix::net::UnixDatagram::unbound()
+            .unwrap()
+            .connect(&path)
+            .unwrap();
+        drop(other);
+        std::fs::remove_file(&path).unwrap();
+
         std::fs::write(&path, "kept").unwrap();
         assert!(refusal(&path).contains("not a socket"));
         assert_eq!(std::fs::read(&path).unwrap(), b"kept");
@@ -290,7 +300,10 @@ mod tests {
         assert!(refusal(Path::new("/")).contains("names no file"));
         let (_root, dir) = directory(0o700);
         let unnamed = PeerListener::bind(&dir.join("s"), Vec::new());
-        assert!(matches!(unnamed, Err(BindError::Refused { .. })), "{unnamed:?}");
+        assert!(
+            matches!(unnamed, Err(BindError::Refused { .. })),
+            "{unnamed:?}"
+        );
         assert!(!dir.join("s").exists());
     }
 }

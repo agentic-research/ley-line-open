@@ -339,6 +339,10 @@ mod tests {
                 r#"Basic realm="a", realm="b", Bearer realm="c""#,
                 r#""realm" twice"#,
             ),
+            (
+                "Bearer realm=a b",
+                r#"is not readable at "b" (a comma belongs there)"#,
+            ),
         ] {
             let refused = bearer(field.as_bytes()).expect_err(field);
             assert!(refused.contains(why), "{field}: {refused}");

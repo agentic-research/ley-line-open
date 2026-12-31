@@ -13,21 +13,21 @@ made falsifiable.
 | File | Covers | Cases |
 |---|---|---|
 | [`injection-fixtures.json`](injection-fixtures.json) | All 5 injection strategies (`authorizationBearer`, `authorizationBasic`, `headerNamed`, `queryParam`, `bodyField`). Each case fixes (skill request, credential, upstream base, strategy params) and pins the byte-exact upstream request the proxy MUST produce. | 5 |
-| [`injection-collision.json`](injection-collision.json) | Skill-supplied field collides with vault injection. Header/body strategies OVERWRITE; query-param APPENDS. Behavior is intentional and pinned. | 4 |
+| [`injection-collision.json`](injection-collision.json) | Skill-supplied field collides with vault injection. Header/body strategies OVERWRITE; query-param APPENDS. A header is overwritten in whatever case it was sent, and an empty `bodyField` body is an empty object. Behavior is intentional and pinned. | 6 |
 | [`body-field-numbers.json`](body-field-numbers.json) | bodyField number serialization: ECMAScript Number form, and refusal of an integer literal no double carries exactly. | 3 |
 | [`proxy-envelope-canonical.json`](proxy-envelope-canonical.json) | The canonical request bytes that go into `X-Signet-Sig` (per `wire/proxy-envelope.md` §"Request canonicalization"). The URL is the full incoming proxy request URL. | 3 |
 | [`receipt-commitment.json`](receipt-commitment.json) | The canonical bytes that get hashed into a receipt commitment, the sha256 digest and the `Credential-Isolation-Receipt` header. The capability tag `cloister/credential-isolation/v1` is the first field — domain-separation guarantee. | 5 |
-| [`path-parsing.json`](path-parsing.json) | `/vault/proxy/<service>/<path>` parse — accept good shapes, reject bad ones. The 404-vs-400 boundary lives here. | 4 |
+| [`path-parsing.json`](path-parsing.json) | `/vault/proxy/<service>/<path>` parse — accept good shapes, reject bad ones. A rejected path is the Shape R 404. | 4 |
 | [`error-responses.json`](error-responses.json) | Byte-equal Shape R bodies for HTTP 401 and 404. | 3 |
 | [`reserved-response-headers.json`](reserved-response-headers.json) | Three headers the proxy never copies from the upstream: `Credential-Isolation-Receipt` and `Server`, which it sets, and `Interlace-Receipt`, which it never sends. All others pass through. | 2 |
-| [`proxied-calls.json`](proxied-calls.json) | One admitted call each: a redirect returned and not followed, cookies under an injected credential and under `passthrough`, a stream with no declared length, the upstream's own 503 and 429, a failed and an unknown request, a caller that went away, a body at and over the bound, and a `bodyField` body that is not JSON. Each pins what the upstream receives, what the caller receives and what the receipt records. | 12 |
+| [`proxied-calls.json`](proxied-calls.json) | One admitted call each: a redirect returned and not followed, cookies under an injected credential and under `passthrough`, a stream with no declared length, the upstream's own 503 and 429, a failed and an unknown request, a caller that went away, a body at and over the bound, a `bodyField` body that is not JSON, the lease and the caller's connection under every strategy, and the answers whose length is declared but never sent, or sent but never declared. Each pins what the upstream receives, what the caller receives and what the receipt records. | 22 |
 | [`adversarial-malformed-envelope.json`](adversarial-malformed-envelope.json) | Reject malformed lease envelopes — missing required header, malformed nonce / timestamp / signature. Tests the spec's pre-signature parse path. | 4 |
 | [`adversarial-credential-leak.json`](adversarial-credential-leak.json) | Reject receipt rows that commit to forbidden fields per README §"MUST NOT commit (security-load-bearing)" — credential value, `allowedSubs`, request/response body, query, KEK source. | 5 |
 | [`adversarial-tamper-canonical.json`](adversarial-tamper-canonical.json) | Tampered canonical bytes / tampered receipt fields produce a different digest than the attacker claims — the spec's "byte-equality is the defense" property. | 2 |
 
-**Total:** 12 JSON vector files. 52 distinct cases.
+**Total:** 12 JSON vector files. 64 distinct cases.
 
-## Adversarial coverage (3 of 12 files; 11 of 52 cases)
+## Adversarial coverage (3 of 12 files; 11 of 64 cases)
 
 - `adversarial-malformed-envelope.json` — pre-signature parse rejections
 - `adversarial-credential-leak.json` — MUST-NOT-COMMIT field enforcement

@@ -458,6 +458,7 @@ def run_proxied_calls() -> None:
                 **data["receipt_context"],
                 upstream_status=0, request_size_bytes=0, response_size_bytes=0,
             ),
+            method=ins["request"].get("method", "POST"),
             body_is_json=ins["request"].get("body_is_json", True),
         )
         response = None if out.response is None else {

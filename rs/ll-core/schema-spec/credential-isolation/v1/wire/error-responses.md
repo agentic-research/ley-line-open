@@ -38,6 +38,7 @@ Both are JSON with `Content-Type: application/json` +
 |---|---|
 | 401 | Lease verifier returned `{ok:false, status:401}` (no `INTERLACE_ROOT_PUBKEY`, expired cert, signature mismatch, etc.) |
 | 404 | Service name not declared in the manifest's `vaultProxyServices` registry |
+| 404 | The path names no service, or names one no manifest could declare (`test-vectors/path-parsing.json`). Answered before the lease is checked, which says nothing: no such service exists for any caller |
 | 404 | No credential row at `(subjectFp, service)` — vault DO 404 collapsed by the route |
 | 404 | Row exists but `peerFp ∉ allowedSubs` (already collapsed from 403 per cloister-aa9376 inside the DO; the route collapse preserves) |
 | 403 | (Reserved — currently no path emits 403 on the wire; both vault DO + route collapse 403→404) |
@@ -87,7 +88,7 @@ upstream.
 
 | HTTP status | Body | Trigger |
 |---|---|---|
-| 400 | `{"error":"bad_request","reason":"<what is wrong with the request>"}` | A caller the gates admitted sent a request the injection cannot serve as written, such as a `bodyField` call whose body is not JSON. The `reason` describes the request, never the credential. A proxy MUST NOT write it before the gates pass, since it says the service is declared. |
+| 400 | `{"error":"bad_request","reason":"<what is wrong with the request>"}` | A caller the gates admitted sent a request the injection cannot serve as written, such as a `bodyField` call whose body is not a JSON object. The `reason` describes the request, never the credential. A proxy MUST NOT write it before the gates pass, since it says the service is declared. |
 | 413 | `{"error":"request_too_large"}` | The body is over the bound in `proxy-envelope.md`, "Request body bound". Written before the lease is checked, the same for every service, declared or not. |
 
 ## Internal shapes (NOT on the wire)

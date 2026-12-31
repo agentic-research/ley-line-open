@@ -19,7 +19,13 @@ BODY_BOUND = 4 * 1024 * 1024
 CONNECTION_FIELDS = frozenset({
     "connection", "keep-alive", "proxy-connection", "te", "transfer-encoding", "upgrade",
 })
-SESSION_FIELDS = frozenset({"cookie", "set-cookie", "set-cookie2"})
+# The caller's hop to the proxy: the lease, and what the upstream's own URL
+# and body give.
+CALLER_HOP_FIELDS = frozenset({"authorization", "proxy-authorization", "host", "content-length"})
+LEASE_PREFIXES = ("x-signet-", "x-interlace-")
+HARNESS_AUTHORIZATION = "x-harness-authorization"
+CALLER_CREDENTIAL_FIELDS = frozenset({"cookie", "dpop", HARNESS_AUTHORIZATION})
+SESSION_FIELDS = frozenset({"set-cookie", "set-cookie2"})
 
 ERROR_HEADERS = {
     "Content-Type": "application/json",
@@ -50,16 +56,32 @@ def _error(status: int, body: str) -> Response:
     return Response(status, dict(ERROR_HEADERS), body)
 
 
-def _without(headers: dict[str, str], injects: bool) -> dict[str, str]:
-    """`headers` less its connection's own fields and, when the proxy injects
-    its credential, the cookies of a session."""
+def _relayed(headers: dict[str, str], withheld: frozenset[str]) -> dict[str, str]:
+    """`headers` less its connection's own fields and those `withheld`."""
     named = {
         option.strip().lower()
         for name, value in headers.items() if name.lower() == "connection"
         for option in value.split(",")
     }
-    dropped = CONNECTION_FIELDS | named | (SESSION_FIELDS if injects else frozenset())
+    dropped = CONNECTION_FIELDS | named | withheld
     return {name: value for name, value in headers.items() if name.lower() not in dropped}
+
+
+def forwarded_headers(headers: dict[str, str], injects: bool) -> dict[str, str]:
+    """The caller's headers the upstream receives, before the injection."""
+    withheld = CALLER_HOP_FIELDS | (CALLER_CREDENTIAL_FIELDS if injects else frozenset())
+    return {
+        "Authorization" if name.lower() == HARNESS_AUTHORIZATION else name: value
+        for name, value in _relayed(headers, withheld).items()
+        if not name.lower().startswith(LEASE_PREFIXES)
+    }
+
+
+def _declared_size(method: str, status: int, headers: dict[str, str]) -> int:
+    if method == "HEAD" or status in (204, 304):
+        return 0
+    lengths = [value for name, value in headers.items() if name.lower() == "content-length"]
+    return int(lengths[0]) if lengths else -1
 
 
 def proxied_call(
@@ -69,6 +91,7 @@ def proxied_call(
     upstream: dict,
     fields: receipt.ReceiptFields,
     *,
+    method: str = "POST",
     body_is_json: bool = True,
     bound: int = BODY_BOUND,
 ) -> Outcome:
@@ -89,7 +112,7 @@ def proxied_call(
         return Outcome(None, _error(400, refusal), None)
 
     injects = strategy != "passthrough"
-    forwarded = _without(headers, injects)
+    forwarded = forwarded_headers(headers, injects)
 
     def recorded(status: int, size: int) -> receipt.ReceiptFields:
         return replace(
@@ -110,12 +133,13 @@ def proxied_call(
         return Outcome(forwarded, _error(answer["status"], SHAPE_U), recorded(answer["status"], 0))
 
     returned = {
-        name: value for name, value in _without(answer["headers"], injects).items()
+        name: value
+        for name, value in _relayed(
+            answer["headers"], SESSION_FIELDS if injects else frozenset(),
+        ).items()
         if name.lower() not in envelope.RESERVED_RESPONSE_HEADERS
     }
-    lengths = [v for name, v in answer["headers"].items() if name.lower() == "content-length"]
-    size = int(lengths[0]) if lengths else (-1 if answer["body"] else 0)
-    row = recorded(answer["status"], size)
+    row = recorded(answer["status"], _declared_size(method, answer["status"], answer["headers"]))
     returned["Server"] = receipt.CAPABILITY_TAG
     returned[envelope.RECEIPT_HEADER] = receipt.receipt_header_value(row)
     return Outcome(forwarded, Response(answer["status"], returned, answer["body"]), row)

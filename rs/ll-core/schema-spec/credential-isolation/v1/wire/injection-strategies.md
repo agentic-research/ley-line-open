@@ -90,9 +90,10 @@ duplicate-parameter semantics.
 
 Injects the credential into a JSON body field. The path is a
 dot-separated path into the JSON document (e.g. `"auth.api_key"`).
-Only applies when the incoming request's `Content-Type` is
-`application/json`; non-JSON bodies are rejected with a 400 at the
-route layer.
+The body decides, whatever `Content-Type` says: a body that is not a JSON
+object is refused with a 400 (`error-responses.md`), and so is a `GET` or a
+`HEAD`, which has no body to carry the credential. An empty body is an empty
+object.
 
 ```
 Upstream body: parse JSON → set path to credential → re-serialize
@@ -126,11 +127,11 @@ upstream credential is the caller's, not the vault's.
 
 - **Use case:** OAuth-subscription harnesses (Claude Code Max) where there is
   no key to vault. cloister provides **audit** (receipts), not custody.
-- **Lease hygiene (MUST):** the proxy MUST strip the cloister lease headers
-  (`Authorization: Signet`, `x-signet-*`, `x-interlace-*`) so they never reach
-  the upstream. Where a harness's own `Authorization` would collide with the
-  lease on the inbound hop, it is carried in `X-Harness-Authorization` and
-  restored to `Authorization` before forwarding.
+- **Lease hygiene (MUST):** the lease reaches no upstream, under this strategy
+  as under every other (`proxy-envelope.md`, "The upstream request"). A
+  harness's own `Authorization`, whose name the lease holds on the inbound hop,
+  is carried in `X-Harness-Authorization` and restored to `Authorization`
+  before forwarding.
 - **No credential-required 404:** the `storedCredential === null → 404` gate is
   skipped for this kind (there is intentionally no stored credential).
 

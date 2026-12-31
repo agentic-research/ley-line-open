@@ -70,14 +70,38 @@ stored upstream, and MUST NOT follow a redirect. A followed redirect sends
 the request, credential and body included, to an address the upstream chose.
 A 3xx returns to the caller as the upstream wrote it, `Location` included.
 
+**The caller's hop ends at the proxy.** Under every strategy, `passthrough`
+included, the upstream receives none of these from the caller's request:
+
+- the lease: `Authorization`, and every `X-Signet-*` and `X-Interlace-*`. A
+  lease is a bearer of the caller's identity to the proxy, and an upstream
+  that received one could present it;
+- `Proxy-Authorization`, and the fields of the caller's connection
+  (`Connection`, each field it names, `Transfer-Encoding` and the others of
+  RFC 9110 §7.6.1);
+- `Host` and `Content-Length`. The upstream's URL gives the first, and the body
+  as sent, which `bodyField` rewrites, the second;
+- what the proxy's own platform adds about the caller's connection, such as
+  `X-Forwarded-For`. The names are the platform's, so no vector lists them.
+
+**The caller's own credentials go only with `passthrough`.** Those are
+`Cookie`, `DPoP` and `X-Harness-Authorization`, which carries the
+`Authorization` a caller means for the upstream while the lease holds that
+name. Under `passthrough` the first two pass as sent and the third is sent as
+`Authorization`. Under every other strategy the upstream sees the credential
+the proxy holds, and none of these.
+
+Every other field passes as sent. A header the proxy injects replaces the
+caller's of the same name, however the caller spelled its case.
+
 **Cookies follow the credential.** When the proxy injects the credential it
 holds, a cookie the upstream sets is a session for that credential, and a
 caller holding it could act as the credential with no proxy in between. So
-under every strategy but `passthrough`, a proxy forwards no `Cookie` from the
-caller and returns no `Set-Cookie` or `Set-Cookie2` from the upstream: each
-request authenticates with the stored credential, and the proxy keeps no
-session. Under `passthrough` the credential is the caller's own, and all three
-pass as sent.
+under every strategy but `passthrough`, a proxy returns no `Set-Cookie` or
+`Set-Cookie2` from the upstream, as it forwards no `Cookie` to it: each request
+authenticates with the stored credential, and the proxy keeps no session.
+Under `passthrough` the credential is the caller's own, and all three pass as
+sent.
 
 **A caller that goes away stops it.** When the caller goes away, the proxy
 stops its request to the upstream, whether it still waits for the answer or

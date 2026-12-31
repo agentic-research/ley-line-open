@@ -20,7 +20,7 @@ that any second implementation can conform to.
 - **`credential-isolation/v1/`** — credential-proxy wire protocol
   (envelope shape, receipt commitment, error responses, injection
   strategies). Ships a Python reference implementation under
-  `ref-impl-py/` and 10 conformance vectors under `test-vectors/`.
+  `ref-impl-py/` and 12 conformance vector files under `test-vectors/`.
 - **`confinement/v1/`** — the kernel-confinement manifest
   (`ConfinementManifest`): its JSON Schema, canonical serialization and
   BLAKE3 identity pins (ADR-0035).

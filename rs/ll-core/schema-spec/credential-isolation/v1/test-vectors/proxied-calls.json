@@ -468,6 +468,472 @@
         "body": "{\"error\":\"bad_request\",\"reason\":\"the request body is not JSON\"}"
       },
       "expected_receipt": null
+    },
+    {
+      "name": "lease_and_hop_end_at_the_proxy_authorizationBearer",
+      "description": "The lease, the caller's own credentials and the caller's connection reach no upstream when the proxy injects its credential.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Authorization": "Signet lease-FAKE",
+            "X-Signet-Sig": "sig-FAKE",
+            "X-Signet-Nonce": "nonce-FAKE",
+            "X-Signet-Ts": "1700000100000",
+            "X-Interlace-Trace": "1",
+            "Host": "cloister.example",
+            "Content-Length": "72",
+            "Proxy-Authorization": "Basic FAKE",
+            "Content-Type": "application/json",
+            "Cookie": "caller=1",
+            "DPoP": "proof-FAKE",
+            "X-Harness-Authorization": "Bearer harness-FAKE",
+            "X-Request-Id": "r1"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json",
+        "X-Request-Id": "r1"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "2",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjIKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": "{}"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": 2
+      }
+    },
+    {
+      "name": "lease_and_hop_end_at_the_proxy_authorizationBasic",
+      "description": "The lease, the caller's own credentials and the caller's connection reach no upstream when the proxy injects its credential.",
+      "inputs": {
+        "strategy": "authorizationBasic",
+        "request": {
+          "headers": {
+            "Authorization": "Signet lease-FAKE",
+            "X-Signet-Sig": "sig-FAKE",
+            "X-Signet-Nonce": "nonce-FAKE",
+            "X-Signet-Ts": "1700000100000",
+            "X-Interlace-Trace": "1",
+            "Host": "cloister.example",
+            "Content-Length": "72",
+            "Proxy-Authorization": "Basic FAKE",
+            "Content-Type": "application/json",
+            "Cookie": "caller=1",
+            "DPoP": "proof-FAKE",
+            "X-Harness-Authorization": "Bearer harness-FAKE",
+            "X-Request-Id": "r1"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json",
+        "X-Request-Id": "r1"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "2",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjIKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": "{}"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": 2
+      }
+    },
+    {
+      "name": "lease_and_hop_end_at_the_proxy_headerNamed",
+      "description": "The lease, the caller's own credentials and the caller's connection reach no upstream when the proxy injects its credential.",
+      "inputs": {
+        "strategy": "headerNamed",
+        "request": {
+          "headers": {
+            "Authorization": "Signet lease-FAKE",
+            "X-Signet-Sig": "sig-FAKE",
+            "X-Signet-Nonce": "nonce-FAKE",
+            "X-Signet-Ts": "1700000100000",
+            "X-Interlace-Trace": "1",
+            "Host": "cloister.example",
+            "Content-Length": "72",
+            "Proxy-Authorization": "Basic FAKE",
+            "Content-Type": "application/json",
+            "Cookie": "caller=1",
+            "DPoP": "proof-FAKE",
+            "X-Harness-Authorization": "Bearer harness-FAKE",
+            "X-Request-Id": "r1"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json",
+        "X-Request-Id": "r1"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "2",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjIKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": "{}"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": 2
+      }
+    },
+    {
+      "name": "lease_and_hop_end_at_the_proxy_queryParam",
+      "description": "The lease, the caller's own credentials and the caller's connection reach no upstream when the proxy injects its credential.",
+      "inputs": {
+        "strategy": "queryParam",
+        "request": {
+          "headers": {
+            "Authorization": "Signet lease-FAKE",
+            "X-Signet-Sig": "sig-FAKE",
+            "X-Signet-Nonce": "nonce-FAKE",
+            "X-Signet-Ts": "1700000100000",
+            "X-Interlace-Trace": "1",
+            "Host": "cloister.example",
+            "Content-Length": "72",
+            "Proxy-Authorization": "Basic FAKE",
+            "Content-Type": "application/json",
+            "Cookie": "caller=1",
+            "DPoP": "proof-FAKE",
+            "X-Harness-Authorization": "Bearer harness-FAKE",
+            "X-Request-Id": "r1"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json",
+        "X-Request-Id": "r1"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "2",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjIKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": "{}"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": 2
+      }
+    },
+    {
+      "name": "lease_and_hop_end_at_the_proxy_bodyField",
+      "description": "The lease, the caller's own credentials and the caller's connection reach no upstream when the proxy injects its credential.",
+      "inputs": {
+        "strategy": "bodyField",
+        "request": {
+          "headers": {
+            "Authorization": "Signet lease-FAKE",
+            "X-Signet-Sig": "sig-FAKE",
+            "X-Signet-Nonce": "nonce-FAKE",
+            "X-Signet-Ts": "1700000100000",
+            "X-Interlace-Trace": "1",
+            "Host": "cloister.example",
+            "Content-Length": "72",
+            "Proxy-Authorization": "Basic FAKE",
+            "Content-Type": "application/json",
+            "Cookie": "caller=1",
+            "DPoP": "proof-FAKE",
+            "X-Harness-Authorization": "Bearer harness-FAKE",
+            "X-Request-Id": "r1"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json",
+        "X-Request-Id": "r1"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "2",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjIKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": "{}"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": 2
+      }
+    },
+    {
+      "name": "lease_and_hop_end_at_the_proxy_passthrough",
+      "description": "The lease and the connection end here too. The caller's own credentials pass, X-Harness-Authorization as the Authorization it is.",
+      "inputs": {
+        "strategy": "passthrough",
+        "request": {
+          "headers": {
+            "Authorization": "Signet lease-FAKE",
+            "X-Signet-Sig": "sig-FAKE",
+            "X-Signet-Nonce": "nonce-FAKE",
+            "X-Signet-Ts": "1700000100000",
+            "X-Interlace-Trace": "1",
+            "Host": "cloister.example",
+            "Content-Length": "72",
+            "Proxy-Authorization": "Basic FAKE",
+            "Content-Type": "application/json",
+            "Cookie": "caller=1",
+            "DPoP": "proof-FAKE",
+            "X-Harness-Authorization": "Bearer harness-FAKE",
+            "X-Request-Id": "r1"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json",
+        "Cookie": "caller=1",
+        "DPoP": "proof-FAKE",
+        "Authorization": "Bearer harness-FAKE",
+        "X-Request-Id": "r1"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "2",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjIKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": "{}"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": 2
+      }
+    },
+    {
+      "name": "lease_ends_at_the_proxy_in_any_case",
+      "description": "Field names compare without case.",
+      "inputs": {
+        "strategy": "passthrough",
+        "request": {
+          "headers": {
+            "authorization": "Signet lease-FAKE",
+            "x-signet-sig": "sig-FAKE",
+            "host": "cloister.example"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "2"
+            },
+            "body": "{}"
+          }
+        }
+      },
+      "expected_upstream_request_headers": {},
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "2",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCjIKNDEzCjE3MDAwMDAxMDAwMDAKYTFhMmEzYTRhNWE2YTdhOGE5YWFhYmFjYWRhZWFmYjA"
+        },
+        "body": "{}"
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": 2
+      }
+    },
+    {
+      "name": "head_answer_declares_a_length_and_has_no_body",
+      "description": "The length is of the body a GET would have had. None follows, so the receipt records 0.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {},
+          "body_bytes": 0,
+          "method": "HEAD"
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Content-Length": "348"
+            },
+            "body": ""
+          }
+        }
+      },
+      "expected_upstream_request_headers": {},
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Content-Length": "348",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjAKMAo0MTMKMTcwMDAwMDEwMDAwMAphMWEyYTNhNGE1YTZhN2E4YTlhYWFiYWNhZGFlYWZiMA"
+        },
+        "body": ""
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 0,
+        "response_size_bytes": 0
+      }
+    },
+    {
+      "name": "not_modified_declares_a_length_and_has_no_body",
+      "description": "The same for a 304.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {},
+          "body_bytes": 0,
+          "method": "GET"
+        },
+        "upstream": {
+          "answer": {
+            "status": 304,
+            "headers": {
+              "Content-Length": "348",
+              "ETag": "\"a\""
+            },
+            "body": ""
+          }
+        }
+      },
+      "expected_upstream_request_headers": {},
+      "expected_response": {
+        "status": 304,
+        "headers": {
+          "Content-Length": "348",
+          "ETag": "\"a\"",
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMzA0Ci92MS9jaGF0L2NvbXBsZXRpb25zCjAKMAo0MTMKMTcwMDAwMDEwMDAwMAphMWEyYTNhNGE1YTZhN2E4YTlhYWFiYWNhZGFlYWZiMA"
+        },
+        "body": ""
+      },
+      "expected_receipt": {
+        "upstream_status": 304,
+        "request_size_bytes": 0,
+        "response_size_bytes": 0
+      }
+    },
+    {
+      "name": "chunked_answer_that_is_empty",
+      "description": "The receipt is complete before the proxy can know the body is empty, so it records -1.",
+      "inputs": {
+        "strategy": "authorizationBearer",
+        "request": {
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body_bytes": 72
+        },
+        "upstream": {
+          "answer": {
+            "status": 200,
+            "headers": {
+              "Transfer-Encoding": "chunked"
+            },
+            "body": ""
+          }
+        }
+      },
+      "expected_upstream_request_headers": {
+        "Content-Type": "application/json"
+      },
+      "expected_response": {
+        "status": 200,
+        "headers": {
+          "Server": "cloister/credential-isolation/v1",
+          "Credential-Isolation-Receipt": "Y2xvaXN0ZXIvY3JlZGVudGlhbC1pc29sYXRpb24vdjEKYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpvcGVuYWkKMjAwCi92MS9jaGF0L2NvbXBsZXRpb25zCjcyCi0xCjQxMwoxNzAwMDAwMTAwMDAwCmExYTJhM2E0YTVhNmE3YThhOWFhYWJhY2FkYWVhZmIw"
+        },
+        "body": ""
+      },
+      "expected_receipt": {
+        "upstream_status": 200,
+        "request_size_bytes": 72,
+        "response_size_bytes": -1
+      }
     }
   ]
 }

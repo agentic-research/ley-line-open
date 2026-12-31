@@ -1,7 +1,7 @@
 # Wire — receipt commitment
 
 The audit receipt a `cloister/credential-isolation/v1` proxy MUST emit
-for every proxy call (success OR upstream error). Pinned by the route
+for every call it makes to an upstream (success OR upstream error). Pinned by the route
 handler's `ProxyCallReceipt` interface
 (`src/routes/vault-proxy.ts:501`).
 
@@ -24,7 +24,7 @@ Each receipt is exactly these ten fields:
 | `upstreamStatus` | integer | upstream `Response.status` | Whatever the upstream returned (200, 4xx, 5xx) — including connection-failed proxied as 502. 0 when no answer is known: the proxy failed after its gates and cannot tell whether the request was sent, or the caller went away before the upstream answered |
 | `upstreamUrlPath` | string | parsed from URL | Everything after `<service>/` including leading slash; query string is **dropped** to avoid leaking caller-controlled bytes |
 | `requestSizeBytes` | integer | content-length of incoming body | 0 for GET/HEAD; for POST/PUT/PATCH the body's serialized size |
-| `responseSizeBytes` | integer | `Content-Length` of the upstream's answer | The size the upstream declared for the body the proxy returns. -1 when it declared none, as for a chunked answer or a stream. 0 when the proxy returns no body of the upstream's: an answer that has none, or one that became Shape U |
+| `responseSizeBytes` | integer | `Content-Length` of the upstream's answer | The size the upstream declared for the body the proxy returns. -1 when it declared none, as for a chunked answer or a stream, even one that turns out empty. 0 when no body of the upstream's can follow: an answer to `HEAD`, a 204 or a 304, whatever length it declares, or one that became Shape U. The method, the status and the headers decide it, since the receipt is complete before a body starts |
 | `wallClockMs` | integer | route handler timing | Total proxy-call duration from inbound parse to outbound emit, in ms |
 | `tsMs` | integer (unix ms) | `Date.now()` at emit | Receipt emission timestamp |
 | `nonceHex` | string (32-hex) | random 16 bytes | Per-receipt nonce; included in the commitment |
@@ -78,8 +78,8 @@ collapse two chain entries into one.
 
 ## Emission ordering
 
-Receipts are emitted **exactly once per `POST /vault/proxy/...`
-request**, regardless of outcome:
+A receipt is emitted **exactly once for each call that sent the upstream a
+request, or may have**, whatever came of it, and for no other:
 
 - Success (upstream 2xx) → one receipt with `upstreamStatus`=that 2xx
 - Upstream 4xx/5xx → one receipt with the upstream status
@@ -91,6 +91,8 @@ request**, regardless of outcome:
 - Rate limit 429 → **no receipt** (the request was rejected pre-proxy)
 - A request the proxy cannot serve, 400 or 413 → **no receipt** (the
   request never reached the upstream)
+- The proxy's own 503, with no lease verifier or no credential store to ask →
+  **no receipt** (the same)
 - The caller goes away before the upstream answers → one receipt with
   `upstreamStatus` 0. The credential was used and the upstream may have acted
   on the request, so a caller must not be able to avoid the record by hanging

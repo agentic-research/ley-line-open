@@ -1,5 +1,5 @@
 {
-  "$comment": "Path parsing for /vault/proxy/<service>/<upstream-path>. The 404-vs-400 boundary lives here: a missing prefix or malformed <service> is rejected at parse time (before any lease verification), while a valid parse with an unknown <service> falls through to the constant-time 404. service grammar: lower-case alnum + dot/dash/underscore, 1..63 chars.",
+  "$comment": "Path parsing for /vault/proxy/<service>/<upstream-path>. A missing prefix or malformed <service> is rejected at parse time (before any lease verification), and a valid parse with an unknown <service> later; on this surface both are the Shape R 404 of wire/error-responses.md, so the reject kind is the parser's and never the caller's to see. service grammar: lower-case alnum + dot/dash/underscore, 1..63 chars.",
   "version": "cloister/credential-isolation/v1",
   "vectors": [
     {

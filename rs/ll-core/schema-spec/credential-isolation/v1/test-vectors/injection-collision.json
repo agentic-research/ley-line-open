@@ -113,6 +113,60 @@
         },
         "body": "{\"client_secret\":\"real-vault-FAKE\",\"𐀀\":\"雪\",\"\":\"café\"}"
       }
+    },
+    {
+      "name": "header_overwrite_in_any_case",
+      "description": "The skill spelled the header another way. Field names have no case, so the injected header replaces it rather than standing beside it.",
+      "strategy": "headerNamed",
+      "inputs": {
+        "credential": "real-vault-FAKE",
+        "upstream_base": "https://x",
+        "strategy_params": {
+          "header_name": "X-API-Key"
+        },
+        "skill_request": {
+          "method": "POST",
+          "upstream_path": "v1/foo",
+          "query": "",
+          "headers": {
+            "x-api-key": "skill-supplied-WRONG"
+          },
+          "body": "{}"
+        }
+      },
+      "expected_upstream_request": {
+        "method": "POST",
+        "url": "https://x/v1/foo",
+        "headers": {
+          "X-API-Key": "real-vault-FAKE"
+        },
+        "body": "{}"
+      }
+    },
+    {
+      "name": "empty_body_is_an_empty_object",
+      "description": "A bodyField call with no body sends the credential's field alone.",
+      "strategy": "bodyField",
+      "inputs": {
+        "credential": "real-vault-FAKE",
+        "upstream_base": "https://x",
+        "strategy_params": {
+          "json_path": "client_secret"
+        },
+        "skill_request": {
+          "method": "POST",
+          "upstream_path": "v1/foo",
+          "query": "",
+          "headers": {},
+          "body": ""
+        }
+      },
+      "expected_upstream_request": {
+        "method": "POST",
+        "url": "https://x/v1/foo",
+        "headers": {},
+        "body": "{\"client_secret\":\"real-vault-FAKE\"}"
+      }
     }
   ]
 }

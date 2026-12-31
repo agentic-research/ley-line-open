@@ -59,14 +59,20 @@ def _join_upstream(base_url: str, path: str, query: str) -> str:
     return f"{base}/{p}{sep}{query}"
 
 
+def _with_header(headers: dict[str, str], name: str, value: str) -> dict[str, str]:
+    """`headers` with `name` set, in place of any the caller sent under that
+    name in any case."""
+    kept = {n: v for n, v in headers.items() if n.lower() != name.lower()}
+    return {**kept, name: value}
+
+
 # ── strategy: authorizationBearer ───────────────────────────────────────
 
 def inject_authorization_bearer(
     req: SkillRequest, credential: str, upstream_base: str,
 ) -> UpstreamRequest:
     """Adds `Authorization: Bearer <secret>` to the outbound headers."""
-    headers = dict(req.headers)
-    headers["Authorization"] = f"Bearer {credential}"
+    headers = _with_header(req.headers, "Authorization", f"Bearer {credential}")
     return UpstreamRequest(
         method=req.method,
         url=_join_upstream(upstream_base, req.upstream_path, req.query),
@@ -88,8 +94,7 @@ def inject_authorization_basic(
     """
     raw = f"{basic_user}:{credential}".encode("utf-8")
     b64 = base64.b64encode(raw).decode("ascii")
-    headers = dict(req.headers)
-    headers["Authorization"] = f"Basic {b64}"
+    headers = _with_header(req.headers, "Authorization", f"Basic {b64}")
     return UpstreamRequest(
         method=req.method,
         url=_join_upstream(upstream_base, req.upstream_path, req.query),
@@ -110,8 +115,7 @@ def inject_header_named(
     URL-encode or otherwise transform it. Existing skill-supplied headers
     of the same name are overwritten (vault-injected value wins).
     """
-    headers = dict(req.headers)
-    headers[header_name] = credential
+    headers = _with_header(req.headers, header_name, credential)
     return UpstreamRequest(
         method=req.method,
         url=_join_upstream(upstream_base, req.upstream_path, req.query),
@@ -252,8 +256,8 @@ def inject_body_field(
 ) -> UpstreamRequest:
     """Merges `<credential>` into the JSON body at the named JSONPath.
 
-    Body MUST be valid JSON (decode-able); proxy rejects non-JSON bodies
-    when the strategy is bodyField (per spec). The merged JSON is
+    The body MUST be a JSON object, and an empty body is an empty one; the
+    proxy refuses any other. The merged JSON is
     re-serialized per wire/injection-strategies.md § bodyField: sorted keys,
     no whitespace, and every number in ECMAScript Number form. An integer
     literal outside the safe-integer range is refused.
@@ -265,7 +269,7 @@ def inject_body_field(
             parse_float=_Number,
             parse_constant=_parse_constant,
         )
-        if req.body
+        if req.body.strip()
         else {}
     )
     if not isinstance(doc, dict):

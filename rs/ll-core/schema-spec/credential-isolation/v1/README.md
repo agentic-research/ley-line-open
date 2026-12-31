@@ -167,9 +167,11 @@ the conformance suite.
 - The receipt commitment uses the existing ten-field LF encoding.
 - Interlace 0.1.0 governs the lease headers and full signed URL. The lease
   vectors use that contract.
-- A proxy follows no redirect, keeps the cookies of a session its own
+- A proxy follows no redirect, sends an upstream nothing of the caller's lease
+  or connection under any strategy, withholds the cookies of a session its own
   credential opened, bounds the body it reads, and stops its request when its
-  caller goes away (`wire/proxy-envelope.md`). It writes a 400 and a 413 of
+  caller goes away (`wire/proxy-envelope.md`). A malformed path gets the 404 an
+  undeclared service gets. It writes a 400 and a 413 of
   its own, and Shape U carries no header of the upstream's
   (`wire/error-responses.md`). `test-vectors/proxied-calls.json` pins these.
 - The receipt's header is `Credential-Isolation-Receipt`, and

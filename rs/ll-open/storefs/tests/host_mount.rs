@@ -30,7 +30,6 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use leyline_cli_lib::daemon::db_pool::LiveDb;
-#[cfg(not(target_os = "macos"))]
 use leyline_cli_lib::source_write::batch::{Landed, Proposal};
 use leyline_cli_lib::source_write::{self, Base, Grant, Proposed};
 use leyline_cli_lib::tree::{self as store_tree, Entry, Mode};

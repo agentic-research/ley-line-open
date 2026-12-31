@@ -499,15 +499,10 @@ async fn sign_body_size_cap_boundary() {
 // vary the allow-list to probe the gate.
 
 fn allow_only_seed(seed_path: &str) -> CallerAllowList {
-    CallerAllowList::from_pairs([(
-        "router".to_owned(),
-        format!("file://{}", seed_path),
-    )])
+    CallerAllowList::from_pairs([("router".to_owned(), format!("file://{}", seed_path))])
 }
 
-async fn start_adv_with_sign_allow(
-    sign_allow: CallerAllowList,
-) -> AdvHelper {
+async fn start_adv_with_sign_allow(sign_allow: CallerAllowList) -> AdvHelper {
     let tmp = TempDir::new().unwrap();
     let seed_path = tmp.path().join("seed");
     std::fs::write(&seed_path, [0xAAu8; 32]).unwrap();
@@ -518,7 +513,8 @@ async fn start_adv_with_sign_allow(
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = AppState::with_full_config(1000, default_auth(), CallerAllowList::empty(), sign_allow);
+    let state =
+        AppState::with_full_config(1000, default_auth(), CallerAllowList::empty(), sign_allow);
     let app = build_router(state);
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -576,11 +572,9 @@ async fn sign_allows_url_matching_caller_prefix() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seed_url = format!("file://{}", seed_path.display());
-    let sign_allow = CallerAllowList::from_pairs([(
-        "router".to_owned(),
-        seed_url.clone(),
-    )]);
-    let state = AppState::with_full_config(1000, default_auth(), CallerAllowList::empty(), sign_allow);
+    let sign_allow = CallerAllowList::from_pairs([("router".to_owned(), seed_url.clone())]);
+    let state =
+        AppState::with_full_config(1000, default_auth(), CallerAllowList::empty(), sign_allow);
     let app = build_router(state);
     let _task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -614,13 +608,11 @@ async fn sign_allow_is_per_caller_not_global() {
         std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     let seed_url = format!("file://{}", seed_path.display());
-    let sign_allow = CallerAllowList::from_pairs([(
-        "router".to_owned(),
-        seed_url.clone(),
-    )]);
+    let sign_allow = CallerAllowList::from_pairs([("router".to_owned(), seed_url.clone())]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = AppState::with_full_config(1000, default_auth(), CallerAllowList::empty(), sign_allow);
+    let state =
+        AppState::with_full_config(1000, default_auth(), CallerAllowList::empty(), sign_allow);
     let app = build_router(state);
     let _task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;

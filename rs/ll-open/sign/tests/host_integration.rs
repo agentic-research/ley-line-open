@@ -406,7 +406,11 @@ async fn req13_resolve_endpoint_returns_raw_bytes() {
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = AppState::with_config(1000, AuthConfig::Disabled, CallerAllowList::from_pairs([("*", "file://")]));
+    let state = AppState::with_config(
+        1000,
+        AuthConfig::Disabled,
+        CallerAllowList::from_pairs([("*", "file://")]),
+    );
     let _task = tokio::spawn(async move {
         let _ = axum::serve(listener, build_router(state)).await;
     });
@@ -434,7 +438,11 @@ async fn req13_resolve_trims_trailing_newlines_like_kek_helper_mjs() {
     let addr = listener.local_addr().unwrap();
     // Configure /resolve allow-list for the golden-vector test (threat-model §15.1).
     use leyline_sign::host::auth::AuthConfig;
-    let state = AppState::with_config(1000, AuthConfig::Disabled, CallerAllowList::from_pairs([("*", "file://")]));
+    let state = AppState::with_config(
+        1000,
+        AuthConfig::Disabled,
+        CallerAllowList::from_pairs([("*", "file://")]),
+    );
     let app = build_router(state);
     let _task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;

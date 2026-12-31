@@ -91,7 +91,11 @@ impl AppState {
     /// Production-shape constructor. Auth + /resolve allow-list explicit;
     /// `/sign` allow-list defaults to empty (no gate). Use
     /// `with_full_config` to pin a sign allow-list.
-    pub fn with_config(rate_per_sec: u32, auth: AuthConfig, resolve_allow: CallerAllowList) -> Self {
+    pub fn with_config(
+        rate_per_sec: u32,
+        auth: AuthConfig,
+        resolve_allow: CallerAllowList,
+    ) -> Self {
         Self::with_full_config(rate_per_sec, auth, resolve_allow, CallerAllowList::empty())
     }
 

@@ -23,3 +23,19 @@ tasks:
     cmds:
       - cargo test -p leyline-storefs --features fuse
       - env -u PKG_CONFIG_PATH cargo test -p leyline-storefs --features mount --lib
+
+  test:macos:
+    desc: |
+      The store on macOS (bead ley-line-open-b2e687): the mount and checkout
+      code this repository's CI otherwise builds and tests on Linux alone.
+      Clippy, whose dead and unused code differs by platform; the daemon
+      library's tests, which hold the checkout, its flushes (`F_BARRIERFSYNC`)
+      and the write path; and storefs over a real NFS mount, macOS's default.
+      No virtual machine is started: that is `release:hypervisor:record`.
+      The same target runs locally and in ci.yml's macos-latest job.
+    platforms: [darwin]
+    dir: '{{.TASKFILE_DIR}}/../..'
+    cmds:
+      - cargo clippy -p leyline-cli-lib -p leyline-storefs --features leyline-storefs/mount --all-targets -- -D warnings
+      - cargo test -p leyline-storefs --features mount
+      - cargo test -p leyline-cli-lib --lib

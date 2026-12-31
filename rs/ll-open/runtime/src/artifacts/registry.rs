@@ -12,7 +12,9 @@
 //!
 //! - **Pinned input only.** `[registry/]repository@sha256:<hex>`. A tag,
 //!   alone or beside a digest, is refused, as the layout import refuses one.
-//!   A name without a registry is Docker Hub's (`registry-1.docker.io`), and a
+//!   The name is read as Docker reads one: its first component is a registry
+//!   when it holds `.`, `:` or an uppercase letter or is `localhost`; a name
+//!   without a registry is Docker Hub's (`registry-1.docker.io`), and a
 //!   one-component Docker Hub name is in `library/`.
 //! - **Only the selected image.** The pinned document, then (for an index)
 //!   the one manifest [`select_platform`] picks for the requested platform,
@@ -37,11 +39,12 @@
 //!   The registry itself may be private, but once it has resolved to public
 //!   addresses it may not resolve to a non-public one later in the pull.
 //! - **Anonymous.** The bearer-token flow ghcr.io and Docker Hub use for
-//!   public images: a `401` whose `WWW-Authenticate: Bearer realm=…` names a
+//!   public images: a `401` whose `WWW-Authenticate` names one `Bearer`
+//!   challenge, alone or among others ([`super::challenge`]), and in it the
 //!   token endpoint, one anonymous token for `repository:<name>:pull`, sent
 //!   only to the registry itself, never on a redirect (a CDN gets none). A
-//!   challenge for credentials (`Basic`), a token the registry refuses, and a
-//!   realm that is not HTTPS are refused. The token never appears in an
+//!   challenge for credentials alone (`Basic`), a token the registry refuses,
+//!   and a realm that is not HTTPS are refused. The token never appears in an
 //!   error, and an error names a redirect target without its query (signed
 //!   CDN URLs carry their signature there).
 //! - **Bounded.** [`RegistryLimits`]: the bytes downloaded in total (the
@@ -58,7 +61,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -73,6 +76,7 @@ use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, NextTimeout, RustlsConnector, TcpConnector, Transport,
 };
 
+use super::challenge::{Bearer, bearer};
 use super::oci::{
     DEFAULT_MAX_ROOTFS_BYTES, Document, INDEX_TYPES, ImportedRootfs, Index, MANIFEST_TYPES,
     MAX_DOCUMENT_BYTES, Manifest, OciImport, OciImportError, Platform, SymlinkPolicy,
@@ -228,8 +232,16 @@ impl Target {
         };
         let digest = parse_reference(reference)?;
         let malformed = || OciImportError::MalformedReference(reference.to_string());
+        // Docker's rule: a repository's components are lowercase, so a first
+        // component with an uppercase letter can only be a registry.
+        let names_a_registry = |first: &str| {
+            first == "localhost"
+                || first.contains(|letter: char| {
+                    matches!(letter, '.' | ':') || letter.is_ascii_uppercase()
+                })
+        };
         let (registry, repository) = match name.split_once('/') {
-            Some((host, rest)) if host.contains(['.', ':']) || host == "localhost" => (host, rest),
+            Some((first, rest)) if names_a_registry(first) => (first, rest),
             _ => (DOCKER_HUB, name),
         };
         // `name:tag@sha256:…` is pinned by its digest, but its tag claims a
@@ -259,20 +271,35 @@ impl Target {
     }
 }
 
-/// `host[:port]`: a socket address (`[::1]:5000`), or letters, digits, `.`
-/// and `-` with an optional numeric port.
-fn valid_host(host: &str) -> bool {
-    if host.parse::<SocketAddr>().is_ok() {
-        return true;
-    }
-    let (name, port) = host.split_once(':').unwrap_or((host, ""));
-    let name_ok = !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-');
-    let port_ok = !host.contains(':')
-        || (!port.is_empty() && port.len() <= 5 && port.bytes().all(|byte| byte.is_ascii_digit()));
-    name_ok && port_ok
+/// `host[:port]` by Docker's reference grammar: a domain name or an IPv4
+/// address (dot-separated components of letters, digits and `-`, no `-` at
+/// either end of one), or a bracketed IPv6 address.
+fn valid_host(authority: &str) -> bool {
+    let (host, port) = match authority.rsplit_once(':') {
+        // A colon inside the brackets is the address's.
+        Some((host, port)) if !port.ends_with(']') => (host, Some(port)),
+        _ => (authority, None),
+    };
+    let component = |component: &str| {
+        !component.is_empty()
+            && !component.starts_with('-')
+            && !component.ends_with('-')
+            && component
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    let host_ok = match host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(address) => address.parse::<Ipv6Addr>().is_ok(),
+        None => host.split('.').all(component),
+    };
+    // Digits alone: `parse` also reads `+80`.
+    let port_ok = port.is_none_or(|port| {
+        port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    });
+    host_ok && port_ok
 }
 
 /// The distribution spec's repository name: `/`-separated components of
@@ -798,12 +825,15 @@ impl<'a> Client<'a> {
                 }
                 401 if to_registry && !challenged => {
                     challenged = true;
+                    // A field sent as several lines is one list (RFC 9110
+                    // §5.3), so a registry may give each challenge its own.
                     let challenge = response
                         .headers()
-                        .get("www-authenticate")
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or_default()
-                        .to_string();
+                        .get_all("www-authenticate")
+                        .iter()
+                        .map(|line| line.as_bytes())
+                        .collect::<Vec<_>>()
+                        .join(&b", "[..]);
                     self.token = Some(self.anonymous_token(&challenge)?);
                 }
                 301 | 302 | 303 | 307 | 308 => {
@@ -844,29 +874,19 @@ impl<'a> Client<'a> {
 
     /// Answer a bearer challenge with an anonymous token for this
     /// repository's pull scope.
-    fn anonymous_token(&mut self, challenge: &str) -> Result<String, OciImportError> {
-        let refuse = |why: &str| {
+    fn anonymous_token(&mut self, challenge: &[u8]) -> Result<String, OciImportError> {
+        let Bearer { realm, service } = bearer(challenge).map_err(|why| {
             OciImportError::Registry(format!(
                 "the registry's authentication challenge {why} (only anonymous bearer tokens are supported)"
             ))
-        };
-        let (scheme, parameters) = challenge.split_once(' ').unwrap_or((challenge, ""));
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return Err(refuse(&format!("is {scheme:?}, not Bearer")));
-        }
-        let parameters = challenge_parameters(parameters);
-        let realm = parameters
-            .iter()
-            .find(|(name, _)| name == "realm")
-            .map(|(_, value)| value.as_str())
-            .ok_or_else(|| refuse("names no realm"))?;
+        })?;
         let mut url = format!(
             "{realm}{}scope={}",
             if realm.contains('?') { '&' } else { '?' },
             percent_encode(&format!("repository:{}:pull", self.repository))
         );
-        if let Some((_, service)) = parameters.iter().find(|(name, _)| name == "service") {
-            url.push_str(&format!("&service={}", percent_encode(service)));
+        if let Some(service) = service {
+            url.push_str(&format!("&service={}", percent_encode(&service)));
         }
         let body = self.get(url, Some("application/json"), MAX_TOKEN_BYTES, false)?;
         let mut bytes = Vec::new();
@@ -987,28 +1007,6 @@ impl Read for Deadlined {
     }
 }
 
-/// `auth-param`s of a challenge: `name="quoted, value"` or `name=token`,
-/// comma separated. Names are lowercased; malformed pairs are skipped.
-fn challenge_parameters(parameters: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut rest = parameters.trim_start();
-    while let Some((name, after)) = rest.split_once('=') {
-        let name = name.trim().to_ascii_lowercase();
-        let (value, after) = if let Some(quoted) = after.strip_prefix('"') {
-            match quoted.split_once('"') {
-                Some((value, after)) => (value.to_string(), after),
-                None => break,
-            }
-        } else {
-            let end = after.find(',').unwrap_or(after.len());
-            (after[..end].trim().to_string(), &after[end..])
-        };
-        out.push((name, value));
-        rest = after.trim_start().trim_start_matches(',').trim_start();
-    }
-    out
-}
-
 /// Percent-encode everything but RFC 3986 unreserved characters.
 fn percent_encode(value: &str) -> String {
     value
@@ -1085,13 +1083,19 @@ mod tests {
     }
 
     #[test]
-    fn a_first_component_with_a_dot_a_port_or_localhost_is_the_registry() {
+    fn a_first_component_docker_reads_as_a_registry_is_the_registry() {
         for (reference, registry, repository) in [
             ("ghcr.io/owner/image", "ghcr.io", "owner/image"),
             ("127.0.0.1:5000/a/b", "127.0.0.1:5000", "a/b"),
             ("localhost/a", "localhost", "a"),
             ("registry:5000/a", "registry:5000", "a"),
             ("[::1]:5000/a", "[::1]:5000", "a"),
+            ("[::1]/app", "[::1]", "app"),
+            ("[2001:DB8::a]/app", "[2001:DB8::a]", "app"),
+            ("Registry/app", "Registry", "app"),
+            ("regIstry:5000/a/b", "regIstry:5000", "a/b"),
+            // Docker Hub's names are compared as written.
+            ("Docker.io/app", "Docker.io", "app"),
         ] {
             assert_eq!(
                 target(&format!("{reference}@sha256:{HEX}")).unwrap(),
@@ -1147,6 +1151,23 @@ mod tests {
             "host:/a",
             "host:123456/a",
             "host:12a/a",
+            "host:65536/a",
+            "host:+80/a",
+            "[::1]:/a",
+            "[::1]5000/a",
+            "[::1/a",
+            "::1]/a",
+            "[::1%1]/a",
+            "[127.0.0.1]/a",
+            "[]/a",
+            "::1/a",
+            "-host.io/a",
+            "host-.io/a",
+            "host..io/a",
+            "host.io./a",
+            ".io/a",
+            "Owner_x/a",
+            "Image",
             "",
         ] {
             assert!(
@@ -1304,34 +1325,6 @@ mod tests {
             client.reserve(u64::MAX),
             Err(OciImportError::DownloadTooLarge { limit: 100 })
         ));
-    }
-
-    #[test]
-    fn challenge_parameters_are_parsed() {
-        assert_eq!(
-            challenge_parameters(
-                r#"realm="https://ghcr.io/token",service="ghcr.io",scope="repository:a/b:pull,push""#
-            ),
-            vec![
-                ("realm".into(), "https://ghcr.io/token".into()),
-                ("service".into(), "ghcr.io".into()),
-                ("scope".into(), "repository:a/b:pull,push".into()),
-            ]
-        );
-        assert_eq!(
-            challenge_parameters(
-                r#" Realm=https://auth.docker.io/token , service="registry.docker.io""#
-            ),
-            vec![
-                ("realm".into(), "https://auth.docker.io/token".into()),
-                ("service".into(), "registry.docker.io".into()),
-            ]
-        );
-        assert_eq!(
-            challenge_parameters(r#"realm="unterminated"#),
-            Vec::<(String, String)>::new()
-        );
-        assert_eq!(challenge_parameters(""), Vec::<(String, String)>::new());
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //! resolve. No resolver here needs Docker, Buildah, Podman or krunvm; those
 //! tools may produce the OCI image layout an import reads, and nothing else.
 
+mod challenge;
 pub mod oci;
 pub mod registry;
 pub mod rootfs_manifest;

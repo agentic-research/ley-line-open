@@ -680,6 +680,8 @@ fn a_credentials_challenge_is_refused() {
         "Basic realm=\"registry\"",
         "Bearer service=\"no-realm\"",
         "Bearer realm=\"ftp://127.0.0.1/token\"",
+        "Bearer realm=\"http://{origin}/token\", Bearer realm=\"http://{origin}/token\"",
+        "Bearer realm=\"http://{origin}/token\" service=\"s\"",
     ] {
         let registry = registry(Behavior {
             challenge: Some(challenge.into()),
@@ -700,6 +702,33 @@ fn a_credentials_challenge_is_refused() {
                 .paths()
                 .iter()
                 .any(|path| path.starts_with("/token")),
+            "{:?}",
+            registry.paths()
+        );
+    }
+}
+
+/// Cloister's ask 16: a registry that offers another scheme first, in one
+/// field or on a line of its own, still offers an anonymous token.
+#[test]
+fn a_bearer_challenge_is_answered_wherever_the_registry_lists_it() {
+    let fixture = fixture();
+    for challenge in [
+        "Basic realm=\"a, \\\"b\\\"\", Bearer realm=\"http://{origin}/token\",service=\"s\"",
+        "Basic realm=\"r\"\r\nWWW-Authenticate: Bearer realm=\"http://{origin}/token\",service=\"s\"",
+    ] {
+        let registry = registry(Behavior {
+            challenge: Some(challenge.into()),
+            ..Behavior::default()
+        });
+        let reference = registry.reference(&fixture.index.digest);
+        let (_cas, pulled) = pull_into(&pull(&reference, Some(&registry.authority)));
+        pulled.unwrap_or_else(|error| panic!("{challenge}: {error}"));
+        assert!(
+            registry
+                .paths()
+                .iter()
+                .any(|path| path.starts_with("/token?") && path.ends_with("&service=s")),
             "{:?}",
             registry.paths()
         );

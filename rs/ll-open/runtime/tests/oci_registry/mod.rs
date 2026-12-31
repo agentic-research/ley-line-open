@@ -46,7 +46,8 @@ pub struct Behavior {
     /// digest is appended to).
     pub redirect_blobs_to: Option<String>,
     /// The `WWW-Authenticate` challenge a token-less `/v2/` request gets.
-    /// `None` serves without any token.
+    /// `None` serves without any token; `{origin}` in it is this registry's
+    /// own authority.
     pub challenge: Option<String>,
     /// How a blob's bytes are sent.
     pub slow_blobs: Slow,
@@ -376,7 +377,7 @@ fn route(
                 "Bearer realm=\"http://{origin}/token\",service=\"test-registry\",scope=\"repository:{repository}:pull\""
             )
         } else {
-            challenge.clone()
+            challenge.replace("{origin}", origin)
         };
         return reply(
             "401 Unauthorized",

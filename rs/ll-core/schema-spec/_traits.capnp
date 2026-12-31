@@ -112,14 +112,14 @@ annotation deprecated @0xd3b652fd6a4debeb (field, struct) :Text;
 annotation unstable @0xd3b652fd6a4debec (field, struct) :Void;
 
 # `$Doc(text)` — human-facing documentation for a field, struct, enum,
-# or enumerant. Capnp discards `#` comments at parse, so a spec that
+# or enumerant. schema-bridge does not carry `#` comments, so a spec that
 # needs its documentation to survive into a generated schema carries it
-# here. Targets that emit documentation-bearing schemas consume it:
-#   - JSON Schema (schema-bridge jsonschema/tooldefs): `description`
-#     keyword on the field's property object (and the tool-level
-#     `description` for a `$Op`-annotated struct).
-#   - zod/Go: NOT lowered today (zod could use `.describe(...)`, Go a
-#     `//` line) — explicitly a no-op for those targets per §Naming 4.
+# here. schema-bridge writes it on a field, struct or enum:
+#   - JSON Schema: `"description": "<text>"`
+#   - tooldefs: `"description": "<text>"`, the tool's own for a `$Op` struct
+#   - zod: `/** <text> */`
+#   - Go: `// <text>`
+# On an enumerant every target drops it.
 #
 # `text` is the raw description. For fields whose value is drawn from a
 # fixed set, encode the choices in prose here (e.g. "Issue type: bug,
@@ -131,12 +131,12 @@ annotation doc @0xd3b652fd6a4debee (field, struct, enum, enumerant) :Text;
 # optional fields (a field always has a value on the wire), so a spec
 # that models a curated required-subset — e.g. an MCP tool input where
 # only `title` is mandatory — marks the omittable fields with this
-# annotation. Targets that emit a required-set honor it:
-#   - JSON Schema (schema-bridge): the field is DROPPED from the
-#     `required` array. Un-annotated fields stay required.
-#   - Zod and TypeScript: optional validator and optional property.
-#   - Go: ignored; the field is a plain value and an absent key decodes
-#     as its zero value.
+# annotation. schema-bridge writes:
+#   - JSON Schema: the field is left out of `required`
+#   - tooldefs: the field is left out of `required`
+#   - zod: `.optional()`, and `<name>?: <T> | undefined` in the interface
+#   - Go: nothing; the field is a plain value and an absent key decodes
+#     as its zero value
 annotation optional @0xd3b652fd6a4debef (field) :Void;
 
 # `$Default(json)` — field's default value, encoded as a JSON literal in
@@ -144,22 +144,23 @@ annotation optional @0xd3b652fd6a4debef (field) :Void;
 # it MUST be valid JSON: `2`, `false`, `"task"`, `""`, `[]`). Capnp's
 # own `= value` field defaults are typed capnp literals the JSON-schema
 # world can't consume directly, so the JSON form is carried explicitly.
-# Targets that emit defaults honor it:
-#   - JSON Schema (schema-bridge): the `default` keyword on the field's
-#     property object, value = the annotation text verbatim.
-#   - zod/Go: NOT lowered today — a no-op for those targets per §Naming 4.
+# schema-bridge writes the text verbatim:
+#   - JSON Schema: `"default": <json>`
+#   - tooldefs: `"default": <json>`
+#   - zod: `.default(<json>)`
+#   - Go: nothing
 annotation default @0xd3b652fd6a4debf0 (field) :Text;
 
 # `$Map` — field is a string-keyed dictionary, not a list.
 #
 # Capnp has no map type. A schema that needs one models it as
 # `List(Entry)` where `Entry` is a two-field struct of `key :Text` and
-# `value :T`, and marks the field with this annotation. Targets that have
-# a native map emit one:
-#   - zod (schema-bridge): `z.record(z.string(), <T>)`
-#   - Go (schema-bridge): `map[string]<T>`
-#   - JSON Schema (schema-bridge): `{"type": "object",
-#     "additionalProperties": <T>}`
+# `value :T`, and marks the field with this annotation. schema-bridge
+# writes a native map:
+#   - JSON Schema: `"type": "object", "additionalProperties": <T>`
+#   - tooldefs: `"type": "object", "additionalProperties": <T>`
+#   - zod: `z.record(z.string(), <T>)`
+#   - Go: `map[string]<T>`
 #
 # WHY AN ANNOTATION RATHER THAN SHAPE DETECTION
 # ---------------------------------------------
@@ -178,11 +179,21 @@ annotation map @0xd3b652fd6a4debf1 (field) :Void;
 
 # CLI metadata carried by tooldefs for a consumer-owned command surface.
 # Position is zero-based; two fields of one struct claiming one position
-# are refused. valueName is the help placeholder without brackets.
-# tooldefs emits them as `x-leyline-cli-position` and
-# `x-leyline-cli-value-name` on the input property; JSON Schema, zod and
-# Go drop them. See _traits.md §3.4.
+# are refused. valueName is the help placeholder without brackets. See
+# _traits.md §3.4.
+
+# `$Position(n)` — schema-bridge writes, on the input property:
+#   - JSON Schema: nothing
+#   - tooldefs: `"x-leyline-cli-position": <n>`
+#   - zod: nothing
+#   - Go: nothing
 annotation position @0xd3b652fd6a4debf2 (field) :UInt16;
+
+# `$ValueName(text)` — schema-bridge writes, on the input property:
+#   - JSON Schema: nothing
+#   - tooldefs: `"x-leyline-cli-value-name": "<text>"`
+#   - zod: nothing
+#   - Go: nothing
 annotation valueName @0xd3b652fd6a4debf3 (field) :Text;
 
 # ── §Struct-level annotations ─────────────────────────────────────────────
@@ -196,9 +207,14 @@ annotation valueName @0xd3b652fd6a4debf3 (field) :Text;
 # This is the borrow from Smithy `@http`-shaped operation annotations
 # per ADR-0022 §3. The trade against Smithy was "we want the trait
 # shape, not the IDL" — this annotation IS the shape.
+#
+# schema-bridge's tooldefs output gives an op that names its `output` an
+# `outputSchema` and closes its `inputSchema` (`additionalProperties:
+# false`). An op that names none gets neither. The other outputs write
+# nothing for `$Op`.
 struct OpInfo {
-  input   @0 :Text;        # struct name of input shape
-  output  @1 :Text;        # struct name of output shape
+  input   @0 :Text;        # struct name of input shape; empty: this struct
+  output  @1 :Text;        # struct name of output shape; empty: none declared
   errors  @2 :List(Text);  # struct/enum names of typed error variants
   # `name` is the operation's externally-visible identifier — for an MCP
   # tool this is the exact `tools/list` name (e.g. "rsry_bead_create"),

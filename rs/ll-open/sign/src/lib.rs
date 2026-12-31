@@ -1,5 +1,6 @@
 pub mod cert;
 pub mod cert_chain;
+pub mod cert_write;
 pub mod cms;
 pub mod error;
 // The extern-C exports. Default-ON feature gate, not a plain module:

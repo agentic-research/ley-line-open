@@ -60,6 +60,8 @@ fn wasm_export_surface_is_exact() {
             "leyline_verify",
             "leyline_verify_cert_chain",
             "leyline_verify_cert_path",
+            "leyline_write_certificate",
+            "leyline_write_tbs_certificate",
             "lsign_alloc",
             "lsign_free",
         ],

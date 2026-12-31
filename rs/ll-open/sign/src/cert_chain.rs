@@ -230,7 +230,7 @@ pub enum ChainError {
 }
 
 /// Interlace-profile OIDs (cloister interlace-spec/0.1.0/wire/cert-extensions.md).
-mod oid_interlace {
+pub(crate) mod oid_interlace {
     use const_oid::ObjectIdentifier;
     /// epoch — DER INTEGER. Same meaning in both profiles.
     pub const EPOCH: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1.4");
@@ -775,45 +775,19 @@ fn base64_url_encode_no_pad(bytes: &[u8]) -> String {
 /// fixture invariant that must hold.
 pub mod tests_helpers {
     use super::{oid_interlace, oid_signet};
-    use crate::oid::ID_ED25519;
+    use crate::cert_write;
     use const_oid::ObjectIdentifier;
-    use der::{
-        Encode,
-        asn1::{BitString, OctetString, Utf8StringRef},
-    };
+    use der::{Encode, asn1::Utf8StringRef};
     use ed25519_dalek::{Signer, SigningKey};
     use std::str::FromStr;
     use x509_cert::{
-        Certificate,
-        certificate::TbsCertificate,
-        ext::{
-            Extension, Extensions,
-            pkix::{BasicConstraints, KeyUsage, KeyUsages},
-        },
+        ext::pkix::{BasicConstraints, KeyUsage, KeyUsages},
         name::Name,
-        serial_number::SerialNumber,
-        spki::{AlgorithmIdentifier, SubjectPublicKeyInfo},
-        time::{Time, Validity},
     };
 
     /// Canonical DER INTEGER for an unsigned u32.
     pub fn der_u32(v: u32) -> Vec<u8> {
-        let raw = v.to_be_bytes();
-        let mut start = 0;
-        while start < 3 && raw[start] == 0 {
-            start += 1;
-        }
-        let stripped = &raw[start..];
-        let needs_pad = stripped[0] & 0x80 != 0;
-        let content_len = stripped.len() + if needs_pad { 1 } else { 0 };
-        let mut out = Vec::with_capacity(2 + content_len);
-        out.push(0x02);
-        out.push(content_len as u8);
-        if needs_pad {
-            out.push(0x00);
-        }
-        out.extend_from_slice(stripped);
-        out
+        v.to_der().expect("test fixture: u32 → DER")
     }
 
     /// DER UTF8String.
@@ -864,71 +838,21 @@ pub mod tests_helpers {
         }
     }
 
-    fn utc(secs: i64) -> Time {
-        Time::UtcTime(
-            der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(secs as u64))
-                .expect("test fixture: time within UtcTime range"),
-        )
-    }
-
-    /// Mint an Ed25519 certificate from `spec`. Returns DER bytes.
+    /// Mint an Ed25519 certificate from `spec`, with serial 1. Returns DER
+    /// bytes.
     pub fn mint_cert(spec: CertSpec<'_>) -> Vec<u8> {
-        let alg_ed25519 = AlgorithmIdentifier {
-            oid: ID_ED25519,
-            parameters: None,
-        };
-        let spki = SubjectPublicKeyInfo {
-            algorithm: alg_ed25519.clone(),
-            subject_public_key: BitString::from_bytes(spec.subject_key.verifying_key().as_bytes())
-                .expect("Ed25519 verifying key is 32 bytes — valid BIT STRING"),
-        };
-        let extensions: Vec<Extension> = spec
-            .extensions
-            .into_iter()
-            .map(|(extn_id, critical, value)| Extension {
-                extn_id,
-                critical,
-                extn_value: OctetString::new(value)
-                    .expect("test fixture: extension value wraps into an OctetString"),
-            })
-            .collect();
-
-        let tbs = TbsCertificate {
-            version: x509_cert::Version::V3,
-            serial_number: SerialNumber::new(&[1])
-                .expect("test fixture: single-byte serial is valid"),
-            signature: alg_ed25519.clone(),
-            issuer: name(spec.issuer),
-            validity: Validity {
-                not_before: utc(spec.not_before),
-                not_after: utc(spec.not_after),
-            },
-            subject: name(spec.subject),
-            subject_public_key_info: spki,
-            issuer_unique_id: None,
-            subject_unique_id: None,
-            extensions: if extensions.is_empty() {
-                None
-            } else {
-                Some(
-                    Extensions::try_from(extensions)
-                        .expect("test fixture: extension list is well-formed"),
-                )
-            },
-        };
-
-        let tbs_der = tbs
-            .to_der()
-            .expect("test fixture: TbsCertificate encodes to DER");
-        let sig = spec.issuer_key.sign(&tbs_der);
-        Certificate {
-            tbs_certificate: tbs,
-            signature_algorithm: alg_ed25519,
-            signature: BitString::from_bytes(&sig.to_bytes())
-                .expect("test fixture: Ed25519 signature is 64 bytes"),
-        }
+        let tbs = cert_write::tbs(
+            spec.subject_key.verifying_key().as_bytes(),
+            &[1],
+            (&name(spec.issuer), &name(spec.subject)),
+            (spec.not_before, spec.not_after),
+            spec.extensions,
+        )
+        .expect("test fixture: a certificate that can be written")
         .to_der()
-        .expect("test fixture: Certificate encodes to DER")
+        .expect("test fixture: TbsCertificate encodes to DER");
+        cert_write::certificate(&tbs, &spec.issuer_key.sign(&tbs).to_bytes())
+            .expect("test fixture: Certificate encodes to DER")
     }
 
     /// Interlace-profile extensions in the order cloister mints them.
@@ -938,24 +862,8 @@ pub mod tests_helpers {
         scope: Option<&str>,
         confinement_digest: Option<[u8; 32]>,
     ) -> Vec<RawExtension> {
-        let mut exts = Vec::new();
-        if let Some(ep) = epoch {
-            exts.push((oid_interlace::EPOCH, false, der_u32(ep)));
-        }
-        if let Some(pf) = peer_fp {
-            exts.push((oid_interlace::PEER_FP, false, der_utf8(pf)));
-        }
-        if let Some(sc) = scope {
-            exts.push((oid_interlace::SCOPE, false, der_utf8(sc)));
-        }
-        if let Some(cd) = confinement_digest {
-            let inner = OctetString::new(cd.to_vec())
-                .expect("test fixture: 32-byte digest is a valid OctetString")
-                .to_der()
-                .expect("test fixture: OctetString → DER");
-            exts.push((oid_interlace::CONFINEMENT_DIGEST, false, inner));
-        }
-        exts
+        cert_write::interlace_extensions(epoch, peer_fp, scope, confinement_digest.as_ref())
+            .expect("test fixture: extensions encode to DER")
     }
 
     /// Mint an Interlace-profile ephemeral cert signed by `master`. Empty

@@ -50,6 +50,16 @@ The signing/verification wiring in the CLI is opt-in via `LEYLINE_HEAD_SIGNING_K
   `leyline_verify_cert_path`: `0` either, `1` Interlace, `2` Signet), so a
   trusted issuer cannot present the other profile's claims.
 
+## Ephemeral certificate writing (`cert_write`)
+
+- **`tbs_certificate` / `certificate`** (wasm exports
+  `leyline_write_tbs_certificate`, `leyline_write_certificate`) — the two
+  halves of an Interlace certificate, for a caller whose signing key stays
+  elsewhere, such as a Web Crypto key that cannot be exported. The first gives
+  the bytes to sign for a subject key, serial, validity window and the claims
+  there are. The second puts the Ed25519 signature on exactly those bytes.
+  Neither sees a key, and `verify_cert_chain` reads back what they write.
+
 ## The key helper (`leyline-sign-helper`, feature `host`)
 
 Signs with, or resolves, a key its host's keystore holds, over HTTP: `POST

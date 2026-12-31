@@ -316,6 +316,124 @@ pub unsafe extern "C" fn leyline_verify_cert_path(
     }
 }
 
+// ── Certificate writing ──────────────────────────────────────────────────
+//
+// The two halves of a minter whose signing key stays with the caller. See
+// cert_write.rs.
+
+/// Write the DER of the TBSCertificate an issuer signs to vouch for an
+/// ephemeral Ed25519 key, in the Interlace profile. Returns its length, or -1
+/// if a field has no such value or the buffer is too small.
+///
+/// - `subject_key_ptr`: the 32-byte public key the certificate names.
+/// - `serial_ptr`, `serial_len`: a positive big-endian integer of at most 20
+///   octets as DER writes it, unique among the issuer's certificates.
+/// - `not_before`, `not_after`: Unix seconds, from 1970 through 9999. A wasm
+///   host in JavaScript passes each as a BigInt.
+/// - `epoch`: an unsigned 32-bit integer, or -1 for no epoch.
+/// - `peer_fp_ptr`, `scope_ptr`: UTF-8, or null for no such claim.
+/// - `confinement_digest_ptr`: 32 bytes, or null for no such claim.
+///
+/// # Safety
+/// `subject_key_ptr`, `serial_ptr`, and each of the other input pointers that
+/// is not null must be valid for its stated length. `out_buf` must be
+/// non-null and writable for `out_len` bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn leyline_write_tbs_certificate(
+    subject_key_ptr: *const u8,
+    serial_ptr: *const u8,
+    serial_len: usize,
+    not_before: i64,
+    not_after: i64,
+    epoch: i64,
+    peer_fp_ptr: *const u8,
+    peer_fp_len: usize,
+    scope_ptr: *const u8,
+    scope_len: usize,
+    confinement_digest_ptr: *const u8,
+    out_buf: *mut u8,
+    out_len: usize,
+) -> i32 {
+    // SAFETY: each pointer is null or valid for its stated length per the
+    // outer fn's # Safety docstring; delegated to `c_input`.
+    let (subject_key, serial, peer_fp, scope, confinement_digest) = unsafe {
+        (
+            c_input(subject_key_ptr, 32),
+            c_input(serial_ptr, serial_len),
+            c_input(peer_fp_ptr, peer_fp_len),
+            c_input(scope_ptr, scope_len),
+            c_input(confinement_digest_ptr, 32),
+        )
+    };
+    let (Some(subject_key), Some(serial)) = (subject_key, serial) else {
+        return -1;
+    };
+    let epoch = match epoch {
+        -1 => None,
+        epoch => match u32::try_from(epoch) {
+            Ok(epoch) => Some(epoch),
+            Err(_) => return -1,
+        },
+    };
+    let (Ok(peer_fp), Ok(scope)) = (
+        peer_fp.map(str::from_utf8).transpose(),
+        scope.map(str::from_utf8).transpose(),
+    ) else {
+        return -1;
+    };
+    let written = crate::cert_write::tbs_certificate(&crate::cert_write::CertificateFields {
+        subject_key: subject_key.try_into().expect("32 bytes were read"),
+        serial,
+        not_before,
+        not_after,
+        epoch,
+        peer_fp,
+        scope,
+        confinement_digest: confinement_digest
+            .map(|digest| digest.try_into().expect("32 bytes were read")),
+    });
+    match written {
+        // SAFETY: out_buf writable for out_len bytes per outer fn's
+        // # Safety docstring; delegated to `c_output`.
+        Ok(tbs) => unsafe { c_output(&tbs, out_buf, out_len) },
+        Err(_) => -1,
+    }
+}
+
+/// Write the DER of the certificate whose TBSCertificate is `tbs`, as
+/// `leyline_write_tbs_certificate` wrote it, and whose issuer signed those
+/// bytes with the 64-byte Ed25519 signature at `signature_ptr`. Returns its
+/// length, or -1 if `tbs` is no such TBSCertificate or the buffer is too
+/// small. The signature is not checked; `leyline_verify_cert_chain` does.
+///
+/// # Safety
+/// `tbs_ptr` must be valid for `tbs_len` bytes and `signature_ptr` for 64.
+/// `out_buf` must be non-null and writable for `out_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leyline_write_certificate(
+    tbs_ptr: *const u8,
+    tbs_len: usize,
+    signature_ptr: *const u8,
+    out_buf: *mut u8,
+    out_len: usize,
+) -> i32 {
+    // SAFETY: both pointers valid for their stated lengths per the outer
+    // fn's # Safety docstring; delegated to `c_input`.
+    let (Some(tbs), Some(signature)) =
+        (unsafe { (c_input(tbs_ptr, tbs_len), c_input(signature_ptr, 64)) })
+    else {
+        return -1;
+    };
+    let signature = signature.try_into().expect("64 bytes were read");
+    match crate::cert_write::certificate(tbs, signature) {
+        // SAFETY: out_buf writable for out_len bytes per outer fn's
+        // # Safety docstring; delegated to `c_output`.
+        Ok(certificate) => unsafe { c_output(&certificate, out_buf, out_len) },
+        Err(_) => -1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +649,94 @@ mod tests {
             "{json}"
         );
         assert_eq!(call(CertProfile::FFI_ANY), (n, json));
+    }
+
+    /// Call the writer with every claim, or with the claims null.
+    fn write_tbs(
+        serial: &[u8],
+        epoch: i64,
+        claims: Option<(&[u8], &[u8], &[u8; 32])>,
+    ) -> Option<Vec<u8>> {
+        let key = [0x43; 32];
+        let (peer_fp, scope, digest) = claims.map_or(
+            (
+                (core::ptr::null(), 0),
+                (core::ptr::null(), 0),
+                core::ptr::null(),
+            ),
+            |(p, s, d)| ((p.as_ptr(), p.len()), (s.as_ptr(), s.len()), d.as_ptr()),
+        );
+        let mut out = vec![0u8; 1024];
+        let n = unsafe {
+            leyline_write_tbs_certificate(
+                key.as_ptr(),
+                serial.as_ptr(),
+                serial.len(),
+                1_700_000_000,
+                1_700_000_300,
+                epoch,
+                peer_fp.0,
+                peer_fp.1,
+                scope.0,
+                scope.1,
+                digest,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        out.truncate(usize::try_from(n).ok()?);
+        Some(out)
+    }
+
+    #[test]
+    fn ffi_writes_what_the_writer_does() {
+        use crate::cert_write::{CertificateFields, certificate, tbs_certificate};
+        let digest = [0xD1; 32];
+        let bare = CertificateFields {
+            subject_key: &[0x43; 32],
+            serial: &[5],
+            not_before: 1_700_000_000,
+            not_after: 1_700_000_300,
+            epoch: None,
+            peer_fp: None,
+            scope: None,
+            confinement_digest: None,
+        };
+        let tbs = tbs_certificate(&bare).unwrap();
+        assert_eq!(write_tbs(&[5], -1, None).unwrap(), tbs);
+        let full = CertificateFields {
+            epoch: Some(0),
+            peer_fp: Some("peer"),
+            scope: Some("s"),
+            confinement_digest: Some(&digest),
+            ..bare
+        };
+        let claims = Some((&b"peer"[..], &b"s"[..], &digest));
+        assert_eq!(write_tbs(&[5], 0, claims), tbs_certificate(&full).ok());
+
+        assert_eq!(write_tbs(&[0], -1, None), None);
+        for epoch in [-2, i64::from(u32::MAX) + 1] {
+            assert_eq!(write_tbs(&[5], epoch, None), None);
+        }
+        assert_eq!(write_tbs(&[5], 0, Some((b"\xff", b"s", &digest))), None);
+        assert_eq!(write_tbs(&[5], 0, Some((b"peer", b"\xff", &digest))), None);
+
+        let mut out = vec![0u8; 1024];
+        let mut write = |tbs: &[u8], room| unsafe {
+            leyline_write_certificate(
+                tbs.as_ptr(),
+                tbs.len(),
+                [9; 64].as_ptr(),
+                out.as_mut_ptr(),
+                room,
+            )
+        };
+        assert_eq!(write(&tbs[1..], 1024), -1);
+        assert_eq!(write(&tbs, 10), -1);
+        let written = write(&tbs, 1024);
+        assert_eq!(
+            out[..written as usize],
+            certificate(&tbs, &[9; 64]).unwrap()
+        );
     }
 }

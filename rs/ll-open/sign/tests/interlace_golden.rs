@@ -12,6 +12,7 @@ use base64::Engine;
 use leyline_sign::cert_chain::{
     CertProfile, ChainError, claims_to_json, verify_cert_chain, verify_cert_path_expecting,
 };
+use leyline_sign::cert_write::{CertificateFields, certificate, tbs_certificate};
 
 /// The reverse binding: cloister's anchor bound to Interlace keeps its
 /// claims, and refuses to be read as a Signet-profile issuer.
@@ -67,6 +68,30 @@ fn cloister_full_cert_claims_and_json_unchanged() {
              \"pf\":\"sha256:abc123def456\",\"sc\":\"bead_create:/repos/foo\"}}"
         )
     );
+}
+
+/// The writer gives the golden certificate's own bytes, both halves
+/// (cloister's ask 6).
+#[test]
+fn the_writer_writes_the_full_cert() {
+    let subject_key: [u8; 32] = d(EPK_B64).try_into().unwrap();
+    let tbs = tbs_certificate(&CertificateFields {
+        subject_key: &subject_key,
+        serial: &[1],
+        not_before: 1_700_000_000,
+        not_after: 2_524_607_999,
+        epoch: Some(7),
+        peer_fp: Some("sha256:abc123def456"),
+        scope: Some("bead_create:/repos/foo"),
+        confinement_digest: None,
+    })
+    .unwrap();
+    let golden = d(CERT_FULL_B64);
+    // The certificate's four-byte header, then the TBSCertificate; its last
+    // 64 bytes are the signature.
+    assert_eq!(tbs, golden[4..4 + tbs.len()]);
+    let signature = golden.last_chunk().unwrap();
+    assert_eq!(certificate(&tbs, signature).unwrap(), golden);
 }
 
 #[test]

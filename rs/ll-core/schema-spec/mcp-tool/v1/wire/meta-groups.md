@@ -21,6 +21,7 @@ matching, no description parsing. If a tool is not named in any group's
 _meta.art.cloister/v1 = {
   groups:   Group[]
   tenancy?: Tenancy        // OPTIONAL, added 2026-06-22 per ADR-0030 §A5
+  bundles?: Bundle[]       // OPTIONAL, added 2026-12-31 per cloister ADR-0041
 }
 
 Group = {
@@ -34,9 +35,19 @@ Tenancy = {
   trusted_tier:        boolean             // default false
   shares_workerd_with: string[]            // default []
 }
+
+Bundle = {
+  name:       string                       // REQUIRED, unique in the list
+  package:    string                       // REQUIRED, one of the document's images
+  tier?:      "hypervisor" | "cluster"
+  kind?:      "workerd" | "external"
+  httpPort?:  integer                      // 0 to 65535, 0 for none
+  ipcSocket?: string                       // "" for none
+  rationale?: string                       // prose, not read
+}
 ```
 
-Two fields are defined under `_meta.art.cloister/v1`:
+Three fields are defined under `_meta.art.cloister/v1`:
 
 - `groups` (REQUIRED-but-MAY-be-empty) — tool partitioning per
   README §"What this capability is."
@@ -46,6 +57,10 @@ Two fields are defined under `_meta.art.cloister/v1`:
   Omitting `tenancy` is equivalent to all three sub-fields at their
   defaults (`default_mode = "co-located"`, `trusted_tier = false`,
   `shares_workerd_with = []`).
+
+- `bundles` (OPTIONAL, added 2026-12-31) — which bundle runs which of
+  the document's images. A document that declares it alone MAY omit
+  `groups`.
 
 The `groups` array MAY be empty — an empty `groups: []` means "this
 server author opted in but declared no groups." It is semantically
@@ -101,7 +116,50 @@ Asymmetric: if A declares `shares_workerd_with: ["B"]` but B does not
 declare A, the resolver enforces the constraint based on A's
 declaration. Mutual declaration is allowed but not required.
 
+### `bundles` — OPTIONAL (added 2026-12-31)
+
+A server author that publishes more than one image says here which bundle
+runs which, since the names need not tell: notme's bundle `notme-identity`
+runs the image `ghcr.io/agentic-research/notme`. Each element is an object,
+one per bundle. An absent or `null` `bundles` is no list.
+
+| Field | Required | Value |
+|---|---|---|
+| `name` | yes | The bundle, as the operator's `cluster.toml` names it: a non-empty string, unique in the list |
+| `package` | yes | The image the bundle runs: the `identifier` of one of the document's images, a non-empty string |
+| `tier` | no | `"hypervisor"` or `"cluster"` |
+| `kind` | no | `"workerd"` or `"external"` |
+| `httpPort` | no | An integer from 0 to 65535; 0 for none |
+| `ipcSocket` | no | A string; `""` for none |
+| `rationale` | no | Prose for a person. A consumer does not read it |
+
+**The document's images** are the entries whose `registryType` is `"oci"`,
+in `packages[]` when the document has that list, and otherwise in the
+`artifacts` list of
+`_meta["io.modelcontextprotocol.registry/publisher-provided"]`. `package`
+is compared with an entry's `identifier` byte for byte, both as the
+document writes them: nothing is trimmed, and no tag or digest is added or
+removed. More than one bundle MAY run one image.
+
+**What a row leaves out it does not state**, and a consumer MUST NOT fill it
+in: a missing `httpPort` is not 0. `null` is no value of any field. A field
+this list does not define is not read, as for a group's.
+
+**A consumer MUST refuse the document**, naming the row and the field, when:
+
+- `bundles` is neither a list nor `null`;
+- a row is not an object;
+- `name` or `package` is missing, or is not a non-empty string;
+- `name` is the name of an earlier row;
+- `tier`, `kind`, `httpPort` or `ipcSocket` is present and is no value of
+  its field;
+- `package` is the identifier of none of the document's images.
+
+`vectors/bundles.json` holds what each of these reads as or is refused for.
+
 ## Per-field semantics
+
+These are the fields of a group.
 
 ### `name` — REQUIRED
 
@@ -257,6 +315,7 @@ operator-facing identifier) even though only one tool is involved.
 | `upstreamNames` entry not in upstream `tools/list` | NOT validated at build time; runtime "tool not found" |
 | `advertisedPrefix` missing | OK; defaults to `""` |
 | `advertisedPrefix` empty string | OK; bare-name advertisement |
+| A `bundles` row a consumer cannot read | spec violation; the consumer MUST refuse the document (see §`bundles`) |
 | Unknown field on group object | NOT an error in v1; consumers MAY warn |
 | Unknown field on `_meta.art.cloister/v1` | NOT an error in v1; consumers MAY warn |
 | `groups: []` (opted in, no groups) | NOT an error; behaviorally equivalent to omitting the block (see README §Heuristic fallback) |

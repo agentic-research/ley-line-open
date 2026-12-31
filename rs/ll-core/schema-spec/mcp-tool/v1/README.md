@@ -91,6 +91,7 @@ This v1 **DEFINES** (new content not in either upstream):
 - Per-group fields: `name`, `advertisedPrefix`, `upstreamNames`.
 - The required-vs-optional matrix.
 - The contract that one group becomes one backend declaration.
+- The `bundles[]` list: which bundle runs which of the document's images.
 
 This v1 is **CONSUMED BY**:
 
@@ -113,6 +114,9 @@ This v1 is **CONSUMED BY**:
 - `README.md` (this file) — the spec proper.
 - `wire/meta-groups.md` — the per-field schema for `groups[]`, with
   worked examples and the constraint matrix.
+- `vectors/bundles.json` — what the optional `bundles` list reads as, and
+  what a consumer refuses (`wire/meta-groups.md` §`bundles`). Held by
+  `rs/ll-core/schema-spec/tests/verify_mcp_tool_bundles.rs`.
 - `vectors/example-multi-group.json` — a synthetic multi-group fixture
   exercising the three structural shapes (prefixed-many, bare-name,
   prefixed-single). Used in resolver tests; not specific to any real

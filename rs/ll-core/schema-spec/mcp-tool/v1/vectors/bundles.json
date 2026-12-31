@@ -1,0 +1,949 @@
+{
+  "description": "mcp-tool/v1 bundles (wire/meta-groups.md, bundles). `document` is the part of a server.json the list is read from. Each of `cases` reads as `bundles`: every row's defined fields that a reader reads, and no others. Each of `rejects` is refused; `row` is the index of the row a refusal names (null for the list itself) and `field` the field (null for the row itself).",
+  "cases": [
+    {
+      "name": "notme's two bundles, each running its own image",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              },
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme-proxy",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "notme-identity",
+                "package": "ghcr.io/agentic-research/notme",
+                "tier": "hypervisor",
+                "kind": "external",
+                "httpPort": 8788,
+                "rationale": "Holds the signing key."
+              },
+              {
+                "name": "notme-proxy",
+                "package": "ghcr.io/agentic-research/notme-proxy",
+                "tier": "hypervisor",
+                "kind": "external",
+                "ipcSocket": "/run/notme/proxy.sock"
+              }
+            ]
+          }
+        }
+      },
+      "bundles": [
+        {
+          "name": "notme-identity",
+          "package": "ghcr.io/agentic-research/notme",
+          "tier": "hypervisor",
+          "kind": "external",
+          "httpPort": 8788
+        },
+        {
+          "name": "notme-proxy",
+          "package": "ghcr.io/agentic-research/notme-proxy",
+          "tier": "hypervisor",
+          "kind": "external",
+          "ipcSocket": "/run/notme/proxy.sock"
+        }
+      ]
+    },
+    {
+      "name": "httpPort 0 and ipcSocket \"\" each say none",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme",
+                "httpPort": 0,
+                "ipcSocket": ""
+              }
+            ]
+          }
+        }
+      },
+      "bundles": [
+        {
+          "name": "x",
+          "package": "ghcr.io/agentic-research/notme",
+          "httpPort": 0,
+          "ipcSocket": ""
+        }
+      ]
+    },
+    {
+      "name": "the images are packages[]' when the document has that list",
+      "document": {
+        "packages": [
+          {
+            "registryType": "oci",
+            "identifier": "ghcr.io/acme/x:1.0.0",
+            "version": "1.0.0",
+            "transport": {
+              "type": "stdio"
+            }
+          }
+        ],
+        "_meta": {
+          "art.cloister/v1": {
+            "groups": [],
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/acme/x:1.0.0",
+                "tier": "cluster",
+                "kind": "workerd",
+                "httpPort": 65535
+              }
+            ]
+          },
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          }
+        }
+      },
+      "bundles": [
+        {
+          "name": "x",
+          "package": "ghcr.io/acme/x:1.0.0",
+          "tier": "cluster",
+          "kind": "workerd",
+          "httpPort": 65535
+        }
+      ]
+    },
+    {
+      "name": "a row says only what it must",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme"
+              }
+            ]
+          }
+        }
+      },
+      "bundles": [
+        {
+          "name": "x",
+          "package": "ghcr.io/agentic-research/notme"
+        }
+      ]
+    },
+    {
+      "name": "two bundles run one image",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme"
+              },
+              {
+                "name": "y",
+                "package": "ghcr.io/agentic-research/notme"
+              }
+            ]
+          }
+        }
+      },
+      "bundles": [
+        {
+          "name": "x",
+          "package": "ghcr.io/agentic-research/notme"
+        },
+        {
+          "name": "y",
+          "package": "ghcr.io/agentic-research/notme"
+        }
+      ]
+    },
+    {
+      "name": "a field the list does not define is not read",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme",
+                "later": [
+                  1
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "bundles": [
+        {
+          "name": "x",
+          "package": "ghcr.io/agentic-research/notme"
+        }
+      ]
+    },
+    {
+      "name": "an empty list",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": []
+          }
+        }
+      },
+      "bundles": []
+    },
+    {
+      "name": "null is no list",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": null
+          }
+        }
+      },
+      "bundles": []
+    },
+    {
+      "name": "no list",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {}
+        }
+      },
+      "bundles": []
+    },
+    {
+      "name": "no block",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          }
+        }
+      },
+      "bundles": []
+    }
+  ],
+  "rejects": [
+    {
+      "name": "the list is an object",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": {}
+          }
+        }
+      },
+      "row": null,
+      "field": null
+    },
+    {
+      "name": "the list is a string",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": "x"
+          }
+        }
+      },
+      "row": null,
+      "field": null
+    },
+    {
+      "name": "a row is a string",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme"
+              },
+              "y"
+            ]
+          }
+        }
+      },
+      "row": 1,
+      "field": null
+    },
+    {
+      "name": "a row is null",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              null
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": null
+    },
+    {
+      "name": "a row is a list",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              [
+                "x",
+                "ghcr.io/agentic-research/notme"
+              ]
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": null
+    },
+    {
+      "name": "no name",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "package": "ghcr.io/agentic-research/notme"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "name"
+    },
+    {
+      "name": "an empty name",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "",
+                "package": "ghcr.io/agentic-research/notme"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "name"
+    },
+    {
+      "name": "no package",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "package"
+    },
+    {
+      "name": "an empty package",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": ""
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "package"
+    },
+    {
+      "name": "a name an earlier row has",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme"
+              },
+              {
+                "name": "y",
+                "package": "ghcr.io/agentic-research/notme"
+              },
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme"
+              }
+            ]
+          }
+        }
+      },
+      "row": 2,
+      "field": "name"
+    },
+    {
+      "name": "a tier in another case",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme",
+                "tier": "Hypervisor"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "tier"
+    },
+    {
+      "name": "a tier of null",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme",
+                "tier": null
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "tier"
+    },
+    {
+      "name": "a kind the list does not define",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme",
+                "kind": "container"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "kind"
+    },
+    {
+      "name": "an httpPort over 65535",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme",
+                "httpPort": 65536
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "httpPort"
+    },
+    {
+      "name": "an httpPort below 0",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme",
+                "httpPort": -1
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "httpPort"
+    },
+    {
+      "name": "an httpPort between two integers",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme",
+                "httpPort": 80.5
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "httpPort"
+    },
+    {
+      "name": "an httpPort in a string",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme",
+                "httpPort": "80"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "httpPort"
+    },
+    {
+      "name": "an ipcSocket that is a number",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme",
+                "ipcSocket": 7
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "ipcSocket"
+    },
+    {
+      "name": "a package no image of the document names",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme-proxy"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "package"
+    },
+    {
+      "name": "a package with a space the image does not have",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme "
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "package"
+    },
+    {
+      "name": "a package with a tag the image does not have",
+      "document": {
+        "_meta": {
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          },
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme:1.0.0"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "package"
+    },
+    {
+      "name": "a package only the artifacts name, in a document with packages[]",
+      "document": {
+        "packages": [
+          {
+            "registryType": "oci",
+            "identifier": "ghcr.io/acme/x",
+            "version": "1.0.0",
+            "transport": {
+              "type": "stdio"
+            }
+          }
+        ],
+        "_meta": {
+          "art.cloister/v1": {
+            "groups": [],
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme"
+              }
+            ]
+          },
+          "io.modelcontextprotocol.registry/publisher-provided": {
+            "artifacts": [
+              {
+                "registryType": "oci",
+                "identifier": "ghcr.io/agentic-research/notme",
+                "version": "1.0.0"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "package"
+    },
+    {
+      "name": "a package in a document with no image",
+      "document": {
+        "_meta": {
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "package"
+    },
+    {
+      "name": "a package an entry of another registry names",
+      "document": {
+        "packages": [
+          {
+            "registryType": "npm",
+            "identifier": "ghcr.io/agentic-research/notme",
+            "version": "1.0.0",
+            "transport": {
+              "type": "stdio"
+            }
+          }
+        ],
+        "_meta": {
+          "art.cloister/v1": {
+            "bundles": [
+              {
+                "name": "x",
+                "package": "ghcr.io/agentic-research/notme"
+              }
+            ]
+          }
+        }
+      },
+      "row": 0,
+      "field": "package"
+    }
+  ]
+}

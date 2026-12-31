@@ -1,0 +1,235 @@
+{
+  "version": "cloister/confinement/v1",
+  "description": "confinement/v1 README §2: the one form of a path in `fs.allow` and `unixSocket.allow` (the schema's `AbsolutePath`). `cases` pin canonicalization and confinementDigest; every `rejects` input is refused by the schema and by the parser.",
+  "cases": [
+    {
+      "name": "root",
+      "description": "The root is `/`, the one path that is all separator.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/"
+          ]
+        }
+      },
+      "canonical": "{\n  \"fs\": {\n    \"allow\": [\n      \"/\"\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:c29b090803f8f8ba3497d38376902d9562aede53d686d039240cc3b6ad05c05d"
+    },
+    {
+      "name": "directory-with-and-without-a-trailing-slash",
+      "description": "One trailing `/` is admitted, as the pinned canonical manifest writes a directory, and is kept: a path is digested as it is written.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/srv/app/",
+            {
+              "path": "/srv/data",
+              "mode": "rw"
+            }
+          ]
+        }
+      },
+      "canonical": "{\n  \"fs\": {\n    \"allow\": [\n      \"/srv/app/\",\n      {\n        \"mode\": \"rw\",\n        \"path\": \"/srv/data\"\n      }\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:35be0e21d2621c355ef5c49116117c369db9b773c4796eb92d6acb4d5229d93d"
+    },
+    {
+      "name": "dot-prefixed-components",
+      "description": "Components that start with dots are names, not `.` or `..`.",
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/home/.config/..data/..."
+          ]
+        },
+        "unixSocket": {
+          "allow": [
+            "/run/.x/db.sock"
+          ]
+        }
+      },
+      "canonical": "{\n  \"fs\": {\n    \"allow\": [\n      \"/home/.config/..data/...\"\n    ]\n  },\n  \"unixSocket\": {\n    \"allow\": [\n      \"/run/.x/db.sock\"\n    ]\n  },\n  \"version\": \"cloister/confinement/v1\"\n}",
+      "confinementDigest": "blake3-256:c3c38e41bdd6c33a207469fdd121490e9611bf5cf10902a977307f6243c24248"
+    }
+  ],
+  "rejects": [
+    {
+      "name": "relative",
+      "description": "A path starts at the root.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "srv/app"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dot-component",
+      "description": "`.` names the directory before it, which already has a spelling.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/srv/./app"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dot-last",
+      "description": "A last component is held to the same rule.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/srv/."
+          ]
+        }
+      }
+    },
+    {
+      "name": "dot-first",
+      "description": "So is a first one.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/./srv"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dot-dot-component",
+      "description": "`..` names another directory than the one it is written under.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/srv/../etc"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dot-dot-last",
+      "description": "A last component is held to the same rule.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/srv/.."
+          ]
+        }
+      }
+    },
+    {
+      "name": "empty-component",
+      "description": "`//` is a second spelling of `/`.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/srv//app"
+          ]
+        }
+      }
+    },
+    {
+      "name": "empty-first",
+      "description": "A leading `//` is implementation-defined in POSIX.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "//srv"
+          ]
+        }
+      }
+    },
+    {
+      "name": "empty-last",
+      "description": "One trailing `/` is admitted, not two.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/srv//"
+          ]
+        }
+      }
+    },
+    {
+      "name": "newline",
+      "description": "A path is one line.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            "/srv/a\nb"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dot-component-read-write",
+      "description": "The object form's path is the same path.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "fs": {
+          "allow": [
+            {
+              "path": "/srv/./app",
+              "mode": "rw"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "unix-socket-dot-component",
+      "description": "A §6 path is a §2 path.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            "/run/./db.sock"
+          ]
+        }
+      }
+    },
+    {
+      "name": "unix-socket-empty-component",
+      "description": "In the object form too.",
+      "schemaRefuses": true,
+      "input": {
+        "version": "cloister/confinement/v1",
+        "unixSocket": {
+          "allow": [
+            {
+              "path": "/run//db.sock",
+              "mode": "connect",
+              "guestPort": 3306
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

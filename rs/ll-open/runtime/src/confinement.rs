@@ -389,6 +389,29 @@ impl PortGrant {
     }
 }
 
+/// The schema's `AbsolutePath`, the form a path is compared and digested in:
+/// no component is empty, `.` or `..`, and none holds a newline. One trailing
+/// `/` is a directory's spelling, which the pinned canonical manifest carries.
+fn check_absolute_path(clause: &str, path: &str) -> Result<(), ExecutionError> {
+    let Some(components) = path.strip_prefix('/') else {
+        return Err(ExecutionError::invalid(format!(
+            "confinement/v1 {clause} path {path:?} must be absolute"
+        )));
+    };
+    let components = components.strip_suffix('/').unwrap_or(components);
+    if path != "/"
+        && components
+            .split('/')
+            .any(|part| matches!(part, "" | "." | "..") || part.contains('\n'))
+    {
+        return Err(ExecutionError::invalid(format!(
+            "confinement/v1 {clause} path {path:?} must be canonical: no `.`, `..` or empty \
+             component, and no newline"
+        )));
+    }
+    Ok(())
+}
+
 /// A list clause in canonical form (README §7 rule 5): one element is emitted
 /// as the element itself, two or more as a list. The scalar spelling is what
 /// every document written before lists existed already uses, so collapsing a
@@ -645,21 +668,10 @@ impl ConfinementManifest {
 
     /// Declare a §2 filesystem grant.
     ///
-    /// `AbsolutePath` in the schema is `^/(?!.*(?:^|/)\.\.(?:/|$)).*$` — leading
-    /// slash, no `..` component. Symlink resolution is explicitly the runner's
-    /// obligation and stays out of scope here, as the schema says.
+    /// Symlink resolution is explicitly the runner's obligation and stays out
+    /// of scope here, as the schema says.
     pub fn with_fs_grant(mut self, grant: FsGrant) -> Result<Self, ExecutionError> {
-        let path = grant.path();
-        if !path.starts_with('/') {
-            return Err(ExecutionError::invalid(format!(
-                "confinement/v1 §2 fs.allow path {path:?} must be absolute"
-            )));
-        }
-        if path.split('/').any(|component| component == "..") {
-            return Err(ExecutionError::invalid(format!(
-                "confinement/v1 §2 fs.allow path {path:?} must not traverse with `..`"
-            )));
-        }
+        check_absolute_path("§2 fs.allow", grant.path())?;
         self.fs_allow.push(grant);
         Ok(self)
     }
@@ -771,22 +783,13 @@ impl ConfinementManifest {
 
     /// Declare a §6 UNIX socket grant.
     ///
-    /// Same path rules as §2 — absolute, no `..` — because the schema reuses
-    /// the `AbsolutePath` definition for both. A socket is a filesystem object,
+    /// Same path rules as §2, because the schema reuses the `AbsolutePath`
+    /// definition for both. A socket is a filesystem object,
     /// so there is no reason for the two dimensions to disagree about what a
     /// path is.
     pub fn with_unix_socket(mut self, grant: UnixSocketGrant) -> Result<Self, ExecutionError> {
         let path = grant.path();
-        if !path.starts_with('/') {
-            return Err(ExecutionError::invalid(format!(
-                "confinement/v1 §6 unixSocket.allow path {path:?} must be absolute"
-            )));
-        }
-        if path.split('/').any(|component| component == "..") {
-            return Err(ExecutionError::invalid(format!(
-                "confinement/v1 §6 unixSocket.allow path {path:?} must not traverse with `..`"
-            )));
-        }
+        check_absolute_path("§6 unixSocket.allow", path)?;
         if let Some(endpoint) = grant.guest_endpoint() {
             UnixSocketGrant::validate_guest_endpoint(endpoint)?;
         }

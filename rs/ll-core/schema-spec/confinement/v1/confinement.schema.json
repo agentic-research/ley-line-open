@@ -179,9 +179,9 @@
       "pattern": "^(?:/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*|\\.\\.[A-Za-z0-9._-]+))+$"
     },
     "AbsolutePath": {
-      "description": "An absolute, canonical path prefix. Canonicalization (symlinks resolved, `.` and `..` collapsed) happens at manifest-compile time; a manifest containing a non-canonical prefix is rejected. The `..` exclusion is expressible here and enforced; symlink resolution is not expressible in JSON Schema and remains the runner's obligation.",
+      "description": "An absolute, canonical path prefix. Canonicalization (symlinks resolved, `.` and `..` collapsed) happens at manifest-compile time; a manifest containing a non-canonical prefix is rejected: a `.` or `..` component, or an empty one (`//`). One trailing `/`, a directory's spelling in the pinned canonical manifest, is admitted. Symlink resolution is not expressible in JSON Schema and remains the runner's obligation.",
       "type": "string",
-      "pattern": "^(?:/(?:[^/.\\n][^/\\n]*|\\.[^/.\\n][^/\\n]*|\\.\\.[^/\\n]+|\\.)?)+$",
+      "pattern": "^/(?:(?:[^/.\\n][^/\\n]*|\\.[^/.\\n][^/\\n]*|\\.\\.[^/\\n]+)(?:/(?:[^/.\\n][^/\\n]*|\\.[^/.\\n][^/\\n]*|\\.\\.[^/\\n]+))*/?)?$",
       "minLength": 1
     },
     "HostPattern": {

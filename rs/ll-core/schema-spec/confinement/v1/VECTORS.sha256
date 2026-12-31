@@ -6,3 +6,4 @@
 ca4597e76f59b104d6f897bb7037fffddc1a04631f222098eb8aaa7377396f9e  test-vectors/manifest-port-list.json
 1e9f5f38d678e0e9bc04768a5ca2afb54a6758c3410ddd99c761ba94a596c464  test-vectors/manifest-guest-port.json
 c7b7469e7fbf7d4f587ab1e961b95068d2ebe382b7536170b9117d9a403716bb  test-vectors/manifest-guest-state.json
+4fca703e9d25fbd133c187db029ecc4417a0e37ecddf0879cd2082171d685cd8  test-vectors/manifest-path.json

@@ -58,13 +58,13 @@ fn a_leading_dot_dot_component_is_refused_like_any_other() {
     let validator = Validator::new(&schema()).expect("valid schema");
     let document =
         |path: &str| json!({"version": "cloister/confinement/v1", "fs": {"allow": [path]}});
-    for refused in ["/..", "/../x", "/a/../x", "/a/.."] {
+    for refused in ["/..", "/../x", "/a/../x", "/a/..", "/a/./b"] {
         assert!(
             validator.validate(&document(refused)).is_err(),
             "{refused:?} must be refused"
         );
     }
-    for admitted in ["/", "/etc/hosts", "/var/lib/x/", "/..a", "/a/.b", "/a/./b"] {
+    for admitted in ["/", "/etc/hosts", "/var/lib/x/", "/..a", "/a/.b"] {
         assert!(
             validator.validate(&document(admitted)).is_ok(),
             "{admitted:?} must be admitted"

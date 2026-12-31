@@ -103,6 +103,10 @@ This v1 **DEFINES** (new content not in either upstream spec):
   forms with their `confinementDigest`, the meet, and the refusals. Verified by
   `verify_confinement_guest_state` (schema-spec crate) and
   `confinement_guest_state_vectors` (leyline-runtime).
+- `test-vectors/manifest-path.json` — §2 and §6 paths: the forms admitted,
+  with their `confinementDigest`, and the refusals. Verified by
+  `verify_confinement_path` (schema-spec crate) and
+  `confinement_path_vectors` (leyline-runtime).
 - `VECTORS.sha256` — **SHA-256 CONTENT-INTEGRITY pins** for the test
   vectors ("the bytes on disk haven't drifted"). Verified by
   `verify_vectors_sha256` (schema-spec crate). This is a
@@ -200,7 +204,17 @@ MUST refuse every filesystem operation.
 A list of path prefixes the bundle may traverse. Prefixes are
 canonicalized (symlinks resolved, `.` and `..` collapsed) at manifest
 compile time; the runner rejects any manifest containing
-non-canonical prefixes.
+non-canonical prefixes. A prefix is written one way: it starts with `/`,
+and no component is empty, `.` or `..`, or holds a newline. One trailing
+`/` is admitted and kept, so `/srv/app` and `/srv/app/` are two documents
+with two digests; `test-vectors/manifest-path.json` pins both forms and
+the refusals. §6 paths follow the same rule.
+
+  > **Clarification (cloister's ask 4, bead `ley-line-open-41297c`).** The
+  > schema and LLO's parser refused `..` alone until v0.34.0 and admitted
+  > `/a/./b`, `/a//b` and `/a/.`, which this section already rejected. A
+  > trailing `/` stays, because `test-vectors/manifest-canonical.json`,
+  > whose digest two implementations agree on, carries one.
 
 - **Read-only vs read-write.** Each entry is either a plain string
   (read-only) or an object `{"path": "...", "mode": "rw"}`. Any other
@@ -674,8 +688,8 @@ A second implementation is conformant when:
    For `manifest-port-list.json`, it reaches every `canonical` and
    `confinementDigest` from each case's input, computes every pinned
    meet in both operand orders, and refuses every `rejects` input and
-   every `meetRefusals` pair. For `manifest-guest-port.json` and
-   `manifest-guest-state.json`, it reaches every case's `canonical` and
+   every `meetRefusals` pair. For `manifest-guest-port.json`,
+   `manifest-guest-state.json` and `manifest-path.json`, it reaches every case's `canonical` and
    `confinementDigest` from its `input` and refuses every `rejects` input;
    for `manifest-guest-state.json` it also computes every pinned meet in
    both operand orders and refuses every `meetRefusals` pair.

@@ -66,7 +66,7 @@ These spec dirs pin their vector bundles with a `VECTORS.sha256` file:
 
 - `credential-isolation/v1/VECTORS.sha256` — 10 vectors under `test-vectors/`
 - `build-cache/v1/vectors/VECTORS.sha256` — 5 vectors alongside it
-- `confinement/v1/VECTORS.sha256` — the canonical `ConfinementManifest` vector and the §3/§4 port-list vector
+- `confinement/v1/VECTORS.sha256` — the canonical `ConfinementManifest` vector and the port-list, guest-port, guest-state and path vectors
 - `connections/v1/VECTORS.sha256` — the two canonical connections documents and the cases/rejects file
 - `deployment-config/v1/VECTORS.sha256` — the per-kind cases, canonical-strings and TOML-equivalence files
 - `leyline-net/v1/test-vectors/VECTORS.sha256` — 24 frame vectors + digests.json + fixtures.capnp
